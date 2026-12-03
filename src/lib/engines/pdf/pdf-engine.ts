@@ -16,6 +16,11 @@ export type PdfSource = string | URL | ArrayBuffer | Uint8Array;
 
 export type PdfPageChangeHandler = (page: number) => void;
 
+export interface PdfLoadOptions {
+	/** Password of an encrypted document. */
+	password?: string;
+}
+
 export interface PdfRenderOptions {
 	/** Render scale. Defaults to 1. */
 	scale?: number;
@@ -60,9 +65,11 @@ export interface PdfEngine {
 	 * Load a document from a URL or raw bytes. Resolves with the page count.
 	 * Last call wins: a load that a newer load() or destroy() supersedes
 	 * destroys its own loading task, leaves the engine state alone, and rejects
-	 * with an error for which isPdfLoadSuperseded() is true.
+	 * with an error for which isPdfLoadSuperseded() is true. An encrypted
+	 * document without the right `password` rejects with PDF.js's
+	 * PasswordException (name 'PasswordException', code 1 needed, 2 incorrect).
 	 */
-	load(source: PdfSource): Promise<number>;
+	load(source: PdfSource, options?: PdfLoadOptions): Promise<number>;
 	/**
 	 * Size of every page at scale 1, in CSS pixels, with each page's own
 	 * rotation applied. Used to lay out pages before they render.
@@ -222,8 +229,11 @@ export function createPdfEngine(): PdfEngine {
 			return currentPage;
 		},
 
-		async load(source: PdfSource): Promise<number> {
-			const params = toDocumentSource(source);
+		async load(source: PdfSource, options: PdfLoadOptions = {}): Promise<number> {
+			const params = {
+				...toDocumentSource(source),
+				...(options.password !== undefined ? { password: options.password } : {})
+			};
 			// Last call wins: a newer load() or destroy() supersedes this one.
 			const generation = ++loadGeneration;
 			void releaseDocument();

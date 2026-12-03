@@ -34,9 +34,12 @@ import type {
 	PDFRef
 } from 'pdf-lib';
 import type { PdfEditorDocumentState } from './document-model.js';
+import type { PdfEditorDesignField } from './form-design.js';
 import { pageMatrix, pageViewBox } from './form-fields.js';
 import {
 	annotationBounds,
+	caretPoints,
+	caretRect,
 	inflateRect,
 	pageRectToPdfRect,
 	pageToPdfPoint,
@@ -145,13 +148,18 @@ interface WriteContext {
 	/** PDF user space -> page space of this page. */
 	matrix: Matrix;
 	font: () => Promise<PDFFont>;
+	/** The page object of a kept source page, for link destinations. */
+	pageRef?: (sourcePage: number) => PDFRef | null;
+	/** The written annotation an id became, for replies. */
+	annotRef?: (id: string) => PDFRef | undefined;
 }
 
 const MARKUP_SUBTYPES: Partial<Record<PdfEditorAnnotation['tool'], string>> = {
 	highlight: 'Highlight',
 	underline: 'Underline',
 	strikeout: 'StrikeOut',
-	squiggly: 'Squiggly'
+	squiggly: 'Squiggly',
+	replaceText: 'StrikeOut'
 };
 
 function toPdf(ctx: WriteContext, point: PdfEditorPoint): PdfEditorPoint {
@@ -245,7 +253,35 @@ async function annotationAppearance(
 		ExtGState: { GS0: { CA: item.opacity, ca: item.opacity, ...(blend ? { BM: blend } : {}) } }
 	});
 	const withAlpha = (ops: PDFOperator[]) => [lib.pushGraphicsState(), lib.setGraphicsState('GS0'), ...ops, lib.popGraphicsState()];
+	// Replies and link areas draw nothing.
+	if (item.inReplyTo || item.tool === 'link') return { ops: [] };
+	const caretOps = (rect: PdfEditorRect) => [
+		...strokeOps(lib, color, 1.25),
+		...polylineOps(lib, caretPoints(rect).map((point) => toPdf(ctx, point))),
+		lib.stroke()
+	];
 	switch (item.tool) {
+		case 'polyline':
+		case 'polygon': {
+			const ops = [...strokeOps(lib, color, width), ...polylineOps(lib, (item.vertices ?? []).map((point) => toPdf(ctx, point)))];
+			ops.push(item.tool === 'polygon' ? lib.closePath() : lib.stroke());
+			if (item.tool === 'polygon') ops.push(lib.stroke());
+			return { ops: withAlpha(ops), resources: gs() };
+		}
+		case 'insertText':
+			return { ops: withAlpha(caretOps(item.rect)), resources: gs() };
+		case 'replaceText': {
+			const ops: PDFOperator[] = [];
+			for (const rect of item.rects ?? [item.rect]) {
+				const y = rect.y + rect.height / 2;
+				ops.push(
+					...strokeOps(lib, color, Math.max(1, rect.height * 0.07)),
+					...polylineOps(lib, [toPdf(ctx, { x: rect.x, y }), toPdf(ctx, { x: rect.x + rect.width, y })]),
+					lib.stroke()
+				);
+			}
+			return { ops: withAlpha(ops), resources: gs() };
+		}
 		case 'highlight': {
 			const ops: PDFOperator[] = [lib.setFillingRgbColor(...color)];
 			for (const rect of item.rects ?? [item.rect]) {
@@ -350,7 +386,8 @@ async function annotationAppearance(
 			return { ops: withAlpha(ops), resources: gs() };
 		}
 		case 'signature':
-		case 'initials': {
+		case 'initials':
+		case 'stamp': {
 			if (!item.imageDataUrl) return { ops: [] };
 			const { mimeType, bytes } = dataUrlToBytes(item.imageDataUrl);
 			const image: PDFImage = /jpe?g/i.test(mimeType) ? await ctx.pdf.embedJpg(bytes) : await ctx.pdf.embedPng(bytes);
@@ -370,7 +407,7 @@ function annotationPageBounds(item: PdfEditorAnnotation): PdfEditorRect {
 	return annotationBounds(item, DEFAULT_STROKE_WIDTH);
 }
 
-async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Promise<void> {
+async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Promise<PDFRef> {
 	const { lib, pdf, page } = ctx;
 	const { context } = pdf;
 	const pdfRect = pageRectToPdfRect(ctx.matrix, annotationPageBounds(item));
@@ -398,7 +435,14 @@ async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Pr
 		AP: { N: apRef }
 	};
 	const markup = MARKUP_SUBTYPES[item.tool];
-	if (markup) {
+	const parent = item.inReplyTo ? ctx.annotRef?.(item.inReplyTo) : undefined;
+	if (item.inReplyTo) {
+		// A reply: a Text annotation pointing at the comment it answers (Acrobat's IRT).
+		entries.Subtype = 'Text';
+		entries.Name = 'Comment';
+		entries.Open = false;
+		if (parent) entries.IRT = parent;
+	} else if (markup) {
 		entries.Subtype = markup;
 		entries.QuadPoints = (item.rects ?? [item.rect]).flatMap((rect) => {
 			const r = pageRectToPdfRect(ctx.matrix, rect);
@@ -456,13 +500,75 @@ async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Pr
 				break;
 			case 'signature':
 			case 'initials':
+			case 'stamp':
 				entries.Subtype = 'Stamp';
 				entries.IT = 'StampImage';
+				break;
+			case 'polyline':
+			case 'polygon':
+				entries.Subtype = item.tool === 'polyline' ? 'PolyLine' : 'Polygon';
+				entries.BS = border;
+				entries.Vertices = (item.vertices ?? []).flatMap((point) => {
+					const p = toPdf(ctx, point);
+					return [round(p.x), round(p.y)];
+				});
+				break;
+			case 'link': {
+				entries.Subtype = 'Link';
+				entries.Border = [0, 0, 0];
+				delete entries.AP;
+				if (item.uri) {
+					entries.A = { Type: 'Action', S: 'URI', URI: lib.PDFString.of(item.uri) };
+				} else if (item.targetPage) {
+					// A link to a deleted page keeps its area but goes nowhere.
+					const target = ctx.pageRef?.(item.targetPage);
+					if (target) entries.Dest = [target, 'Fit'];
+				}
+				break;
+			}
+			case 'insertText':
+				entries.Subtype = 'Caret';
+				entries.Sy = 'None';
 				break;
 		}
 	}
 	const ref = context.register(context.obj(entries as never));
 	page.node.addAnnot(ref);
+	if (item.tool === 'replaceText' && !item.inReplyTo) {
+		// Acrobat's replace mark: the strikeout plus a caret grouped with it.
+		const caret = caretRect(item.rects ?? [item.rect]);
+		const caretPdf = pageRectToPdfRect(ctx.matrix, inflateRect(caret, 1));
+		const caretAp = context.register(
+			context.formXObject(
+				[
+					lib.pushGraphicsState(),
+					...strokeOps(lib, color, 1.25),
+					...polylineOps(lib, caretPoints(caret).map((point) => toPdf(ctx, point))),
+					lib.stroke(),
+					lib.popGraphicsState()
+				],
+				{ BBox: rectArray(caretPdf) }
+			)
+		);
+		const caretRef = context.register(
+			context.obj({
+				Type: 'Annot',
+				Subtype: 'Caret',
+				Rect: rectArray(caretPdf),
+				C: color.map(round),
+				F: 4,
+				P: page.ref,
+				T: lib.PDFHexString.fromText(item.author),
+				M: date,
+				IRT: ref,
+				RT: 'Group',
+				Sy: 'None',
+				AP: { N: caretAp }
+			} as never)
+		);
+		page.node.addAnnot(caretRef);
+	}
+	return ref;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -543,6 +649,140 @@ function updateAppearances(form: PDFForm, lib: PdfLib): void {
 	}
 	// Let viewers draw what pdf-lib could not.
 	if (failed) form.acroForm.dict.set(lib.PDFName.of('NeedAppearances'), lib.PDFBool.True);
+}
+
+/** Flags and choices of a designed field onto its pdf-lib field. */
+function configureField(field: PDFField, design: PdfEditorDesignField, lib: PdfLib): void {
+	if (design.readOnly) field.enableReadOnly();
+	else field.disableReadOnly();
+	if (design.required) field.enableRequired();
+	else field.disableRequired();
+	if (field instanceof lib.PDFTextField) {
+		field.setMaxLength(design.maxLength || undefined);
+		if (design.multiline) field.enableMultiline();
+		else field.disableMultiline();
+	} else if (field instanceof lib.PDFDropdown || field instanceof lib.PDFOptionList) {
+		if (JSON.stringify(field.getOptions()) !== JSON.stringify(design.options)) field.setOptions(design.options);
+		if (field instanceof lib.PDFOptionList) {
+			if (design.multiSelect) field.enableMultiselect();
+			else field.disableMultiselect();
+		}
+	}
+}
+
+/**
+ * Upstream's form design, written with pdf-lib: delete the fields design
+ * removed, rename, configure and move the rest, and create the new ones.
+ * Widgets on deleted pages are not created.
+ */
+function applyFieldDesign(
+	pdf: PDFDocument,
+	lib: PdfLib,
+	fields: readonly PdfEditorDesignField[],
+	sourcePages: PDFPage[],
+	matrices: Matrix[],
+	keptSources: Set<number>
+): void {
+	const form = pdf.getForm();
+	const kept = new Set(fields.map((field) => field.sourceName).filter((name) => name !== undefined));
+	for (const field of form.getFields()) {
+		if (!kept.has(field.getName())) removeField(form, field);
+	}
+	const box = (pageNumber: number, rect: PdfEditorRect) => pageRectToPdfRect(matrices[pageNumber - 1]!, rect);
+	// pdf-lib grows the widget by its border width, so shrink the box by as much.
+	const options = (pageNumber: number, rect: PdfEditorRect) => ({
+		...box(pageNumber, inflateRect(rect, -0.5)),
+		borderWidth: 1,
+		borderColor: lib.rgb(0.6, 0.6, 0.6)
+	});
+	for (const design of fields) {
+		const widgets = design.widgets.filter((widget) => keptSources.has(widget.pageNumber));
+		if (design.sourceName !== undefined) {
+			const field = form.getFieldMaybe(design.sourceName);
+			if (!field) continue;
+			field.acroField.getWidgets().forEach((widget, index) => {
+				const moved = design.widgets[index];
+				if (moved && keptSources.has(moved.pageNumber)) widget.setRectangle(box(moved.pageNumber, moved.rect));
+			});
+			if (field instanceof lib.PDFRadioGroup) {
+				// Buttons added to a source group in design.
+				design.widgets.slice(field.acroField.getWidgets().length).forEach((widget) => {
+					if (!keptSources.has(widget.pageNumber)) return;
+					field.addOptionToPage(widget.exportValue ?? 'Off', sourcePages[widget.pageNumber - 1]!, options(widget.pageNumber, widget.rect));
+				});
+			}
+			if (design.name !== design.sourceName) field.acroField.setPartialName(design.name);
+			configureField(field, design, lib);
+			continue;
+		}
+		if (widgets.length === 0) continue;
+		const page = (pageNumber: number) => sourcePages[pageNumber - 1]!;
+		const first = widgets[0]!;
+		let field: PDFField;
+		switch (design.type) {
+			case 'text': {
+				const text = form.createTextField(design.name);
+				text.addToPage(page(first.pageNumber), options(first.pageNumber, first.rect));
+				field = text;
+				break;
+			}
+			case 'checkbox': {
+				const box = form.createCheckBox(design.name);
+				box.addToPage(page(first.pageNumber), options(first.pageNumber, first.rect));
+				field = box;
+				break;
+			}
+			case 'radio': {
+				const group = form.createRadioGroup(design.name);
+				for (const widget of widgets) {
+					group.addOptionToPage(widget.exportValue ?? 'Off', page(widget.pageNumber), options(widget.pageNumber, widget.rect));
+				}
+				field = group;
+				break;
+			}
+			case 'combobox': {
+				const dropdown = form.createDropdown(design.name);
+				dropdown.setOptions(design.options);
+				dropdown.addToPage(page(first.pageNumber), options(first.pageNumber, first.rect));
+				field = dropdown;
+				break;
+			}
+			case 'listbox': {
+				const list = form.createOptionList(design.name);
+				list.setOptions(design.options);
+				list.addToPage(page(first.pageNumber), options(first.pageNumber, first.rect));
+				field = list;
+				break;
+			}
+			case 'button': {
+				const button = form.createButton(design.name);
+				button.addToPage(design.name, page(first.pageNumber), options(first.pageNumber, first.rect));
+				field = button;
+				break;
+			}
+			case 'signature': {
+				// pdf-lib has no createSignature: an unsigned /Sig field merged with its widget.
+				const target = page(first.pageNumber);
+				const ref = pdf.context.register(
+					pdf.context.obj({
+						FT: 'Sig',
+						T: lib.PDFHexString.fromText(design.name),
+						Type: 'Annot',
+						Subtype: 'Widget',
+						Rect: rectArray(box(first.pageNumber, first.rect)),
+						F: 4,
+						P: target.ref,
+						MK: { BC: [0.6, 0.6, 0.6] }
+					} as never)
+				);
+				target.node.addAnnot(ref);
+				form.acroForm.addField(ref);
+				field = form.getField(design.name);
+				break;
+			}
+		}
+		configureField(field, design, lib);
+	}
 }
 
 /** 0-based page index of every widget dictionary, from the pages' /Annots. */
@@ -675,7 +915,8 @@ export async function exportEditorPdf(
 	const overlapsMark = (pageNumber: number, rect: PdfEditorRect | null) =>
 		!!rect && (marksByPage.get(pageNumber) ?? []).some((mark) => rectsIntersect(mark, rect));
 
-	// Form values, then fields that would leave with deleted pages or sit under a mark.
+	// Form design, values, then fields that would leave with deleted pages or sit under a mark.
+	if (doc.fields) applyFieldDesign(pdf, lib, doc.fields, sourcePages, matrices, keptSources);
 	const form = getForm(pdf, lib);
 	if (form) {
 		fillForm(form, lib, doc.formValues);
@@ -708,13 +949,27 @@ export async function exportEditorPdf(
 	// New annotations, skipping deleted pages and anything under a mark.
 	let font: Promise<PDFFont> | null = null;
 	const loadFont = () => (font ??= pdf.embedFont(lib.StandardFonts.Helvetica));
-	for (const item of doc.annotations) {
+	const written = new Map<string, PDFRef>();
+	const pageRef = (sourcePage: number) => (keptSources.has(sourcePage) ? (sourcePages[sourcePage - 1]?.ref ?? null) : null);
+	// Replies after the comments they answer, so their IRT can point at them.
+	const ordered = [...doc.annotations.filter((item) => !item.inReplyTo), ...doc.annotations.filter((item) => item.inReplyTo)];
+	for (const item of ordered) {
 		if (!keptSources.has(item.pageNumber)) continue;
+		if (item.inReplyTo && !written.has(item.inReplyTo)) continue;
 		if (overlapsMark(item.pageNumber, annotationPageBounds(item))) continue;
-		await writeAnnotation(
-			{ lib, pdf, page: sourcePages[item.pageNumber - 1]!, matrix: matrices[item.pageNumber - 1]!, font: loadFont },
+		const ref = await writeAnnotation(
+			{
+				lib,
+				pdf,
+				page: sourcePages[item.pageNumber - 1]!,
+				matrix: matrices[item.pageNumber - 1]!,
+				font: loadFont,
+				pageRef,
+				annotRef: (id) => written.get(id)
+			},
 			item
 		);
+		written.set(item.id, ref);
 	}
 
 	// Paint the marks black, on top of the page content.

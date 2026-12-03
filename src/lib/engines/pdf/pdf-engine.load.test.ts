@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 type FakeLoadingTask = {
 	url: string;
+	params: unknown;
 	promise: Promise<unknown>;
 	destroy: ReturnType<typeof vi.fn>;
 	resolve: () => void;
@@ -14,7 +15,8 @@ const renderedPages: Array<{ url: string; page: number }> = [];
 
 vi.mock('pdfjs-dist', () => ({
 	GlobalWorkerOptions: { workerSrc: '' },
-	getDocument: ({ url }: { url: string }) => {
+	getDocument: (params: { url: string }) => {
+		const { url } = params;
 		const numPages = url === 'a.pdf' ? 3 : 5;
 		const doc = {
 			numPages,
@@ -36,6 +38,7 @@ vi.mock('pdfjs-dist', () => ({
 		// Like PDF.js, destroying a pending task rejects its promise.
 		const task: FakeLoadingTask = {
 			url,
+			params,
 			promise,
 			resolve,
 			destroy: vi.fn(async () => reject(new Error('Worker was destroyed')))
@@ -117,5 +120,17 @@ describe('pdf engine overlapping loads', () => {
 		expect(isPdfLoadSuperseded(failure)).toBe(true);
 		expect(loadingTasks[0]!.destroy).toHaveBeenCalled();
 		expect(engine.pageCount).toBe(0);
+	});
+});
+
+describe('pdf engine password', () => {
+	it('passes the password to PDF.js', async () => {
+		loadingTasks.length = 0;
+		const engine = createPdfEngine();
+		const load = engine.load('a.pdf', { password: 'secret' });
+		await vi.waitFor(() => expect(loadingTasks).toHaveLength(1));
+		expect(loadingTasks[0]!.params).toEqual({ url: 'a.pdf', password: 'secret' });
+		loadingTasks[0]!.resolve();
+		await expect(load).resolves.toBe(3);
 	});
 });

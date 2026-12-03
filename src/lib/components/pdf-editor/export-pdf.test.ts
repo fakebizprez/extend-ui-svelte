@@ -23,6 +23,15 @@ import {
 } from './document-model.js';
 import { exportEditorPdf } from './export-pdf.js';
 import { readFormFields } from './form-fields.js';
+import {
+	addField,
+	addRadioOption,
+	removeField,
+	renameField,
+	setWidgetRect,
+	toDesignFields,
+	updateField
+} from './form-design.js';
 import { deleteEditPage, moveEditPage, rotateEditPage } from './page-model.js';
 import type { PdfEditorAnnotation } from './types.js';
 
@@ -175,6 +184,69 @@ describe('exportEditorPdf: form values', () => {
 		);
 		const values = Object.fromEntries((await readFormFields(cleared)).map((field) => [field.name, field.value]));
 		expect(values).toMatchObject({ name: '', agree: 'Off', plan: 'Off' });
+	});
+});
+
+describe('exportEditorPdf: form design', () => {
+	const rect = (x: number, y: number, width = 120, height = 20) => ({ x, y, width, height });
+
+	it('adds every field type, including signature and button fields', async () => {
+		const source = toDesignFields(await readFormFields(await sourcePdf()));
+		let fields = source;
+		for (const [type, y] of [
+			['text', 300],
+			['checkbox', 330],
+			['radio', 360],
+			['combobox', 390],
+			['listbox', 420],
+			['button', 480],
+			['signature', 520]
+		] as const) {
+			fields = addField(fields, type, 2, rect(72, y)).fields;
+		}
+		fields = addRadioOption(fields, 'Radio button 1', 2, rect(200, 360, 14, 14));
+		const doc = setFormValues({ ...createDocumentState(3), fields }, { 'Text field 1': 'typed', 'Radio button 1': 'Option 2' });
+		const { bytes, pdf } = await exported(doc);
+		const read = await readFormFields(bytes);
+		const added = read.filter((field) => !source.some((item) => item.name === field.name));
+		expect(added.map((field) => [field.name, field.type])).toEqual([
+			['Text field 1', 'text'],
+			['Checkbox 1', 'checkbox'],
+			['Radio button 1', 'radio'],
+			['Dropdown 1', 'combobox'],
+			['List box 1', 'listbox'],
+			['Button 1', 'button'],
+			['Signature field 1', 'signature']
+		]);
+		expect(added[0]).toMatchObject({ value: 'typed', widgets: [{ pageNumber: 2, rect: rect(72, 300) }] });
+		expect(added[2]).toMatchObject({ value: 'Option 2', options: ['Option 1', 'Option 2'] });
+		expect(added[3]!.options).toEqual(['Option 1', 'Option 2']);
+		expect(pdf.getForm().getSignature('Signature field 1').acroField.getWidgets()).toHaveLength(1);
+	});
+
+	it('renames, configures, moves and deletes source fields', async () => {
+		let fields = toDesignFields(await readFormFields(await sourcePdf()));
+		let doc = createDocumentState(3);
+		const renamed = renameField(fields, { name: 'Ada' }, 'name', 'fullName');
+		if ('error' in renamed) throw new Error(renamed.error);
+		fields = updateField(renamed.fields, 'fullName', { required: true, readOnly: true, maxLength: 12, multiline: true });
+		fields = setWidgetRect(fields, 'fullName', 0, rect(100, 100, 200, 30));
+		fields = updateField(fields, 'country', { options: ['Spain', 'Peru'] });
+		fields = removeField(fields, 'agree');
+		doc = { ...setFormValues(doc, renamed.values), fields };
+		const { bytes } = await exported(doc);
+		const read = await readFormFields(bytes);
+		expect(read.map((field) => field.name)).not.toContain('agree');
+		expect(read.map((field) => field.name)).not.toContain('name');
+		expect(read.find((field) => field.name === 'fullName')).toMatchObject({
+			value: 'Ada',
+			required: true,
+			readOnly: true,
+			maxLength: 12,
+			multiline: true,
+			widgets: [{ rect: rect(100, 100, 200, 30) }]
+		});
+		expect(read.find((field) => field.name === 'country')!.options).toEqual(['Spain', 'Peru']);
 	});
 });
 

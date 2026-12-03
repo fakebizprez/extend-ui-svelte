@@ -11,6 +11,7 @@
 	import type { Attachment } from 'svelte/attachments';
 	import {
 		annotationLabel,
+		formToolSpec,
 		SELECTION_COLOR,
 		TEXT_BOX_SIZE,
 		toolGesture,
@@ -22,11 +23,14 @@
 		annotationBounds,
 		boundingRect,
 		boundingRectOfPoints,
+		caretPoints,
+		caretRect,
 		clientToPagePoint,
 		inflateRect,
 		rectFromPoints,
 		selectionPageRects
 	} from './geometry.js';
+	import { FORM_FIELD_SIZES } from './form-design.js';
 	import type { PdfEditorAnnotation, PdfEditorPoint, PdfEditorRect, PdfEditorRedaction } from './types.js';
 
 	interface Props {
@@ -82,7 +86,7 @@
 		| { type: 'move'; id: string; start: PdfEditorPoint; dx: number; dy: number }
 		| { type: 'resize'; id: string; fixed: PdfEditorPoint; rect: PdfEditorRect };
 
-	const RESIZABLE = new Set(['square', 'circle', 'freeText', 'signature', 'initials', 'ink', 'inkHighlighter', 'textComment']);
+	const RESIZABLE = new Set(['square', 'circle', 'freeText', 'signature', 'initials', 'ink', 'inkHighlighter', 'textComment', 'stamp', 'link']);
 	const MIN_HIT = 8;
 
 	let layer: HTMLDivElement | null = $state(null);
@@ -96,8 +100,74 @@
 			gestureKind === 'box' ||
 			gestureKind === 'line' ||
 			gestureKind === 'text' ||
-			gestureKind === 'point'
+			gestureKind === 'point' ||
+			gestureKind === 'vertices' ||
+			gestureKind === 'text-or-box'
 	);
+
+	// Combined Redact: while the pointer hovers text, the draw surface lets presses through to the text layer.
+	let overText = $state(false);
+
+	function isOverText(x: number, y: number): boolean {
+		const hits = document.elementsFromPoint?.(x, y) ?? [];
+		return hits.some((element) => element.tagName === 'SPAN' && !!element.closest('.pdf-text-layer'));
+	}
+
+	$effect(() => {
+		if (gestureKind !== 'text-or-box') {
+			overText = false;
+			return;
+		}
+		const handle = (event: PointerEvent) => {
+			// Keep the choice made at the press until the button is released.
+			if (event.buttons === 0 && !gesture) overText = isOverText(event.clientX, event.clientY);
+		};
+		document.addEventListener('pointermove', handle);
+		return () => document.removeEventListener('pointermove', handle);
+	});
+
+	// Polyline and polygon: clicks add vertices, a double-click or Enter finishes, Escape cancels.
+	let vertices: PdfEditorPoint[] = $state([]);
+	let hover: PdfEditorPoint | null = $state(null);
+
+	$effect.pre(() => {
+		void tool;
+		vertices = [];
+		hover = null;
+	});
+
+	function addVertex(event: PointerEvent): void {
+		if (event.button !== 0) return;
+		event.preventDefault();
+		(event.currentTarget as HTMLElement).focus({ preventScroll: true });
+		const point = toPage(event);
+		const last = vertices[vertices.length - 1];
+		// The second press of a double-click lands on the same spot.
+		if (last && Math.abs(last.x - point.x) < 1 && Math.abs(last.y - point.y) < 1) return;
+		vertices = [...vertices, point];
+	}
+
+	function finishVertices(): void {
+		const done = vertices;
+		vertices = [];
+		hover = null;
+		if (done.length < (tool === 'polygon' ? 3 : 2)) return;
+		onShape?.({ tool, rect: boundingRectOfPoints(done), vertices: done });
+	}
+
+	function handleSurfaceKeyDown(event: KeyboardEvent): void {
+		if (gestureKind !== 'vertices') return;
+		if (event.key === 'Enter') {
+			event.preventDefault();
+			event.stopPropagation();
+			finishVertices();
+		} else if (event.key === 'Escape' && vertices.length) {
+			event.preventDefault();
+			event.stopPropagation();
+			vertices = [];
+			hover = null;
+		}
+	}
 	const picking = $derived(editable && tool === 'select');
 	const selected = $derived(new Set(selectedIds));
 	const single = $derived(
@@ -209,10 +279,15 @@
 			case 'freehand':
 				onShape?.({ tool, rect: boundingRectOfPoints(points), paths: [points] });
 				break;
+			case 'text-or-box':
+				if (!tiny) onShape?.({ tool: 'redactArea', rect: rectFromPoints(start, end) });
+				break;
 			case 'box': {
 				if (tiny && (tool === 'redactArea' || tool === 'capture')) return;
-				// A click drops a default-size shape.
-				const rect = tiny ? { x: start.x, y: start.y, width: 120, height: 80 } : rectFromPoints(start, end);
+				// A click drops a default-size shape, or a field of its type's size.
+				const form = formToolSpec(tool);
+				const size = form ? FORM_FIELD_SIZES[form.type] : { width: 120, height: 80 };
+				const rect = tiny ? { x: start.x, y: start.y, ...size } : rectFromPoints(start, end);
 				onShape?.({ tool, rect });
 				break;
 			}
@@ -240,7 +315,8 @@
 
 	// Markup and text redaction act on the browser's text selection when the pointer is released.
 	$effect(() => {
-		if (gestureKind !== 'text-select') return;
+		if (gestureKind !== 'text-select' && gestureKind !== 'text-or-box') return;
+		const selectionTool = gestureKind === 'text-or-box' ? 'redactText' : tool;
 		const handle = () => {
 			const selection = window.getSelection();
 			if (!selection || selection.rangeCount === 0 || selection.isCollapsed || !layer) return;
@@ -253,7 +329,7 @@
 			if (!rects.length) return;
 			const text = selection.toString().trim();
 			selection.removeAllRanges();
-			onShape?.({ tool, rect: boundingRect(rects), rects, text });
+			onShape?.({ tool: selectionTool, rect: boundingRect(rects), rects, text });
 		};
 		document.addEventListener('pointerup', handle);
 		return () => document.removeEventListener('pointerup', handle);
@@ -445,7 +521,20 @@
 								stroke-width="1"
 							/>
 						{/each}
-					{:else if (item.tool === 'signature' || item.tool === 'initials') && item.imageDataUrl}
+					{:else if item.tool === 'polyline' && item.vertices}
+						<polyline points={pointsAttr(item.vertices)} fill="none" stroke={item.color} stroke-width={width} stroke-linecap="round" stroke-linejoin="round" />
+					{:else if item.tool === 'polygon' && item.vertices}
+						<polygon points={pointsAttr(item.vertices)} fill="none" stroke={item.color} stroke-width={width} stroke-linejoin="round" />
+					{:else if item.tool === 'link'}
+						<rect x={item.rect.x} y={item.rect.y} width={item.rect.width} height={item.rect.height} class="pdf-editor-link-area" />
+					{:else if item.tool === 'insertText'}
+						<polyline points={pointsAttr(caretPoints(item.rect))} fill="none" stroke={item.color} stroke-width="1.25" stroke-linejoin="round" />
+					{:else if item.tool === 'replaceText'}
+						{#each item.rects ?? [item.rect] as rect, index (index)}
+							<line x1={rect.x} y1={rect.y + rect.height / 2} x2={rect.x + rect.width} y2={rect.y + rect.height / 2} stroke={item.color} stroke-width={Math.max(1, rect.height * 0.07)} />
+						{/each}
+						<polyline points={pointsAttr(caretPoints(caretRect(item.rects ?? [item.rect])))} fill="none" stroke={item.color} stroke-width="1.25" stroke-linejoin="round" />
+					{:else if (item.tool === 'signature' || item.tool === 'initials' || item.tool === 'stamp') && item.imageDataUrl}
 						<image href={item.imageDataUrl} x={item.rect.x} y={item.rect.y} width={item.rect.width} height={item.rect.height} preserveAspectRatio="none" />
 					{/if}
 				</g>
@@ -465,11 +554,22 @@
 				/>
 			{/each}
 		{/each}
+		{#if vertices.length}
+			<polyline
+				points={pointsAttr(hover ? [...vertices, hover] : vertices)}
+				fill="none"
+				stroke={toolStyle.color}
+				stroke-width={toolStyle.strokeWidth}
+				opacity={toolStyle.opacity}
+				stroke-linejoin="round"
+				data-testid="pdf-editor-vertex-draft"
+			/>
+		{/if}
 		{#if draftShape}
 			{@const style = toolStyle}
 			{#if gestureKind === 'freehand'}
 				<polyline points={pointsAttr(draftShape.points)} fill="none" stroke={style.color} stroke-width={style.strokeWidth} opacity={style.opacity} stroke-linecap="round" stroke-linejoin="round" />
-			{:else if gestureKind === 'box' && tool === 'redactArea'}
+			{:else if (gestureKind === 'box' && tool === 'redactArea') || gestureKind === 'text-or-box'}
 				<rect {...draftShape.rect} class="pdf-editor-redaction-mark" />
 			{:else if gestureKind === 'box' && tool === 'capture'}
 				<rect {...draftShape.rect} class="pdf-editor-capture-marquee" data-testid="pdf-editor-capture-marquee" />
@@ -529,11 +629,17 @@
 	{/each}
 
 	{#if drawing}
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex: the surface takes focus so Enter and Escape finish a polyline. -->
 		<div
 			class="pdf-editor-draw-surface"
+			class:passthrough={overText}
 			data-testid="pdf-editor-draw-surface"
 			role="presentation"
-			onpointerdown={startDraw}
+			tabindex={gestureKind === 'vertices' ? -1 : undefined}
+			onpointerdown={gestureKind === 'vertices' ? addVertex : startDraw}
+			onpointermove={gestureKind === 'vertices' && vertices.length ? (event) => (hover = toPage(event)) : undefined}
+			ondblclick={gestureKind === 'vertices' ? finishVertices : undefined}
+			onkeydown={handleSurfaceKeyDown}
 		></div>
 	{/if}
 
@@ -640,6 +746,10 @@
 		pointer-events: auto;
 		cursor: crosshair;
 		touch-action: none;
+	}
+
+	.pdf-editor-draw-surface.passthrough {
+		pointer-events: none;
 	}
 
 	.pdf-editor-annotation-hit {

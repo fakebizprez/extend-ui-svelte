@@ -1,8 +1,8 @@
 <!--
 	MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 	The menu over a text selection, like upstream's PdfEditorTextSelectionMenu:
-	Copy, the markup tools, Comment, Mark for redaction, then the host's
-	selectionActions. Upstream's Add link is not ported (links are not).
+	Copy, the markup tools, Comment, Add link, Mark for redaction, then the
+	host's selectionActions with their icons.
 -->
 <script lang="ts">
 	import type { PdfEditorSelectionAction } from './types.js';
@@ -22,6 +22,7 @@
 		onCopy?: () => void;
 		onMarkup?: (tool: MarkupTool) => void;
 		onComment?: () => void;
+		onLink?: () => void;
 		onRedact?: () => void;
 		onAction?: (action: PdfEditorSelectionAction) => void;
 	}
@@ -37,6 +38,7 @@
 		onCopy,
 		onMarkup,
 		onComment,
+		onLink,
 		onRedact,
 		onAction
 	}: Props = $props();
@@ -68,6 +70,7 @@
 		{#if canComment}
 			<button type="button" class="pdf-editor-selection-button" onclick={() => onComment?.()}>Comment</button>
 		{/if}
+		<button type="button" class="pdf-editor-selection-button" onclick={() => onLink?.()}>Add link</button>
 	{/if}
 	{#if canRedact}
 		<span class="pdf-editor-selection-separator" aria-hidden="true"></span>
@@ -76,7 +79,9 @@
 	{#if actions.length}
 		<span class="pdf-editor-selection-separator" aria-hidden="true"></span>
 		{#each actions as action (action.id)}
-			<button type="button" class="pdf-editor-selection-button" onclick={() => onAction?.(action)}>{action.label}</button>
+			<button type="button" class="pdf-editor-selection-button" title={action.label} onclick={() => onAction?.(action)}>
+				{@render action.icon?.()}{action.label}
+			</button>
 		{/each}
 	{/if}
 </div>
@@ -109,6 +114,9 @@
 	}
 
 	.pdf-editor-selection-button {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
 		padding: 0.25rem 0.5rem;
 		border: none;
 		border-radius: 0.375rem;

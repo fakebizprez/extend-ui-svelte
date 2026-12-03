@@ -5,6 +5,7 @@ import type {
 	PdfEditorAnnotation,
 	PdfEditorAnnotationTool,
 	PdfEditorFeatureFlags,
+	PdfEditorFormFieldType,
 	PdfEditorMode,
 	PdfEditorPoint,
 	PdfEditorRect,
@@ -71,13 +72,13 @@ export const DEFAULT_PANEL: Record<PdfEditorMode, PdfEditorPanel | null> = {
 };
 
 /** How a tool is used on the page. */
-export type PdfEditorToolKind = 'markup' | 'ink' | 'shape' | 'line' | 'text' | 'note';
+export type PdfEditorToolKind = 'markup' | 'ink' | 'shape' | 'line' | 'text' | 'note' | 'vertices' | 'image' | 'area' | 'caret';
 
 export interface PdfEditorToolSpec {
 	id: Exclude<PdfEditorAnnotationTool, 'signature' | 'initials'>;
 	label: string;
 	hint: string;
-	group: 'markup' | 'draw' | 'text' | 'shapes';
+	group: 'markup' | 'draw' | 'text' | 'shapes' | 'insert';
 	kind: PdfEditorToolKind;
 }
 
@@ -94,7 +95,13 @@ export const ANNOTATION_TOOLS: readonly PdfEditorToolSpec[] = [
 	{ id: 'square', label: 'Rectangle', hint: 'Drag to draw', group: 'shapes', kind: 'shape' },
 	{ id: 'circle', label: 'Ellipse', hint: 'Drag to draw', group: 'shapes', kind: 'shape' },
 	{ id: 'line', label: 'Line', hint: 'Drag to draw', group: 'shapes', kind: 'line' },
-	{ id: 'lineArrow', label: 'Arrow', hint: 'Drag to draw', group: 'shapes', kind: 'line' }
+	{ id: 'lineArrow', label: 'Arrow', hint: 'Drag to draw', group: 'shapes', kind: 'line' },
+	{ id: 'polyline', label: 'Polyline', hint: 'Click to add points, double-click to finish', group: 'shapes', kind: 'vertices' },
+	{ id: 'polygon', label: 'Polygon', hint: 'Click to add points, double-click to finish', group: 'shapes', kind: 'vertices' },
+	{ id: 'stamp', label: 'Image', hint: 'Click the page to place an image', group: 'insert', kind: 'image' },
+	{ id: 'link', label: 'Link area', hint: 'Drag to add a link rectangle', group: 'insert', kind: 'area' },
+	{ id: 'insertText', label: 'Insert text mark', hint: 'Select text to mark an insertion point', group: 'insert', kind: 'caret' },
+	{ id: 'replaceText', label: 'Replace text mark', hint: 'Select text to mark it for replacement', group: 'insert', kind: 'caret' }
 ];
 
 export function toolSpec(id: string): PdfEditorToolSpec | undefined {
@@ -102,25 +109,59 @@ export function toolSpec(id: string): PdfEditorToolSpec | undefined {
 }
 
 /** Every ribbon tool: annotation tools plus the Sign and Redact tools. */
+/** Upstream's PDF_EDITOR_FORM_TOOLS, plus signature and button fields. */
+export const FORM_TOOLS = [
+	{ id: 'formTextField', type: 'text', label: 'Text field', hint: 'Click or drag to add a text field' },
+	{ id: 'formCheckbox', type: 'checkbox', label: 'Checkbox', hint: 'Click to add a checkbox' },
+	{ id: 'formRadioButton', type: 'radio', label: 'Radio button', hint: 'Click to add a radio button' },
+	{ id: 'formCombobox', type: 'combobox', label: 'Dropdown', hint: 'Click or drag to add a dropdown' },
+	{ id: 'formListbox', type: 'listbox', label: 'List box', hint: 'Click or drag to add a list box' },
+	{ id: 'formSignature', type: 'signature', label: 'Signature field', hint: 'Click or drag to add a signature field' },
+	{ id: 'formButton', type: 'button', label: 'Button', hint: 'Click or drag to add a button' }
+] as const satisfies readonly { id: string; type: PdfEditorFormFieldType; label: string; hint: string }[];
+
+export type PdfEditorFormTool = (typeof FORM_TOOLS)[number]['id'];
+
+export function formToolSpec(tool: string): (typeof FORM_TOOLS)[number] | undefined {
+	return FORM_TOOLS.find((spec) => spec.id === tool);
+}
+
 export type PdfEditorTool =
 	| 'select'
 	| PdfEditorToolSpec['id']
+	| PdfEditorFormTool
 	| 'date'
 	| 'signature'
+	| 'redact'
 	| 'redactText'
 	| 'redactArea'
 	| 'capture';
 
-/** How the pointer makes something with a tool. */
-export type PdfEditorGesture = 'select' | 'text-select' | 'freehand' | 'box' | 'line' | 'text' | 'point';
+/**
+ * How the pointer makes something with a tool. `text-or-box` is upstream's
+ * combined Redact tool: a press on text selects text, anywhere else drags an area.
+ */
+export type PdfEditorGesture =
+	| 'select'
+	| 'text-select'
+	| 'text-or-box'
+	| 'freehand'
+	| 'box'
+	| 'line'
+	| 'text'
+	| 'point'
+	| 'vertices';
 
 export function toolGesture(tool: PdfEditorTool): PdfEditorGesture {
 	if (tool === 'select') return 'select';
 	if (tool === 'redactText') return 'text-select';
-	if (tool === 'redactArea' || tool === 'capture') return 'box';
+	if (tool === 'redact') return 'text-or-box';
+	if (tool === 'redactArea' || tool === 'capture' || formToolSpec(tool)) return 'box';
 	if (tool === 'date' || tool === 'signature') return 'point';
 	const kind = toolSpec(tool)?.kind;
-	if (kind === 'markup') return 'text-select';
+	if (kind === 'markup' || kind === 'caret') return 'text-select';
+	if (kind === 'vertices') return 'vertices';
+	if (kind === 'area') return 'box';
 	if (kind === 'ink') return 'freehand';
 	if (kind === 'shape') return 'box';
 	if (kind === 'line') return 'line';
@@ -136,6 +177,8 @@ export interface PdfEditorLayerShape {
 	rects?: PdfEditorRect[];
 	paths?: PdfEditorPoint[][];
 	points?: [PdfEditorPoint, PdfEditorPoint];
+	/** Polyline and polygon vertices. */
+	vertices?: PdfEditorPoint[];
 	/** Selected text (text-select tools) or typed text (text boxes). */
 	text?: string;
 }
@@ -193,6 +236,12 @@ export const TOOL_DEFAULTS: Record<PdfEditorAnnotationTool, PdfEditorToolStyle> 
 	circle: { color: '#e11d48', opacity: 1, strokeWidth: 2, fontSize: 14 },
 	line: { color: '#e11d48', opacity: 1, strokeWidth: 2, fontSize: 14 },
 	lineArrow: { color: '#e11d48', opacity: 1, strokeWidth: 2, fontSize: 14 },
+	polyline: { color: '#e11d48', opacity: 1, strokeWidth: 2, fontSize: 14 },
+	polygon: { color: '#e11d48', opacity: 1, strokeWidth: 2, fontSize: 14 },
+	stamp: { color: '#111827', opacity: 1, strokeWidth: 1, fontSize: 14 },
+	link: { color: '#2563eb', opacity: 1, strokeWidth: 1, fontSize: 14 },
+	insertText: { color: '#2563eb', opacity: 1, strokeWidth: 1, fontSize: 14 },
+	replaceText: { color: '#e11d48', opacity: 1, strokeWidth: 1, fontSize: 14 },
 	signature: { color: '#111827', opacity: 1, strokeWidth: 1, fontSize: 14 },
 	initials: { color: '#111827', opacity: 1, strokeWidth: 1, fontSize: 14 }
 };

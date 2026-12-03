@@ -3,6 +3,7 @@
 // redaction marks in one immutable value, so a single history stack can undo
 // any edit. Every function returns a new state, or the same state when
 // nothing changed.
+import type { PdfEditorDesignField } from './form-design.js';
 import { annotationBounds, rectsIntersect } from './geometry.js';
 import { createEditState, type EditedPdfPage, type PdfEditState } from './page-model.js';
 import type {
@@ -23,6 +24,8 @@ export interface PdfEditorDocumentState extends PdfEditState {
 	redactions: PdfEditorRedaction[];
 	/** Applied redactions: burned into the saved PDF, never undone. */
 	appliedRedactions: PdfEditorRedaction[];
+	/** The form fields after form design; unset until a field is designed. */
+	fields?: PdfEditorDesignField[];
 }
 
 export function createDocumentState(
@@ -68,6 +71,10 @@ export interface CreateAnnotationInput {
 	points?: [PdfEditorPoint, PdfEditorPoint];
 	text?: string;
 	imageDataUrl?: string;
+	vertices?: PdfEditorPoint[];
+	uri?: string;
+	targetPage?: number;
+	inReplyTo?: string;
 	/** ISO timestamp; defaults to now. */
 	now?: string;
 }
@@ -119,7 +126,8 @@ export function removeAnnotations(
 	ids: readonly string[]
 ): PdfEditorDocumentState {
 	const drop = new Set(ids);
-	const annotations = doc.annotations.filter((item) => !drop.has(item.id));
+	// Replies go with the comment they answer.
+	const annotations = doc.annotations.filter((item) => !drop.has(item.id) && !(item.inReplyTo && drop.has(item.inReplyTo)));
 	return annotations.length === doc.annotations.length ? doc : { ...doc, annotations };
 }
 
@@ -134,6 +142,7 @@ function mapGeometry(
 	if (annotation.rects) next.rects = annotation.rects.map(box);
 	if (annotation.paths) next.paths = annotation.paths.map((path) => path.map(point));
 	if (annotation.points) next.points = [point(annotation.points[0]), point(annotation.points[1])];
+	if (annotation.vertices) next.vertices = annotation.vertices.map(point);
 	return next;
 }
 
@@ -311,6 +320,7 @@ export function sameDocumentState(a: PdfEditorDocumentState, b: PdfEditorDocumen
 		sameItems(a.pages, b.pages) &&
 		sameItems(a.annotations, b.annotations) &&
 		sameValues(a.formValues, b.formValues) &&
+		a.fields === b.fields &&
 		sameIds(a.redactions, b.redactions) &&
 		sameIds(a.appliedRedactions, b.appliedRedactions)
 	);

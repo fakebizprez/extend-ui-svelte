@@ -23,6 +23,9 @@
 		onUpdate?: (id: string, patch: PdfEditorAnnotationPatch) => void;
 		onToolStyleChange?: (patch: Partial<PdfEditorToolStyle>) => void;
 		onDelete?: (id: string) => void;
+		/** Comment replies, listed under the annotation they answer. */
+		replies?: readonly PdfEditorAnnotation[];
+		onReply?: (parentId: string, contents: string) => void;
 	}
 
 	let {
@@ -36,10 +39,23 @@
 		onSelect,
 		onUpdate,
 		onToolStyleChange,
-		onDelete
+		onDelete,
+		replies = [],
+		onReply
 	}: Props = $props();
 
-	const STROKED = new Set(['ink', 'inkHighlighter', 'square', 'circle', 'line', 'lineArrow']);
+	const STROKED = new Set(['ink', 'inkHighlighter', 'square', 'circle', 'line', 'lineArrow', 'polyline', 'polygon']);
+
+	// The comment being replied to and the reply typed so far.
+	let replyingTo: string | null = $state(null);
+	let replyText = $state('');
+
+	function sendReply(parentId: string): void {
+		if (!replyText.trim()) return;
+		onReply?.(parentId, replyText);
+		replyText = '';
+		replyingTo = null;
+	}
 
 	const selected = $derived(
 		selectedIds.length === 1 ? annotations.find((item) => item.id === selectedIds[0]) : undefined
@@ -212,6 +228,41 @@
 								onchange={(event) => onUpdate?.(item.id, { contents: event.currentTarget.value })}
 							></textarea>
 						{/if}
+						{#if replies.some((reply) => reply.inReplyTo === item.id)}
+							<ul class="pdf-editor-panel-replies" aria-label="Replies">
+								{#each replies.filter((reply) => reply.inReplyTo === item.id) as reply (reply.id)}
+									<li class="pdf-editor-panel-reply">
+										<span class="pdf-editor-panel-meta">{reply.author} · {formatDate(reply.modifiedAt)}</span>
+										<span class="pdf-editor-panel-item-text">{reply.contents}</span>
+										<button type="button" class="pdf-editor-panel-reply-action" onclick={() => onDelete?.(reply.id)}>
+											Delete reply
+										</button>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						{#if onReply}
+							{#if replyingTo === item.id}
+								<textarea rows="2" aria-label="Reply" placeholder="Reply…" bind:value={replyText}></textarea>
+								<div class="pdf-editor-panel-reply-actions">
+									<button type="button" class="pdf-editor-panel-reply-action" onclick={() => (replyingTo = null)}>Cancel</button>
+									<button type="button" class="pdf-editor-panel-reply-action" disabled={!replyText.trim()} onclick={() => sendReply(item.id)}>
+										Send reply
+									</button>
+								</div>
+							{:else}
+								<button
+									type="button"
+									class="pdf-editor-panel-reply-action"
+									onclick={() => {
+										replyingTo = item.id;
+										replyText = '';
+									}}
+								>
+									Reply
+								</button>
+							{/if}
+						{/if}
 					</li>
 				{/each}
 			</ul>
@@ -220,6 +271,45 @@
 {/if}
 
 <style>
+	.pdf-editor-panel-replies {
+		display: flex;
+		flex-direction: column;
+		gap: 0.375rem;
+		margin: 0.25rem 0 0 0.75rem;
+		padding: 0 0 0 0.5rem;
+		border-left: 2px solid var(--pdf-editor-border, #e5e5e5);
+		list-style: none;
+	}
+
+	.pdf-editor-panel-reply {
+		display: flex;
+		flex-direction: column;
+		gap: 0.125rem;
+	}
+
+	.pdf-editor-panel-reply-actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 0.375rem;
+	}
+
+	.pdf-editor-panel-reply-action {
+		align-self: flex-start;
+		padding: 0.125rem 0.375rem;
+		border: 1px solid var(--pdf-editor-border, #e5e5e5);
+		border-radius: 0.25rem;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
+	}
+
+	.pdf-editor-panel-reply-action:disabled {
+		cursor: default;
+		opacity: 0.45;
+	}
+
 	.pdf-editor-panel {
 		display: flex;
 		flex-direction: column;

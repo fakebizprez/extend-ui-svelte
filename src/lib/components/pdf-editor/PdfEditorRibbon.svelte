@@ -6,6 +6,7 @@
 <script lang="ts">
 	import {
 		ANNOTATION_TOOLS,
+		FORM_TOOLS,
 		toolButtonLabel,
 		toolSpec,
 		type PdfEditorPanel,
@@ -26,6 +27,10 @@
 		onCreateSignature?: () => void;
 		onApplyRedactions?: () => void;
 		onClearRedactions?: () => void;
+		/** Forms mode: designing fields instead of filling them. */
+		formDesign?: boolean;
+		canDesignForms?: boolean;
+		onFormDesignChange?: (design: boolean) => void;
 	}
 
 	let {
@@ -40,14 +45,18 @@
 		onDeleteSelected,
 		onCreateSignature,
 		onApplyRedactions,
-		onClearRedactions
+		onClearRedactions,
+		formDesign = false,
+		canDesignForms = false,
+		onFormDesignChange
 	}: Props = $props();
 
 	const GROUPS = [
 		{ id: 'markup', label: 'Markup' },
 		{ id: 'draw', label: 'Draw' },
 		{ id: 'text', label: 'Text' },
-		{ id: 'shapes', label: 'Shapes' }
+		{ id: 'shapes', label: 'Shapes' },
+		{ id: 'insert', label: 'Insert' }
 	] as const;
 
 	const SIGN_TOOLS: { id: PdfEditorTool; label: string; hint: string }[] = [
@@ -57,6 +66,7 @@
 	];
 
 	const REDACT_TOOLS: { id: PdfEditorTool; label: string; hint: string }[] = [
+		{ id: 'redact', label: 'Redact', hint: 'Select text or drag an area' },
 		{ id: 'redactText', label: 'Mark text', hint: 'Select text to redact' },
 		{ id: 'redactArea', label: 'Mark area', hint: 'Drag over an area to redact' }
 	];
@@ -147,8 +157,38 @@
 		</button>
 		{@render panelButton('signatures', 'Saved signatures')}
 	{:else if mode === 'forms'}
-		<span class="pdf-editor-ribbon-note">Fill the form fields on the page.</span>
+		{@render selectButton()}
+		<span class="pdf-editor-ribbon-separator" aria-hidden="true"></span>
+		<div class="pdf-editor-ribbon-group" role="group" aria-label="Form mode">
+			<button type="button" class="pdf-editor-tool" aria-pressed={!formDesign} onclick={() => onFormDesignChange?.(false)}>
+				Fill
+			</button>
+			<button
+				type="button"
+				class="pdf-editor-tool"
+				aria-pressed={formDesign}
+				disabled={!canDesignForms}
+				onclick={() => onFormDesignChange?.(true)}
+			>
+				Design
+			</button>
+		</div>
+		{#if formDesign}
+			<span class="pdf-editor-ribbon-separator" aria-hidden="true"></span>
+			{#each FORM_TOOLS as spec (spec.id)}
+				{@render toolButton(spec.id, toolButtonLabel(spec))}
+			{/each}
+		{/if}
 		<span class="pdf-editor-ribbon-spacer"></span>
+		<button
+			type="button"
+			class="pdf-editor-tool pdf-editor-tool-danger"
+			aria-label="Delete selected"
+			disabled={selectionCount === 0 || !formDesign}
+			onclick={onDeleteSelected}
+		>
+			Delete
+		</button>
 		{@render panelButton('forms', 'Form fields')}
 	{:else if mode === 'redact'}
 		{@render selectButton()}
@@ -204,11 +244,6 @@
 
 	.pdf-editor-ribbon-spacer {
 		flex: 1;
-	}
-
-	.pdf-editor-ribbon-note {
-		color: var(--pdf-editor-muted, #525252);
-		font-size: 12px;
 	}
 
 	.pdf-editor-ribbon-badge {

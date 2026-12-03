@@ -13,6 +13,12 @@ export {
 } from './PdfEditor.svelte';
 export { default } from './PdfEditor.svelte';
 export {
+	deserializeAnnotationItems,
+	serializeAnnotationItems,
+	type SerializedAnnotationItem,
+	type SerializedAnnotations
+} from './annotation-transfer.js';
+export {
 	createEditState,
 	deleteEditPage,
 	exportEditedPdf,
@@ -36,13 +42,17 @@ export type {
 	PdfEditorFormFieldType,
 	PdfEditorFormValues,
 	PdfEditorFormWidget,
+	PDFEditorHandle,
+	PdfEditorHandle,
 	PdfEditorMode,
+	PdfEditorPrintOptions,
 	PdfEditorNormalizedRect,
 	PdfEditorNoticeTone,
 	PdfEditorPoint,
 	PdfEditorRect,
 	PdfEditorRedaction,
 	PdfEditorResolvedFeatures,
+	PdfEditorScrollAreaViewportResolver,
 	PdfEditorSelectionAction,
 	PdfEditorSelectionPage,
 	PdfEditorSelectionPayload,

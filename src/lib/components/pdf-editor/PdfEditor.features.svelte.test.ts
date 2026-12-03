@@ -952,10 +952,12 @@ describe('extension points', () => {
 
 describe('text selection menu', () => {
 	/** Select text in the preview's text layer (jsdom has no layout, so the selection is mocked). */
-	function selectText(text = 'secret words'): ReturnType<typeof vi.fn> {
+	function selectText(
+		text = 'secret words',
+		rects = [{ left: 72, top: 90, right: 172, bottom: 102, width: 100, height: 12 }]
+	): ReturnType<typeof vi.fn> {
 		const removeAllRanges = vi.fn();
 		const inside = screen.getByTestId('pdf-text-layer');
-		const rects = [{ left: 72, top: 90, right: 172, bottom: 102, width: 100, height: 12 }];
 		vi.spyOn(window, 'getSelection').mockReturnValue({
 			rangeCount: 1,
 			isCollapsed: false,
@@ -967,6 +969,44 @@ describe('text selection menu', () => {
 	}
 
 	const menu = () => screen.getByRole('toolbar', { name: 'Text selection' });
+
+	it("links the selected text with upstream's Add link, one link per line", async () => {
+		stubLayerBox();
+		const onAnnotationsChange = vi.fn();
+		render(PdfEditor, { src: SRC, defaultZoom: 1, onAnnotationsChange });
+		await ready();
+		selectText('two lines', [
+			{ left: 72, top: 90, right: 172, bottom: 102, width: 100, height: 12 },
+			{ left: 72, top: 104, right: 132, bottom: 116, width: 60, height: 12 }
+		]);
+		await fireEvent.pointerUp(screen.getByTestId('pdf-editor-preview'));
+		await fireEvent.click(within(menu()).getByRole('button', { name: 'Add link' }));
+		const dialog = screen.getByRole('dialog', { name: 'Add link' });
+		await fireEvent.input(within(dialog).getByLabelText('Web address'), { target: { value: 'https://example.com' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save link' }));
+		// onAnnotationsChange is debounced like upstream.
+		await waitFor(() => expect(onAnnotationsChange.mock.lastCall?.[0]).toHaveLength(2), { timeout: 2000 });
+		const links = onAnnotationsChange.mock.lastCall![0];
+		expect(links.map((item: { rect: unknown }) => item.rect)).toEqual([
+			{ x: 72, y: 90, width: 100, height: 12 },
+			{ x: 72, y: 104, width: 60, height: 12 }
+		]);
+		expect(links.every((item: { tool: string; uri: string }) => item.tool === 'link' && item.uri === 'https://example.com')).toBe(true);
+		// One undo removes the whole link.
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		await waitFor(() => expect(onAnnotationsChange.mock.lastCall![0]).toEqual([]), { timeout: 2000 });
+	});
+
+	it('shows the icon of a selection action next to its label', async () => {
+		stubLayerBox();
+		const icon = createRawSnippet(() => ({ render: () => '<svg data-testid="ask-icon"></svg>' }));
+		render(PdfEditor, { src: SRC, defaultZoom: 1, selectionActions: [{ id: 'ask', label: 'Ask AI', icon }] });
+		await ready();
+		selectText();
+		await fireEvent.pointerUp(screen.getByTestId('pdf-editor-preview'));
+		const button = within(menu()).getByRole('button', { name: 'Ask AI' });
+		expect(within(button).getByTestId('ask-icon')).toBeInTheDocument();
+	});
 
 	it("shows upstream's menu and runs custom actions with page coordinates", async () => {
 		stubLayerBox();
@@ -987,6 +1027,7 @@ describe('text selection menu', () => {
 			'Underline',
 			'Strikethrough',
 			'Comment',
+			'Add link',
 			'Mark for redaction',
 			'Ask AI'
 		]);

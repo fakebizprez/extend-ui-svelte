@@ -115,6 +115,7 @@ export function readFormFieldsFromDocument(pdf: PDFDocument, lib: PdfLib): PdfEd
 			type,
 			value,
 			readOnly: field.isReadOnly(),
+			required: field.isRequired(),
 			options,
 			multiline,
 			multiSelect,

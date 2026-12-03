@@ -2,11 +2,13 @@
 	MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 	The Forms side panel, like upstream's PdfEditorFormsPanel: every field
 	with its type and value, plus Export values (JSON), Import values and
-	Clear. Upstream's form design mode (adding and editing fields) is not
-	ported.
+	Clear, the Design mode switch, and the selected field's settings in
+	design mode.
 -->
 <script lang="ts">
-	import type { PdfEditorFormField, PdfEditorFormFieldType, PdfEditorFormValues } from './types.js';
+	import type { Snippet } from 'svelte';
+	import { FORM_FIELD_TYPE_LABELS as TYPE_LABELS } from './form-design.js';
+	import type { PdfEditorFormField, PdfEditorFormValues } from './types.js';
 
 	interface Props {
 		fields: readonly PdfEditorFormField[];
@@ -16,20 +18,31 @@
 		onExport?: () => void;
 		onImport?: (file: File) => void;
 		onClear?: () => void;
+		/** Upstream's Design mode switch; hidden when form design is not allowed. */
+		design?: boolean;
+		canDesign?: boolean;
+		onDesignChange?: (design: boolean) => void;
+		selectedField?: string | null;
+		/** Settings of the selected field, shown in design mode. */
+		settings?: Snippet;
 	}
 
-	let { fields, values, loading = false, onFocusField, onExport, onImport, onClear }: Props = $props();
+	let {
+		fields,
+		values,
+		loading = false,
+		onFocusField,
+		onExport,
+		onImport,
+		onClear,
+		design = false,
+		canDesign = false,
+		onDesignChange,
+		selectedField = null,
+		settings
+	}: Props = $props();
 
-	// Upstream's getFormFieldTypeLabel.
-	const TYPE_LABELS: Record<PdfEditorFormFieldType, string> = {
-		text: 'Text field',
-		checkbox: 'Checkbox',
-		radio: 'Radio button',
-		combobox: 'Dropdown',
-		listbox: 'List box',
-		button: 'Button',
-		signature: 'Signature field'
-	};
+	const uid = $props.id();
 
 	let importInput: HTMLInputElement | null = $state(null);
 
@@ -47,6 +60,21 @@
 
 <section class="pdf-editor-panel" aria-label="Form fields">
 	<h3 class="pdf-editor-panel-title">Form fields</h3>
+	{#if canDesign}
+		<label class="pdf-editor-panel-switch" for={`${uid}-design`}>
+			<span>
+				<span class="pdf-editor-panel-subtitle">Design mode</span>
+				<span class="pdf-editor-panel-empty">Move, resize, and configure fields instead of filling them.</span>
+			</span>
+			<input
+				id={`${uid}-design`}
+				type="checkbox"
+				role="switch"
+				checked={design}
+				onchange={(event) => onDesignChange?.(event.currentTarget.checked)}
+			/>
+		</label>
+	{/if}
 	<div class="pdf-editor-panel-actions">
 		<button type="button" class="pdf-editor-panel-button" disabled={fields.length === 0} onclick={() => onExport?.()}>
 			Export values
@@ -72,7 +100,11 @@
 	{:else if fields.length === 0}
 		<div class="pdf-editor-panel-empty-state">
 			<p class="pdf-editor-panel-subtitle">No form fields</p>
-			<p class="pdf-editor-panel-empty">This document has no fillable fields.</p>
+			<p class="pdf-editor-panel-empty">
+				{canDesign
+					? 'Switch on Design mode to add text fields, checkboxes, radio buttons, dropdowns, and list boxes.'
+					: 'This document has no fillable fields.'}
+			</p>
 		</div>
 	{:else}
 		<ul class="pdf-editor-panel-list">
@@ -82,6 +114,8 @@
 					<button
 						type="button"
 						class="pdf-editor-panel-item-button"
+						class:selected={design && selectedField === field.name}
+						aria-pressed={design ? selectedField === field.name : undefined}
 						data-testid="pdf-editor-form-field"
 						onclick={() => onFocusField?.(field)}
 					>
@@ -98,6 +132,9 @@
 				</li>
 			{/each}
 		</ul>
+	{/if}
+	{#if design && settings}
+		{@render settings()}
 	{/if}
 </section>
 
@@ -172,6 +209,24 @@
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
+	}
+
+	.pdf-editor-panel-item-button.selected {
+		border-color: #2563eb;
+	}
+
+	.pdf-editor-panel-switch {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		cursor: pointer;
+	}
+
+	.pdf-editor-panel-switch > span {
+		display: flex;
+		flex-direction: column;
+		gap: 0.125rem;
 	}
 
 	.pdf-editor-panel-item-button:hover {

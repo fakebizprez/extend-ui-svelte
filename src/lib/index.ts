@@ -88,6 +88,9 @@ export {
 export {
 	PDFEditor,
 	PdfEditor,
+	deserializeAnnotationItems,
+	serializeAnnotationItems,
+	type PDFEditorHandle,
 	type PDFEditorProps,
 	type PdfEditorProps
 } from './components/pdf-editor/index.js';

@@ -2,6 +2,7 @@
 export { createPdfEngine, isPdfLoadSuperseded, setPdfWorkerSrc } from './pdf-engine.js';
 export type {
 	PdfEngine,
+	PdfLoadOptions,
 	PdfPageChangeHandler,
 	PdfPageSize,
 	PdfRenderOptions,

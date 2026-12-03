@@ -238,6 +238,13 @@
 				{ "path": "src/lib/components/pdf-editor/PdfEditorRedactionPanel.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorSelectionMenu.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorCaptureDialog.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorPrintDialog.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorPasswordPrompt.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorLinkDialog.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorFieldSettings.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/form-design.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/page-assembly.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/annotation-transfer.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/page-model.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/types.ts", "type": "registry:lib" },
@@ -249,7 +256,8 @@
 				{ "path": "src/lib/components/pdf-editor/export-pdf.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/signatures.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/rasterize.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/pdf-editor/capture.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/pdf-editor/capture.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/print.ts", "type": "registry:lib" }
 			],
 			"registryDependencies": ["pdf-viewer", "engines", "virtual-list"],
 			"dependencies": ["pdf-lib@^1.17.1", "signature_pad@^5.1.4"]

@@ -66,6 +66,41 @@ export function moveEditPage(state: PdfEditState, fromIndex: number, toIndex: nu
 	return { pages };
 }
 
+/** Rotate every page in `indices` a quarter turn. */
+export function rotateEditPages(state: PdfEditState, indices: number[], direction: PdfRotateDirection): PdfEditState {
+	return indices.reduce((next, index) => rotateEditPage(next, index, direction), state);
+}
+
+/** Remove the pages in `indices`; like upstream, a selection covering every page removes nothing. */
+export function deleteEditPages(state: PdfEditState, indices: number[]): PdfEditState {
+	const remove = new Set(indices);
+	const pages = state.pages.filter((_, index) => !remove.has(index));
+	return pages.length === 0 || pages.length === state.pages.length ? state : { pages };
+}
+
+/** True for a non-empty run of consecutive, ascending indexes. */
+export function isContiguous(indices: number[]): boolean {
+	return indices.length > 0 && indices.every((value, i) => i === 0 || value === indices[i - 1]! + 1);
+}
+
+/**
+ * Move a contiguous block of pages one step, like upstream: the neighbour
+ * moves to the other side of the block. Gaps and edges return the state unchanged.
+ */
+export function moveEditBlock(state: PdfEditState, indices: number[], delta: -1 | 1): PdfEditState {
+	if (!isContiguous(indices)) return state;
+	const first = indices[0]!;
+	const last = indices[indices.length - 1]!;
+	if (delta < 0) return first === 0 ? state : moveEditPage(state, first - 1, last);
+	return last >= state.pages.length - 1 ? state : moveEditPage(state, last + 1, first);
+}
+
+/** Insert pages before `index` (clamped). */
+export function insertEditPages(state: PdfEditState, index: number, pages: EditedPdfPage[]): PdfEditState {
+	const at = Math.min(Math.max(Math.floor(index), 0), state.pages.length);
+	return { pages: [...state.pages.slice(0, at), ...pages, ...state.pages.slice(at)] };
+}
+
 /**
  * Build the edited PDF bytes: source pages kept in the edited order with
  * per-page rotations applied on top of any rotation the source page already

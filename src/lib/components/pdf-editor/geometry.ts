@@ -237,10 +237,32 @@ export function selectionPageRects(
 export function annotationBounds(annotation: PdfEditorAnnotation, defaultStroke = 2): PdfEditorRect {
 	const stroke = annotation.strokeWidth ?? defaultStroke;
 	if (annotation.paths?.length) return inflateRect(boundingRectOfPoints(annotation.paths.flat()), stroke);
+	if (annotation.vertices?.length) return inflateRect(boundingRectOfPoints(annotation.vertices), stroke);
 	if (annotation.points) {
 		const arrow = annotation.tool === 'lineArrow' ? Math.max(8, stroke * 4) : 0;
 		return inflateRect(boundingRectOfPoints(annotation.points), stroke + arrow);
 	}
+	if (annotation.tool === 'replaceText' && annotation.rects?.length) {
+		const caret = caretRect(annotation.rects);
+		return boundingRect([...annotation.rects, caret]);
+	}
 	if (annotation.rects?.length) return boundingRect(annotation.rects);
 	return annotation.rect;
+}
+
+/** The caret of an insert or replace text mark: under the end of the last selected line. */
+export function caretRect(rects: readonly PdfEditorRect[]): PdfEditorRect {
+	const last = rects[rects.length - 1] ?? { x: 0, y: 0, width: 0, height: 10 };
+	const height = Math.max(4, last.height * 0.6);
+	const width = height;
+	return { x: last.x + last.width - width / 2, y: last.y + last.height - height / 2, width, height };
+}
+
+/** Caret glyph corners (left, apex, right) inside its box. */
+export function caretPoints(rect: PdfEditorRect): PdfEditorPoint[] {
+	return [
+		{ x: rect.x, y: rect.y + rect.height },
+		{ x: rect.x + rect.width / 2, y: rect.y },
+		{ x: rect.x + rect.width, y: rect.y + rect.height }
+	];
 }
