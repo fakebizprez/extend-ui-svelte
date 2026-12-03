@@ -214,27 +214,6 @@ const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {
 		'onPagePointerUp',
 		'onPagePointerCancel'
 	],
-	'pdf-editor/PdfEditor.svelte': [
-		'defaultMode',
-		'annotationAuthor',
-		'colorPresets',
-		'features',
-		'toolbarActions',
-		'selectionActions',
-		'persistSignatures',
-		'stampManifests',
-		'signatureFontsStylesheetUrl',
-		'resolveScrollAreaViewport',
-		'renderPageOverlay',
-		'onModeChange',
-		'onAnnotationEvent',
-		'onAnnotationsChange',
-		'onFormValuesChange',
-		'onRedactionsApplied',
-		'onCapture',
-		'onToast',
-		'onSelectionAction'
-	],
 	'toggle/ToggleGroupItem.svelte': ['className', 'variant', 'size']
 };
 

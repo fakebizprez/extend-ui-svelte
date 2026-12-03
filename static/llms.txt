@@ -23,7 +23,7 @@
 
 ## Editors
 
-- [PDF Editor](https://extend-ui-svelte.linehaul.ai/pdf-editor): PDF viewer with annotation and page editing tools.
+- [PDF Editor](https://extend-ui-svelte.linehaul.ai/pdf-editor): PDF editor with annotations, signatures, forms, redaction, search and undo.
 - [DOCX Editor](https://extend-ui-svelte.linehaul.ai/docx-editor): Word document editor with tables, images, fonts, tracked changes and undo.
 - [XLSX Editor](https://extend-ui-svelte.linehaul.ai/xlsx-editor): Spreadsheet editor with range selection, copy and paste, undo and formatting-safe export.
 - [E-Signature](https://extend-ui-svelte.linehaul.ai/e-signature): Signature, initials and date fields on a PDF for several signers, with status and signed export.

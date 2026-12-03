@@ -140,6 +140,20 @@ describe('exportEditedPdf', () => {
 		expect(await pageSizes(exported)).toEqual([{ width: 100, rotation: 180 }]);
 	});
 
+	it('keeps the AcroForm form fields of kept pages', async () => {
+		const doc = await PDFDocument.create();
+		const first = doc.addPage([100, 100]);
+		doc.addPage([200, 200]);
+		const name = doc.getForm().createTextField('name');
+		name.setText('Ada');
+		name.addToPage(first, { x: 10, y: 10, width: 50, height: 20 });
+		const source = await doc.save();
+
+		const exported = await exportEditedPdf(source, rotateEditPage(createEditState(2), 1, 'clockwise'));
+		const fields = (await PDFDocument.load(exported)).getForm().getFields();
+		expect(fields.map((field) => field.getName())).toEqual(['name']);
+	});
+
 	it('round-trips an unedited document with identical page sizes', async () => {
 		const source = await threePageSource();
 		const exported = await exportEditedPdf(source, createEditState(3));

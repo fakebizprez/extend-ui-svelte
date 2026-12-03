@@ -2,9 +2,44 @@
 	MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 	Deliberate changes vs the React PDFEditor (also listed on the docs page):
 	- The upstream editor is built on the React-only @embedpdf plugin stack;
-	  this port covers document-level edits only: per-page rotate, delete,
-	  reorder, reset, and download. Annotate, sign, forms, redact, search,
-	  print, password prompts, and the imperative handle are not ported.
+	  this port rebuilds it on PDF.js (display) and pdf-lib (saving): page
+	  edits, annotate, sign, forms, redact, search, the text selection menu,
+	  area capture and undo/redo. Print, password prompts, and the imperative
+	  handle are not ported.
+	- Annotate: upstream's markup, pen, text box, sticky note and shape tools
+	  (not ported: polyline, polygon, image stamps, links, insert/replace
+	  text). Annotations are plain JSON (PdfEditorAnnotation) in page space;
+	  onAnnotationEvent and onAnnotationsChange receive that shape instead of
+	  EmbedPDF objects. The Comments panel lists annotations with their
+	  comment; comment replies are not ported.
+	- Sign: upstream's Create signature dialog (draw with signature_pad,
+	  type in upstream's script fonts, or upload an image; signature and
+	  initials) and saved-signatures panel. persistSignatures keeps the
+	  library in localStorage under upstream's key (or a custom one);
+	  entries are plain JSON (PdfEditorSignatureEntry) rather than EmbedPDF's
+	  format. A placed signature is an image stamp annotation that can be
+	  moved, resized and deleted; Date adds today's date as a text box.
+	- Forms: AcroForm fields are read with pdf-lib when Forms mode first
+	  opens and filled through HTML controls over the page (text, checkbox,
+	  radio, dropdown, list box); outside Forms mode, changed values are
+	  drawn read-only. Keystrokes in one field are one undo step.
+	  onFormValuesChange receives every field's value. The Forms panel has
+	  Export values, Import values and Clear. Download writes the values and
+	  regenerates field appearances with pdf-lib. Not ported: form design
+	  mode (adding or editing fields), signature and button fields.
+	- Redact: upstream's Mark text and Mark area tools, Apply all / Clear,
+	  and the Redactions panel; applying confirms first. Applied marks are
+	  never undone and remove the annotations under them. On download each
+	  redacted page is replaced by one PDF.js-rendered image of itself (marks
+	  black, fields and annotations under them deleted): no text, fonts or
+	  vector content remain on it (see export-pdf.ts for the exact
+	  guarantee). In the editor such a page has no text layer, search and the
+	  form layer skip what is under the marks, and annotations drawn over an
+	  applied mark later are not saved. onRedactionsApplied also receives the
+	  applied marks. Not ported: the combined Redact tool.
+	- Search (⌘/Ctrl F) reuses the PDF viewer's PDF.js text search: results
+	  follow the edited page order and skip deleted pages; the search
+	  popover's highlights show while it is open.
 	- Rendering runs on the shared PDF.js engine wrapper (#lib/engines/pdf)
 	  and download runs on pdf-lib, both loaded on the client.
 	- The layout is a page list beside a single-page preview instead of the
@@ -12,12 +47,33 @@
 	  thumbnail listbox; rotate/move/delete act on the one selected page from a
 	  toolbar. Not ported: multi-page selection, insert blank page, append PDF,
 	  extract pages. Delete confirms in-component and keeps the last page.
+	- toolbarActions and renderPageOverlay are snippets instead of a React
+	  node and a render prop; renderPageOverlay is laid out in unrotated page
+	  space and gets the page's edit rotation (upstream passes 0).
+	- Capture area as image (toolbar camera) captures one marquee area like
+	  upstream: a PNG at scale 2 in the Captured area dialog (Copy image,
+	  Download) and onCapture with upstream's CaptureAreaEvent shape
+	  (pageIndex of the source file, rect as origin/size in page space).
+	  The image is cut from the exported page rendered by PDF.js, so it has
+	  every edit and applied redactions are black; it shows the page as the
+	  editor does (edit rotation applied).
+	- Selecting text with no tool active shows upstream's selection menu
+	  (Copy, markup, Comment, Mark for redaction, selectionActions with
+	  upstream's payload). Not ported: Add link and action icons.
+	- Notices show in a bar under the toolbar instead of a toast; onToast
+	  receives them instead, like upstream.
 	- Dark mode is parent-controlled (isDark + onIsDarkChange) per project
 	  contract; the editor never renders its own dark toggle.
 	- `class` and `className` are both accepted and merged.
-	- Shortcuts: ⌘/Ctrl S, =, -, 0 only (undo/redo, print, search not ported).
+	- Undo/redo is one history of immutable document snapshots covering every
+	  edit (pages, annotations, form values, redaction marks); applied
+	  redactions are never undone. Shortcuts: ⌘/Ctrl Z, ⌘/Ctrl ⇧Z, Ctrl Y,
+	  ⌘/Ctrl S, =, -, 0 (print not ported).
 	- Extra props: `onPagesChange`, `height`, `pageWidth`/`pageHeight`
 	  (fallback page size when the engine cannot report sizes).
+	- Not accepted: `stampManifests` (stamp libraries are not ported) and
+	  `resolveScrollAreaViewport` (the port's preview is not upstream's
+	  scroll area).
 -->
 <script lang="ts" module>
 	// Shared by every editor instance so each loaded document gets a unique id.
@@ -25,10 +81,74 @@
 </script>
 
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, type Snippet } from 'svelte';
 	import { VirtualList } from '../../virtual-list/index.js';
 	import type { PdfEngine, PdfPageSize } from '../../engines/pdf/index.js';
 	import PdfPage from '../pdf-viewer/PdfPage.svelte';
+	import type { PdfTextMatch } from '../pdf-viewer/text-search.js';
+	import type { PdfViewerPageOverlayProps } from '../pdf-viewer/types.js';
+	import { exportEditorPdf } from './export-pdf.js';
+	import PdfEditorSearch, { type PdfEditorSearchResults } from './PdfEditorSearch.svelte';
+	import PdfEditorRibbon from './PdfEditorRibbon.svelte';
+	import PdfEditorPageLayer from './PdfEditorPageLayer.svelte';
+	import PdfEditorAnnotationPanel from './PdfEditorAnnotationPanel.svelte';
+	import PdfEditorFormLayer from './PdfEditorFormLayer.svelte';
+	import PdfEditorFormsPanel from './PdfEditorFormsPanel.svelte';
+	import PdfEditorSignatureDialog from './PdfEditorSignatureDialog.svelte';
+	import PdfEditorSignaturePanel from './PdfEditorSignaturePanel.svelte';
+	import PdfEditorRedactionPanel from './PdfEditorRedactionPanel.svelte';
+	import PdfEditorDialog from './PdfEditorDialog.svelte';
+	import { createPageRasterizer } from './rasterize.js';
+	import PdfEditorCaptureDialog from './PdfEditorCaptureDialog.svelte';
+	import { CAPTURE_IMAGE_TYPE, CAPTURE_SCALE, captureArea, toCaptureRect } from './capture.js';
+	import PdfEditorSelectionMenu from './PdfEditorSelectionMenu.svelte';
+	import { boundingRect, rectsIntersect, selectionPageRects, toNormalizedRect } from './geometry.js';
+	import {
+		DEFAULT_SIGNATURE_FONTS_URL,
+		createSignatureEntry,
+		loadSignatureEntries,
+		saveSignatureEntries,
+		signaturePlacementRect,
+		signatureStorageKey,
+		type PdfEditorSignatureKind
+	} from './signatures.js';
+	import { emptyFormValue, formValuesOf, readFormFields } from './form-fields.js';
+	import {
+		ANNOTATIONS_CHANGE_DEBOUNCE_MS,
+		DEFAULT_ANNOTATION_AUTHOR,
+		DEFAULT_COLOR_PRESETS,
+		DEFAULT_PANEL,
+		NOTE_SIZE,
+		PDF_EDITOR_MODES,
+		TOOL_DEFAULTS,
+		availableModes,
+		resolveFeatures,
+		resolveMode,
+		toolSpec,
+		type PdfEditorLayerShape,
+		type PdfEditorPanel,
+		type PdfEditorTool,
+		type PdfEditorToolStyle
+	} from './constants.js';
+	import type {
+		PdfEditorAnnotation,
+		PdfEditorAnnotationEvent,
+		PdfEditorAnnotationTool,
+		PdfEditorFeatureFlags,
+		PdfEditorFormField,
+		PdfEditorFormValues,
+		PdfEditorMode,
+		PdfEditorRect,
+		PdfEditorRedaction,
+		PdfEditorSelectionAction,
+		PdfEditorSelectionPage,
+		PdfEditorSelectionPayload,
+		PdfEditorCaptureAreaEvent,
+		PdfEditorNoticeTone,
+		PdfEditorSignatureEntry,
+		PdfEditorSignatureImage,
+		PdfEditorToast
+	} from './types.js';
 	import {
 		formatZoomPercent,
 		isZoomMode,
@@ -43,19 +163,62 @@
 	import {
 		createEditState,
 		deleteEditPage,
-		exportEditedPdf,
 		getPdfFileName,
 		moveEditPage,
 		rotateEditPage,
 		type EditedPdfPage,
 		type PdfEditState
 	} from './page-model.js';
+	import {
+		canRedo,
+		canUndo,
+		compactHistory,
+		createHistory,
+		mapHistory,
+		pushHistory,
+		redoHistory,
+		replacePresent,
+		undoHistory,
+		type History
+	} from './history.js';
+	import {
+		addAnnotation,
+		addRedaction,
+		clearRedactions,
+		createAnnotation,
+		createDocumentState,
+		createId,
+		diffAnnotations,
+		pageAnnotations,
+		removeAnnotations,
+		removeRedaction,
+		resizeAnnotation,
+		sameDocumentState,
+		setFormValue,
+		setFormValues,
+		translateAnnotation,
+		updateAnnotation,
+		visibleAnnotations,
+		withAppliedRedactions,
+		withPages,
+		type PdfEditorAnnotationPatch,
+		type PdfEditorDocumentState
+	} from './document-model.js';
 
 	export type PdfEditorZoomLevel = PdfViewerZoomLevel;
 
 	export interface PdfEditorSaveResult {
 		buffer: ArrayBuffer;
 		fileName: string;
+	}
+
+	/** What renderPageOverlay receives: the page size in page space (points), the zoom, and the page's edit rotation. */
+	export interface PdfEditorPageOverlayProps {
+		pageNumber: number;
+		pageWidth: number;
+		pageHeight: number;
+		scale: number;
+		rotation: number;
 	}
 
 	export interface PdfEditorDocumentInfo {
@@ -93,6 +256,40 @@
 		isDark?: boolean;
 		/** Part of the dark-mode contract; the editor itself never toggles dark mode. */
 		onIsDarkChange?: (isDark: boolean) => void;
+		/** Mode the editor opens in. Defaults to 'view'. */
+		defaultMode?: PdfEditorMode;
+		/** Called when the editor mode changes. */
+		onModeChange?: (mode: PdfEditorMode) => void;
+		/** Author written into new annotations. Defaults to 'Guest'. */
+		annotationAuthor?: string;
+		/** Color swatches of the Properties panel. */
+		colorPresets?: string[];
+		/** Feature switches; every feature is on by default. */
+		features?: PdfEditorFeatureFlags;
+		/** Called for each annotation created, updated or deleted, undo and redo included. */
+		onAnnotationEvent?: (event: PdfEditorAnnotationEvent) => void;
+		/** Called with every annotation on a kept page, 400 ms after the last change. */
+		onAnnotationsChange?: (annotations: PdfEditorAnnotation[]) => void;
+		/** Called with every form field value (upstream's getFormValues()) after each change. */
+		onFormValuesChange?: (values: PdfEditorFormValues) => void;
+		/** Called after redaction marks are applied, with the marks applied (upstream passes none). */
+		onRedactionsApplied?: (redactions: PdfEditorRedaction[]) => void;
+		/** Keep saved signatures in localStorage; a string is a custom storage key. Defaults to true. */
+		persistSignatures?: boolean | string;
+		/** Stylesheet for the typed-signature fonts; null loads no web fonts. */
+		signatureFontsStylesheetUrl?: string | null;
+		/** Receives the editor's notices instead of the built-in notice bar, like upstream. */
+		onToast?: (toast: PdfEditorToast) => void;
+		/** Extra actions for the text selection menu; each receives the selection in page coordinates. */
+		selectionActions?: PdfEditorSelectionAction[];
+		/** Called with the action id and the selection when a selectionActions entry runs. */
+		onSelectionAction?: (actionId: string, payload: PdfEditorSelectionPayload) => void;
+		/** Called with each area captured with Capture area as image (upstream's CaptureAreaEvent shape). */
+		onCapture?: (event: PdfEditorCaptureAreaEvent) => void;
+		/** Extra toolbar content, shown before Download (upstream's toolbarActions node). */
+		toolbarActions?: Snippet;
+		/** Content over the previewed page, laid out in unrotated page space (upstream's render prop). */
+		renderPageOverlay?: Snippet<[PdfEditorPageOverlayProps]>;
 		/** Body height in px. */
 		height?: number;
 		/** Fallback page CSS width in px at zoom 1, used until real sizes are known. */
@@ -134,6 +331,23 @@
 		onSave,
 		onPdfUpload,
 		isDark = false,
+		defaultMode = 'view',
+		onModeChange,
+		annotationAuthor = DEFAULT_ANNOTATION_AUTHOR,
+		colorPresets = [...DEFAULT_COLOR_PRESETS],
+		features,
+		onAnnotationEvent,
+		onAnnotationsChange,
+		onFormValuesChange,
+		onRedactionsApplied,
+		persistSignatures = true,
+		signatureFontsStylesheetUrl = DEFAULT_SIGNATURE_FONTS_URL,
+		onToast,
+		toolbarActions,
+		renderPageOverlay,
+		selectionActions = [],
+		onSelectionAction,
+		onCapture,
 		height = 600,
 		pageWidth = 612,
 		pageHeight = 792,
@@ -150,7 +364,9 @@
 	let numPages = $state(0);
 	let pageSizes: PdfPageSize[] = $state.raw([]);
 	let loaded = $state.raw<EditorSource | null>(null);
-	let editState: PdfEditState = $state({ pages: [] });
+	// One immutable document value per step, so undo/redo covers every edit.
+	let history: History<PdfEditorDocumentState> = $state.raw(createHistory(createDocumentState(0)));
+	const doc = $derived(history.present);
 	let selectedIndex = $state(0);
 	// svelte-ignore state_referenced_locally: `defaultZoom` is intentionally uncontrolled after mount.
 	let zoomLevel: PdfEditorZoomLevel = $state(defaultZoom);
@@ -161,6 +377,47 @@
 	let upload = $state.raw<{ file: File; forSrc: PdfEditorProps['src'] } | null>(null);
 	let exporting = $state(false);
 	let exportError = $state('');
+	let searchOpen = $state(false);
+
+	const resolvedFeatures = $derived(resolveFeatures(features));
+	const modeSpecs = $derived(
+		PDF_EDITOR_MODES.filter((spec) => availableModes(resolvedFeatures).includes(spec.id))
+	);
+	// svelte-ignore state_referenced_locally: `defaultMode` only seeds the mode, like upstream.
+	let requestedMode: PdfEditorMode = $state(defaultMode);
+	const mode = $derived(resolveMode(requestedMode, resolvedFeatures));
+	let tool = $state<PdfEditorTool>('select');
+	let selectedIds: string[] = $state.raw([]);
+	// svelte-ignore state_referenced_locally: the first panel follows the starting mode.
+	let panel: PdfEditorPanel | null = $state(DEFAULT_PANEL[resolveMode(defaultMode, resolveFeatures(features))]);
+	let toolStyles: Record<PdfEditorAnnotationTool, PdfEditorToolStyle> = $state(structuredClone(TOOL_DEFAULTS));
+	let searchResults: PdfEditorSearchResults = $state.raw({ matches: [], active: 0 });
+	// AcroForm fields, read with pdf-lib the first time Forms mode opens.
+	let formFields: PdfEditorFormField[] = $state.raw([]);
+	let formFieldsStatus: 'idle' | 'loading' | 'ready' = $state('idle');
+	/** The text field being typed into: its keystrokes share one undo step. */
+	let typingField: string | null = null;
+	/** The loaded source's bytes, fetched once for URL sources. */
+	let sourceBytesCache: { source: EditorSource; bytes: Promise<Uint8Array> } | null = null;
+	// Sign mode: the saved-signature library and the signature waiting to be placed.
+	let signatures: PdfEditorSignatureEntry[] = $state.raw([]);
+	let placement = $state<{ entryId: string; kind: PdfEditorSignatureKind } | null>(null);
+	let signatureDialogOpen = $state(false);
+	// Redact mode: the mark picked in the panel, and the marks waiting for confirmation (null: all).
+	let activeRedactionId: string | null = $state(null);
+	let redactConfirm = $state<{ ids: string[] | null } | null>(null);
+	// Capture area as image: busy while rendering, then the Captured area dialog.
+	let capturing = $state(false);
+	let captured = $state.raw<{ pageNumber: number; blob: Blob } | null>(null);
+	/** Id of the loaded document, for selection payloads. */
+	let documentId = $state('');
+	// Upstream's text selection menu: the selected text on the previewed page and where the menu sits.
+	let textSelection = $state.raw<{
+		pageNumber: number;
+		rects: PdfEditorRect[];
+		text: string;
+		at: { x: number; y: number; below: boolean };
+	} | null>(null);
 
 	const input = $derived(upload && upload.forSrc === src ? upload.file : src);
 	const rootClass = $derived(
@@ -182,12 +439,563 @@
 		)
 	);
 	const selectedSafeIndex = $derived(
-		editState.pages.length === 0 ? -1 : Math.min(selectedIndex, editState.pages.length - 1)
+		doc.pages.length === 0 ? -1 : Math.min(selectedIndex, doc.pages.length - 1)
 	);
 	const activePage = $derived(selectedSafeIndex < 0 ? 0 : selectedSafeIndex + 1);
 	const selectedPage = $derived(
-		selectedSafeIndex < 0 ? null : editState.pages[selectedSafeIndex]
+		selectedSafeIndex < 0 ? null : doc.pages[selectedSafeIndex]
 	);
+
+	const sourceOrder = $derived(doc.pages.map((page) => page.sourcePage));
+	const editable = $derived(canEdit && (mode === 'annotate' || mode === 'sign'));
+	const visible = $derived(visibleAnnotations(doc));
+	// Annotations in edited page order, for the Comments panel.
+	const orderedAnnotations = $derived(
+		[...visible].sort((a, b) => sourceOrder.indexOf(a.pageNumber) - sourceOrder.indexOf(b.pageNumber))
+	);
+	const selection = $derived(selectedIds.filter((id) => visible.some((item) => item.id === id)));
+	const previewAnnotations = $derived(selectedPage ? pageAnnotations(doc, selectedPage.sourcePage) : []);
+	// Pending marks on kept pages, and what the previewed page shows of them and of applied ones.
+	const pendingMarks = $derived(doc.redactions.filter((mark) => sourceOrder.includes(mark.pageNumber)));
+	const previewMarks = $derived(
+		selectedPage ? doc.redactions.filter((mark) => mark.pageNumber === selectedPage.sourcePage) : []
+	);
+	const previewRedacted = $derived(selectedPage ? redactedRectsOf(selectedPage.sourcePage) : []);
+	const activeAnnotationTool = $derived(annotationToolOf(tool));
+	const activeToolStyle = $derived(activeAnnotationTool ? toolStyles[activeAnnotationTool] : null);
+	const sidePanel = $derived.by(() => {
+		if (!canEdit || !panel) return null;
+		const allowed: Record<PdfEditorMode, PdfEditorPanel[]> = {
+			view: [],
+			annotate: resolvedFeatures.comments ? ['properties', 'comments'] : ['properties'],
+			sign: ['signatures'],
+			forms: ['forms'],
+			redact: ['redactions']
+		};
+		return allowed[mode].includes(panel) ? panel : null;
+	});
+
+	const signatureKey = $derived(signatureStorageKey(persistSignatures));
+	// A placement only lasts while the signature tool is active.
+	const activePlacement = $derived(tool === 'signature' ? placement : null);
+
+	// Load the saved signatures for the storage key (client only).
+	$effect(() => {
+		const key = signatureKey;
+		if (!key || typeof localStorage === 'undefined') return;
+		signatures = loadSignatureEntries(localStorage, key);
+	});
+
+	function setSignatures(next: PdfEditorSignatureEntry[]): void {
+		signatures = next;
+		if (signatureKey && typeof localStorage !== 'undefined') saveSignatureEntries(localStorage, signatureKey, next);
+	}
+
+	function saveSignature(
+		signature: PdfEditorSignatureImage,
+		initials: PdfEditorSignatureImage | undefined,
+		drawn: PdfEditorSignatureKind
+	): void {
+		setSignatures([...signatures, createSignatureEntry(signature, initials)]);
+		signatureDialogOpen = false;
+		panel = 'signatures';
+		notify(drawn === 'signature' ? 'Signature saved.' : 'Initials saved.', 'success');
+	}
+
+	function deleteSignature(entryId: string): void {
+		setSignatures(signatures.filter((entry) => entry.id !== entryId));
+		if (placement?.entryId === entryId) {
+			placement = null;
+			if (tool === 'signature') tool = 'select';
+		}
+	}
+
+	/** Upstream's togglePlacement: the next click on the page places this signature. */
+	function togglePlacement(entryId: string, kind: PdfEditorSignatureKind): void {
+		if (activePlacement?.entryId === entryId && activePlacement.kind === kind) {
+			placement = null;
+			tool = 'select';
+			return;
+		}
+		placement = { entryId, kind };
+		tool = 'signature';
+		selectedIds = [];
+	}
+
+	/** Place the pending signature centred on a page point. */
+	function placeSignature(point: { x: number; y: number }, pageNumber: number, pageSize: { width: number; height: number }): void {
+		const current = activePlacement;
+		const entry = current && signatures.find((item) => item.id === current.entryId);
+		const image = entry && current ? (current.kind === 'initials' ? entry.initials : entry.signature) : undefined;
+		if (!current || !image) return;
+		const annotation = createAnnotation({
+			tool: current.kind,
+			pageNumber,
+			rect: signaturePlacementRect(image, point, current.kind, pageSize),
+			color: '#000000',
+			author: annotationAuthor,
+			imageDataUrl: image.dataUrl
+		});
+		commit(addAnnotation(doc, annotation));
+		selectedIds = [annotation.id];
+		placement = null;
+		tool = 'select';
+	}
+
+	/** Upstream's Date tool: a text box with today's date. */
+	function placeDate(point: { x: number; y: number }, pageNumber: number, pageSize: { width: number; height: number }): void {
+		const style = toolStyles.freeText;
+		const text = new Date().toLocaleDateString();
+		const rect = clampToPage(
+			{
+				x: point.x,
+				y: point.y,
+				width: Math.ceil(text.length * style.fontSize * 0.6 + 8),
+				height: Math.ceil(style.fontSize * 1.25 + 8)
+			},
+			pageSize
+		);
+		const annotation = createAnnotation({
+			tool: 'freeText',
+			pageNumber,
+			rect,
+			color: style.color,
+			opacity: style.opacity,
+			author: annotationAuthor,
+			contents: text,
+			fontSize: style.fontSize
+		});
+		commit(addAnnotation(doc, annotation));
+		selectedIds = [annotation.id];
+		tool = 'select';
+	}
+
+	/** The annotation a ribbon tool creates, if any. */
+	function annotationToolOf(value: PdfEditorTool): PdfEditorAnnotationTool | null {
+		if (value === 'date') return 'freeText';
+		return toolSpec(value)?.id ?? null;
+	}
+
+	function setMode(next: PdfEditorMode): void {
+		if (next === mode) return;
+		requestedMode = next;
+		textSelection = null;
+		tool = 'select';
+		selectedIds = [];
+		panel = DEFAULT_PANEL[next];
+		onModeChange?.(next);
+	}
+
+	function togglePanel(next: PdfEditorPanel): void {
+		panel = panel === next ? null : next;
+	}
+
+	const STROKED_TOOLS = new Set<PdfEditorAnnotationTool>(['ink', 'inkHighlighter', 'square', 'circle', 'line', 'lineArrow']);
+	const MARKUP_TOOLS = new Set<PdfEditorAnnotationTool>(['highlight', 'underline', 'strikeout', 'squiggly']);
+
+	/** Keep a new box on the page. */
+	function clampToPage(rect: PdfEditorRect, size: { width: number; height: number }): PdfEditorRect {
+		return {
+			...rect,
+			x: Math.min(Math.max(rect.x, 0), Math.max(0, size.width - rect.width)),
+			y: Math.min(Math.max(rect.y, 0), Math.max(0, size.height - rect.height))
+		};
+	}
+
+	/** Turn what a tool made on the page into a document change. */
+	function handleShape(shape: PdfEditorLayerShape): void {
+		const page = selectedPage;
+		if (!page) return;
+		const pageSize = baseSizes[page.sourcePage - 1] ?? { width: pageWidth, height: pageHeight };
+		if (shape.tool === 'redactText' || shape.tool === 'redactArea') {
+			markRedaction(shape, page.sourcePage);
+			return;
+		}
+		if (shape.tool === 'capture') {
+			void captureRect(shape.rect);
+			return;
+		}
+		if (shape.tool === 'signature') {
+			placeSignature(shape.rect, page.sourcePage, pageSize);
+			return;
+		}
+		if (shape.tool === 'date') {
+			placeDate(shape.rect, page.sourcePage, pageSize);
+			return;
+		}
+		const annotationTool = annotationToolOf(shape.tool);
+		if (!annotationTool) return;
+		const style = toolStyles[annotationTool];
+		let rect = shape.rect;
+		let contents = '';
+		if (annotationTool === 'textComment') {
+			rect = clampToPage({ x: rect.x - NOTE_SIZE.width / 2, y: rect.y - NOTE_SIZE.height / 2, ...NOTE_SIZE }, pageSize);
+		} else if (annotationTool === 'freeText') {
+			contents = shape.text ?? '';
+		}
+		const annotation = createAnnotation({
+			tool: annotationTool,
+			pageNumber: page.sourcePage,
+			rect,
+			color: style.color,
+			opacity: style.opacity,
+			author: annotationAuthor,
+			contents,
+			strokeWidth: STROKED_TOOLS.has(annotationTool) ? style.strokeWidth : undefined,
+			fontSize: annotationTool === 'freeText' ? style.fontSize : undefined,
+			rects: shape.rects,
+			paths: shape.paths,
+			points: shape.points,
+			text: MARKUP_TOOLS.has(annotationTool) ? shape.text : undefined
+		});
+		commit(addAnnotation(doc, annotation));
+		selectedIds = [annotation.id];
+		if (annotationTool === 'textComment' && resolvedFeatures.comments) panel = 'comments';
+	}
+
+	/** A pending mark from the Mark text or Mark area tool: editable and undoable until applied. */
+	function markRedaction(shape: PdfEditorLayerShape, pageNumber: number): void {
+		const mark: PdfEditorRedaction = {
+			id: createId('redaction'),
+			kind: shape.tool === 'redactText' ? 'text' : 'area',
+			pageNumber,
+			rect: shape.rect,
+			rects: shape.rects?.length ? shape.rects : [shape.rect],
+			...(shape.tool === 'redactText' && shape.text ? { text: shape.text } : {})
+		};
+		commit(addRedaction(doc, mark));
+		activeRedactionId = mark.id;
+	}
+
+	/** Content under an applied redaction is gone: search and the form layer skip it. */
+	function isRedacted(pageNumber: number, rect: PdfEditorRect): boolean {
+		return doc.appliedRedactions.some(
+			(mark) => mark.pageNumber === pageNumber && mark.rects.some((box) => rectsIntersect(box, rect))
+		);
+	}
+
+	/** Room the selection menu needs above the selection, in px. */
+	const MENU_ROOM = 48;
+
+	/** Read the browser's text selection on the previewed page when a press ends. */
+	function readTextSelection(): void {
+		const page = selectedPage;
+		const root = preview;
+		const selection = window.getSelection();
+		if (!page || !root || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+			textSelection = null;
+			return;
+		}
+		if (!root.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+		const layer = root.querySelector<HTMLElement>('[data-testid="pdf-editor-page-layer"]');
+		if (!layer) return;
+		const clientRects: { left: number; top: number; right: number; bottom: number }[] = [];
+		for (let index = 0; index < selection.rangeCount; index += 1) {
+			clientRects.push(...Array.from(selection.getRangeAt(index).getClientRects()));
+		}
+		const pageSize = baseSizes[page.sourcePage - 1] ?? { width: pageWidth, height: pageHeight };
+		const rects = selectionPageRects(clientRects, layer.getBoundingClientRect(), zoom, page.rotation, pageSize);
+		const text = selection.toString().trim();
+		if (!rects.length || !text) {
+			textSelection = null;
+			return;
+		}
+		const body = (root.parentElement ?? root).getBoundingClientRect();
+		const left = Math.min(...clientRects.map((rect) => rect.left));
+		const right = Math.max(...clientRects.map((rect) => rect.right));
+		const top = Math.min(...clientRects.map((rect) => rect.top));
+		const bottom = Math.max(...clientRects.map((rect) => rect.bottom));
+		const below = top - body.top < MENU_ROOM;
+		textSelection = {
+			pageNumber: page.sourcePage,
+			rects,
+			text,
+			at: { x: (left + right) / 2 - body.left, y: (below ? bottom : top) - body.top, below }
+		};
+	}
+
+	$effect(() => {
+		if (tool !== 'select' || !canEdit) return;
+		const onPointerUp = () => readTextSelection();
+		const onPointerDown = (event: PointerEvent) => {
+			if (event.target instanceof Element && event.target.closest('.pdf-editor-selection-menu')) return;
+			textSelection = null;
+		};
+		document.addEventListener('pointerup', onPointerUp);
+		document.addEventListener('pointerdown', onPointerDown);
+		return () => {
+			document.removeEventListener('pointerup', onPointerUp);
+			document.removeEventListener('pointerdown', onPointerDown);
+		};
+	});
+
+	function closeTextSelection(clear: boolean): void {
+		if (clear) window.getSelection()?.removeAllRanges();
+		textSelection = null;
+	}
+
+	/** Upstream's selection payload: page coordinates, normalized ones, and the text. */
+	function selectionPayload(selected: NonNullable<typeof textSelection>): PdfEditorSelectionPayload {
+		const pageSize = baseSizes[selected.pageNumber - 1] ?? { width: pageWidth, height: pageHeight };
+		const rect = boundingRect(selected.rects);
+		const page: PdfEditorSelectionPage = {
+			pageIndex: selected.pageNumber - 1,
+			pageNumber: selected.pageNumber,
+			pageSize: { width: pageSize.width, height: pageSize.height },
+			rect,
+			rects: selected.rects,
+			normalizedRect: toNormalizedRect(rect, pageSize),
+			normalizedRects: selected.rects.map((item) => toNormalizedRect(item, pageSize))
+		};
+		return { ...page, documentId, text: selected.text, pages: [page] };
+	}
+
+	function runSelectionAction(action: PdfEditorSelectionAction): void {
+		const selected = textSelection;
+		if (!selected) return;
+		const payload = selectionPayload(selected);
+		action.onSelect?.(payload);
+		onSelectionAction?.(action.id, payload);
+		closeTextSelection(!action.keepSelection);
+	}
+
+	async function copySelection(): Promise<void> {
+		const selected = textSelection;
+		if (!selected) return;
+		closeTextSelection(true);
+		try {
+			await navigator.clipboard.writeText(selected.text);
+		} catch {
+			notify('The text could not be copied.', 'error');
+		}
+	}
+
+	/** Highlight, underline or strike out the selection; Comment also opens the Comments panel. */
+	function markupSelection(markup: 'highlight' | 'underline' | 'strikeout', comment = false): void {
+		const selected = textSelection;
+		if (!selected) return;
+		closeTextSelection(true);
+		if (comment) setMode('annotate');
+		handleShape({ tool: markup, rect: boundingRect(selected.rects), rects: selected.rects, text: selected.text });
+		if (comment) panel = 'comments';
+	}
+
+	/** Upstream's Mark for redaction: a pending text mark, shown in the Redactions panel. */
+	function redactSelection(): void {
+		const selected = textSelection;
+		if (!selected) return;
+		closeTextSelection(true);
+		setMode('redact');
+		markRedaction({ tool: 'redactText', rect: boundingRect(selected.rects), rects: selected.rects, text: selected.text }, selected.pageNumber);
+		panel = 'redactions';
+	}
+
+	/** Applied redaction boxes of a source page. */
+	function redactedRectsOf(pageNumber: number): PdfEditorRect[] {
+		return doc.appliedRedactions.filter((mark) => mark.pageNumber === pageNumber).flatMap((mark) => mark.rects);
+	}
+
+	/** Show a mark from the Redactions panel on its page. */
+	function focusRedaction(mark: PdfEditorRedaction): void {
+		activeRedactionId = mark.id;
+		const index = doc.pages.findIndex((page) => page.sourcePage === mark.pageNumber);
+		if (index < 0) return;
+		select(index);
+		void tick().then(() => {
+			const shown = preview?.querySelector('[data-testid="pdf-editor-redaction-mark"][data-active="true"]');
+			shown?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+		});
+	}
+
+	/** Upstream confirms before applying: the given marks, or every pending one. */
+	function requestApply(ids: string[] | null): void {
+		if (pendingMarks.length === 0) return;
+		redactConfirm = { ids };
+	}
+
+	/**
+	 * Apply marks for good: every stored state gets them as applied (and loses
+	 * the annotations under them), so undo and redo never bring the content
+	 * back; steps left with nothing to undo are dropped.
+	 */
+	function applyMarks(ids: string[] | null): void {
+		redactConfirm = null;
+		const marks = ids ? pendingMarks.filter((mark) => ids.includes(mark.id)) : pendingMarks;
+		if (marks.length === 0) return;
+		const before = doc;
+		typingField = null;
+		history = compactHistory(
+			mapHistory(history, (state) => withAppliedRedactions(state, marks)),
+			sameDocumentState
+		);
+		notifyChange(before, doc);
+		onRedactionsApplied?.([...marks]);
+		notify(`${marks.length} ${marks.length === 1 ? 'redaction' : 'redactions'} applied.`, 'success');
+	}
+
+	function updateSelectedAnnotation(id: string, patch: PdfEditorAnnotationPatch): void {
+		commit(updateAnnotation(doc, id, patch));
+	}
+
+	function deleteAnnotations(ids: readonly string[]): void {
+		if (!ids.length) return;
+		commit(removeAnnotations(doc, ids));
+		selectedIds = selectedIds.filter((id) => !ids.includes(id));
+	}
+
+	/** Select an annotation from a panel and show its page. */
+	function focusAnnotation(annotation: PdfEditorAnnotation): void {
+		selectedIds = [annotation.id];
+		const index = doc.pages.findIndex((page) => page.sourcePage === annotation.pageNumber);
+		if (index >= 0 && index !== selectedSafeIndex) select(index);
+	}
+
+	function setToolStyle(patch: Partial<PdfEditorToolStyle>): void {
+		const target = activeAnnotationTool;
+		if (!target) return;
+		toolStyles[target] = { ...toolStyles[target], ...patch };
+	}
+
+	/** The loaded document's bytes: the source bytes, or the URL fetched once. */
+	function getSourceBytes(source: EditorSource): Promise<Uint8Array> {
+		if (source.kind === 'bytes') return Promise.resolve(source.bytes);
+		if (sourceBytesCache?.source === source) return sourceBytesCache.bytes;
+		const bytes = fetch(source.url).then(async (response) => {
+			if (!response.ok) throw new Error(`Download failed with status ${response.status}.`);
+			return new Uint8Array(await response.arrayBuffer());
+		});
+		const entry = { source, bytes };
+		sourceBytesCache = entry;
+		// A failed fetch is tried again next time.
+		bytes.catch(() => {
+			if (sourceBytesCache === entry) sourceBytesCache = null;
+		});
+		return bytes;
+	}
+
+	// Read the AcroForm fields the first time Forms mode opens for a document.
+	$effect(() => {
+		const source = loaded;
+		if (!source || status !== 'ready' || mode !== 'forms' || formFieldsStatus !== 'idle') return;
+		formFieldsStatus = 'loading';
+		getSourceBytes(source)
+			.then(readFormFields)
+			.then((fields) => {
+				if (loaded !== source) return;
+				formFields = fields;
+				formFieldsStatus = 'ready';
+				// The document's values join every stored state without adding an undo step.
+				const values = formValuesOf(fields);
+				// States that shared a values object keep sharing one, so undo sees no change.
+				const merged: [PdfEditorFormValues, PdfEditorFormValues][] = [];
+				history = mapHistory(history, (state) => {
+					let formValues = merged.find(([from]) => from === state.formValues)?.[1];
+					if (!formValues) {
+						formValues = { ...values, ...state.formValues };
+						merged.push([state.formValues, formValues]);
+					}
+					return { ...state, formValues };
+				});
+			})
+			.catch((failure: unknown) => {
+				if (loaded !== source) return;
+				console.warn('pdf-editor: could not read the form fields.', failure);
+				formFields = [];
+				formFieldsStatus = 'ready';
+			});
+	});
+
+	/** Fill a field. Keystrokes in one text field share an undo step until it loses focus. */
+	function setFieldValue(name: string, value: string, typing: boolean): void {
+		const next = setFormValue(doc, name, value);
+		if (next !== doc) {
+			if (typing && typingField === name) {
+				const before = doc;
+				history = replacePresent(history, next);
+				notifyChange(before, next);
+			} else {
+				commit(next);
+			}
+		}
+		typingField = typing ? name : null;
+	}
+
+	/** Upstream's Forms panel Clear: checkboxes and radios to Off, the rest empty. */
+	function clearFormValues(): void {
+		commit(setFormValues(doc, Object.fromEntries(formFields.map((field) => [field.name, emptyFormValue(field)]))));
+		notify('Form cleared.', 'success');
+	}
+
+	function currentFormValues(): PdfEditorFormValues {
+		return Object.fromEntries(formFields.map((field) => [field.name, doc.formValues[field.name] ?? field.value]));
+	}
+
+	/** Upstream's Export values: the values as `<name>-form-values.json`. */
+	function exportFormValues(): void {
+		const base = getPdfFileName(loaded?.name).replace(/\.pdf$/i, '');
+		saveBlob(
+			new Blob([JSON.stringify(currentFormValues(), null, 2)], { type: 'application/json' }),
+			`${base}-form-values.json`
+		);
+	}
+
+	/** Upstream's Import values: a JSON object of field names to values, as one undo step. */
+	async function importFormValues(file: File): Promise<void> {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(await file.text());
+		} catch {
+			notify('The file is not valid JSON.', 'error');
+			return;
+		}
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			notify('The form values could not be applied.', 'error');
+			return;
+		}
+		const known = new Set(formFields.map((field) => field.name));
+		const values = Object.fromEntries(
+			Object.entries(parsed)
+				.filter(([name]) => known.has(name))
+				.map(([name, value]) => [name, String(value ?? '')])
+		);
+		commit(setFormValues(doc, values));
+		notify('Form values imported.', 'success');
+	}
+
+	/** Show a field's page and focus its control. */
+	function focusFormField(field: PdfEditorFormField): void {
+		const widget = field.widgets[0];
+		if (!widget) return;
+		const index = doc.pages.findIndex((page) => page.sourcePage === widget.pageNumber);
+		if (index < 0) return;
+		if (index !== selectedSafeIndex) select(index);
+		void tick().then(() => {
+			const control = [...(preview?.querySelectorAll<HTMLElement>('[data-field-name]') ?? [])].find(
+				(element) => element.dataset.fieldName === field.name
+			);
+			control?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+			control?.focus({ preventScroll: true });
+		});
+	}
+	// Search highlights of the previewed page, while the search popover is open.
+	const previewHighlights = $derived.by(() => {
+		if (!searchOpen || !selectedPage) return [];
+		const current = searchResults.matches[searchResults.active];
+		return searchResults.matches
+			.filter((match) => match.pageIndex + 1 === selectedPage.sourcePage)
+			.map((match) => ({ rects: match.rects, active: match === current }));
+	});
+
+	/** Show the page of a search result and scroll its highlight into view. */
+	function goToMatch(match: PdfTextMatch): void {
+		const index = doc.pages.findIndex((page) => page.sourcePage === match.pageIndex + 1);
+		if (index < 0) return;
+		select(index);
+		void tick().then(() => {
+			const highlight = preview?.querySelector<HTMLElement>('[data-testid="pdf-search-highlight"][data-active="true"]');
+			highlight?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+		});
+	}
 
 	/** Page size at zoom 1 after the page's edit rotation. */
 	function editedSize(page: EditedPdfPage): PdfPageSize {
@@ -251,10 +1059,14 @@
 		if (!eng) return;
 		loaded = null;
 		pageSizes = [];
+		formFields = [];
+		formFieldsStatus = 'idle';
+		typingField = null;
+		sourceBytesCache = null;
 		if (!value) {
 			status = 'empty';
 			numPages = 0;
-			editState = { pages: [] };
+			history = createHistory(createDocumentState(0));
 			selectedIndex = 0;
 			return;
 		}
@@ -271,22 +1083,23 @@
 				.catch(() => []);
 			if (cancelled) return;
 			documentCounter += 1;
-			const documentId = `pdf-editor-document-${documentCounter}`;
+			const loadedId = `pdf-editor-document-${documentCounter}`;
+			documentId = loadedId;
 			loaded = source;
 			pageSizes = sizes;
 			numPages = count;
 			// Each new document starts at defaultZoom, like upstream.
 			zoomLevel = defaultZoom;
-			editState = createEditState(count);
+			history = createHistory(createDocumentState(count));
 			selectedIndex = 0;
 			status = 'ready';
-			onDocumentLoadSuccess?.({ numPages: count, documentId, fileName: source.name });
+			onDocumentLoadSuccess?.({ numPages: count, documentId: loadedId, fileName: source.name });
 			reportedPage = 0;
 			reportActivePage();
 		})().catch((failure: unknown) => {
 			if (cancelled) return;
 			numPages = 0;
-			editState = { pages: [] };
+			history = createHistory(createDocumentState(0));
 			status = 'error';
 			loadError = failure instanceof Error ? failure.message : 'The PDF could not be loaded.';
 			onDocumentLoadError?.(loadError);
@@ -346,36 +1159,94 @@
 		return () => observer.disconnect();
 	});
 
+	/** Tell the parent what changed between two document states. */
+	function notifyChange(before: PdfEditorDocumentState, after: PdfEditorDocumentState): void {
+		if (before.pages !== after.pages) onPagesChange?.(after.pages);
+		if (before.annotations !== after.annotations) {
+			for (const event of diffAnnotations(before.annotations, after.annotations)) onAnnotationEvent?.(event);
+		}
+		if (before.annotations !== after.annotations || before.pages !== after.pages) scheduleAnnotationsChange();
+		if (before.formValues !== after.formValues) onFormValuesChange?.({ ...after.formValues });
+	}
+
+	let annotationsTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/** Upstream debounces onAnnotationsChange by 400 ms. */
+	function scheduleAnnotationsChange(): void {
+		if (!onAnnotationsChange) return;
+		clearTimeout(annotationsTimer);
+		annotationsTimer = setTimeout(() => onAnnotationsChange?.(visibleAnnotations(doc)), ANNOTATIONS_CHANGE_DEBOUNCE_MS);
+	}
+
+	$effect(() => () => clearTimeout(annotationsTimer));
+
+	/** Record a new document state as one undoable step. */
+	function commit(next: PdfEditorDocumentState): void {
+		const before = doc;
+		typingField = null;
+		if (next === before) return;
+		history = pushHistory(history, next);
+		notifyChange(before, next);
+	}
+
 	function applyEdit(next: PdfEditState): void {
-		editState = next;
-		onPagesChange?.(next.pages);
+		commit(withPages(doc, next));
+	}
+
+	function undo(): void {
+		if (!canUndo(history)) return;
+		const before = doc;
+		typingField = null;
+		history = undoHistory(history);
+		notifyChange(before, doc);
+		reportActivePage();
+	}
+
+	function redo(): void {
+		if (!canRedo(history)) return;
+		const before = doc;
+		typingField = null;
+		history = redoHistory(history);
+		notifyChange(before, doc);
+		reportActivePage();
 	}
 
 	function rotateSelected(direction: 'clockwise' | 'counter-clockwise'): void {
 		if (selectedSafeIndex < 0) return;
-		applyEdit(rotateEditPage(editState, selectedSafeIndex, direction));
+		applyEdit(rotateEditPage(doc, selectedSafeIndex, direction));
 	}
 
 	// Upstream refuses to delete the last page and confirms every delete.
 	const NOTICE_DURATION_MS = 4200;
-	let pageNotice = $state('');
+	let notice: PdfEditorToast | null = $state(null);
 	let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 	let confirmingDelete = $state(false);
+	/** A modal dialog is open: the rest of the editor is inert. */
+	const modalOpen = $derived(
+		confirmingDelete || signatureDialogOpen || redactConfirm !== null || captured !== null
+	);
+	// The selection menu shows while no tool is active and no dialog is open.
+	const selectionMenu = $derived(tool === 'select' && !modalOpen ? textSelection : null);
 	let deleteButton: HTMLButtonElement | null = $state(null);
 	let cancelButton: HTMLButtonElement | null = $state(null);
 	let pageList: HTMLDivElement | null = $state(null);
 
-	function notify(message: string): void {
-		pageNotice = message;
+	/** Upstream's notify: onToast when given, otherwise the editor's own notice bar. */
+	function notify(message: string, tone: PdfEditorNoticeTone = 'info'): void {
+		if (onToast) {
+			onToast({ message, tone });
+			return;
+		}
+		notice = { message, tone };
 		clearTimeout(noticeTimer);
-		noticeTimer = setTimeout(() => (pageNotice = ''), NOTICE_DURATION_MS);
+		noticeTimer = setTimeout(() => (notice = null), NOTICE_DURATION_MS);
 	}
 
 	$effect(() => () => clearTimeout(noticeTimer));
 
 	function requestDelete(): void {
-		if (editState.pages.length <= 1) {
-			notify('A document needs at least one page.');
+		if (doc.pages.length <= 1) {
+			notify('A document needs at least one page.', 'error');
 			return;
 		}
 		confirmingDelete = true;
@@ -426,7 +1297,7 @@
 
 	/** Upstream's thumbnail listbox keys: ArrowUp/ArrowDown/Home/End move the selection. */
 	function handleListKeyDown(event: KeyboardEvent): void {
-		const count = editState.pages.length;
+		const count = doc.pages.length;
 		if (count < 1) return;
 		const current = selectedSafeIndex < 0 ? 0 : selectedSafeIndex;
 		let next: number | null = null;
@@ -459,8 +1330,8 @@
 	}
 
 	function deleteAt(index: number): void {
-		const next = deleteEditPage(editState, index);
-		if (next === editState) return;
+		const next = deleteEditPage(doc, index);
+		if (next.pages === doc.pages) return;
 		// The selection follows its page; deleting the selected page selects the one after it.
 		if (index < selectedIndex) selectedIndex -= 1;
 		selectedIndex = Math.min(selectedIndex, Math.max(0, next.pages.length - 1));
@@ -469,8 +1340,8 @@
 	}
 
 	function move(index: number, delta: -1 | 1): void {
-		const target = Math.min(Math.max(index + delta, 0), editState.pages.length - 1);
-		applyEdit(moveEditPage(editState, index, target));
+		const target = Math.min(Math.max(index + delta, 0), doc.pages.length - 1);
+		applyEdit(moveEditPage(doc, index, target));
 		// The selection follows its page, including when a neighbour swaps past it.
 		if (index === selectedIndex) selectedIndex = target;
 		else if (target === selectedIndex) selectedIndex = index;
@@ -490,7 +1361,7 @@
 
 	/** Upstream's editor shortcuts, for the features this port has. */
 	function handleKeyDown(event: KeyboardEvent): void {
-		if (!canEdit) return;
+		if (!canEdit || modalOpen) return;
 		const target = event.target;
 		if (
 			target instanceof HTMLElement &&
@@ -500,9 +1371,37 @@
 			if (event.key === 'Escape') target.blur();
 			return;
 		}
-		if (!(event.metaKey || event.ctrlKey)) return;
 		const key = event.key;
-		if (key === '=' || key === '+') {
+		if (!(event.metaKey || event.ctrlKey)) {
+			if (key === 'Escape') {
+				if (textSelection) {
+					closeTextSelection(true);
+					return;
+				}
+				// Like upstream: Escape leaves the tool and clears the selection.
+				if (tool === 'select' && !selectedIds.length) return;
+				tool = 'select';
+				selectedIds = [];
+			} else if ((key === 'Delete' || key === 'Backspace') && editable && selection.length) {
+				deleteAnnotations(selection);
+			} else if (key.toLowerCase() === 'v' && editable && !event.altKey) {
+				tool = 'select';
+			} else {
+				return;
+			}
+			event.preventDefault();
+			return;
+		}
+		if (key.toLowerCase() === 'a' && editable) {
+			selectedIds = previewAnnotations.map((item) => item.id);
+		} else if (key.toLowerCase() === 'z') {
+			if (event.shiftKey) redo();
+			else undo();
+		} else if (key.toLowerCase() === 'y') {
+			redo();
+		} else if (key.toLowerCase() === 'f') {
+			searchOpen = true;
+		} else if (key === '=' || key === '+') {
 			zoomLevel = zoomStepByRange(zoom, 1, MIN_ZOOM, MAX_ZOOM);
 		} else if (key === '-') {
 			zoomLevel = zoomStepByRange(zoom, -1, MIN_ZOOM, MAX_ZOOM);
@@ -530,36 +1429,113 @@
 		fileInput.value = '';
 	}
 
+	/** Upstream's Capture area as image: the marquee captures once. */
+	function toggleCapture(): void {
+		textSelection = null;
+		selectedIds = [];
+		tool = tool === 'capture' ? 'select' : 'capture';
+	}
+
+	/**
+	 * Render the area from the exported page, so the image has every edit
+	 * (annotations, form values, signatures, applied redactions) like the download.
+	 */
+	async function captureRect(rect: PdfEditorRect): Promise<void> {
+		const source = loaded;
+		const page = selectedPage;
+		tool = 'select';
+		if (!source || !page || capturing) return;
+		capturing = true;
+		const state = doc;
+		const createEngine = async () => (await import('../../engines/pdf/index.js')).createPdfEngine();
+		try {
+			const sourceBytes = await getSourceBytes(source);
+			const rasterizer = state.appliedRedactions.some((mark) => mark.pageNumber === page.sourcePage)
+				? createPageRasterizer({ createEngine })
+				: null;
+			let bytes: Uint8Array;
+			try {
+				bytes = await exportEditorPdf(sourceBytes, { ...state, pages: [page] }, rasterizer ? { rasterize: rasterizer.rasterize } : {});
+			} finally {
+				void rasterizer?.dispose();
+			}
+			const pageSize = baseSizes[page.sourcePage - 1] ?? { width: pageWidth, height: pageHeight };
+			const blob = await captureArea({ createEngine, bytes, pageNumber: 1, rect, pageSize, rotation: page.rotation });
+			onCapture?.({
+				pageIndex: page.sourcePage - 1,
+				rect: toCaptureRect(rect),
+				blob,
+				imageType: CAPTURE_IMAGE_TYPE,
+				scale: CAPTURE_SCALE
+			});
+			captured = { pageNumber: page.sourcePage, blob };
+		} catch (failure: unknown) {
+			console.error(failure);
+			notify('The area could not be captured.', 'error');
+		} finally {
+			capturing = false;
+		}
+	}
+
+	/** Like upstream: Copy image only where the browser can put images on the clipboard. */
+	function canCopyImage(): boolean {
+		return typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function';
+	}
+
+	async function copyCapture(blob: Blob): Promise<void> {
+		try {
+			await navigator.clipboard.write([new ClipboardItem({ [CAPTURE_IMAGE_TYPE]: blob })]);
+			notify('Image copied to the clipboard.', 'success');
+		} catch {
+			notify('The image could not be copied.', 'error');
+		}
+	}
+
+	function downloadCapture(shot: { pageNumber: number; blob: Blob }): void {
+		const base = getPdfFileName(loaded?.name).replace(/\.pdf$/i, '');
+		saveBlob(shot.blob, `${base}-page-${shot.pageNumber}.png`);
+		captured = null;
+	}
+
+	/** Hand a file to the browser's download. */
+	function saveBlob(blob: Blob, name: string): void {
+		const url = URL.createObjectURL(blob);
+		const anchor = document.createElement('a');
+		anchor.href = url;
+		anchor.setAttribute('download', name);
+		document.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+		URL.revokeObjectURL(url);
+	}
+
 	async function downloadDocument(): Promise<void> {
 		const source = loaded;
-		if (!source || exporting || editState.pages.length === 0) return;
+		if (!source || exporting || doc.pages.length === 0) return;
 		exporting = true;
 		exportError = '';
 		try {
-			let sourceBytes: Uint8Array;
-			if (source.kind === 'bytes') {
-				sourceBytes = source.bytes;
-			} else {
-				const response = await fetch(source.url);
-				if (!response.ok) {
-					throw new Error(`Download failed with status ${response.status}.`);
-				}
-				sourceBytes = new Uint8Array(await response.arrayBuffer());
+			const state = doc;
+			const sourceBytes = await getSourceBytes(source);
+			// Redacted pages are replaced by an image of themselves, rendered by a separate PDF.js engine.
+			const rasterizer =
+				state.appliedRedactions.length > 0
+					? createPageRasterizer({
+							createEngine: async () => (await import('../../engines/pdf/index.js')).createPdfEngine()
+						})
+					: null;
+			let edited: Uint8Array;
+			try {
+				edited = await exportEditorPdf(sourceBytes, state, rasterizer ? { rasterize: rasterizer.rasterize } : {});
+			} finally {
+				void rasterizer?.dispose();
 			}
-			const edited = await exportEditedPdf(sourceBytes, editState);
 			const buffer = edited.buffer.slice(
 				edited.byteOffset,
 				edited.byteOffset + edited.byteLength
 			) as ArrayBuffer;
 			const name = getPdfFileName(source.name);
-			const url = URL.createObjectURL(new Blob([buffer], { type: 'application/pdf' }));
-			const anchor = document.createElement('a');
-			anchor.href = url;
-			anchor.setAttribute('download', name);
-			document.body.appendChild(anchor);
-			anchor.click();
-			anchor.remove();
-			URL.revokeObjectURL(url);
+			saveBlob(new Blob([buffer], { type: 'application/pdf' }), name);
 			onSave?.({ buffer, fileName: name });
 		} catch (failure: unknown) {
 			console.error(failure);
@@ -569,6 +1545,15 @@
 		}
 	}
 </script>
+
+<!-- Thumbnails of redacted pages show the black boxes too. -->
+{#snippet thumbnailRedactions(props: PdfViewerPageOverlayProps)}
+	<svg class="pdf-editor-thumb-redactions" viewBox={`0 0 ${props.pageWidth} ${props.pageHeight}`} aria-hidden="true">
+		{#each redactedRectsOf(props.pageNumber) as rect, index (index)}
+			<rect x={rect.x} y={rect.y} width={rect.width} height={rect.height} fill="#000000" data-testid="pdf-editor-thumb-redacted" />
+		{/each}
+	</svg>
+{/snippet}
 
 <!-- Like upstream, shortcuts are scoped to the focused editor (tabindex -1 lets clicks focus it). -->
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
@@ -584,11 +1569,47 @@
 			role="toolbar"
 			aria-label="PDF editor toolbar"
 			class="pdf-editor-toolbar"
-			inert={confirmingDelete}
+			inert={modalOpen}
 		>
 			<span class="pdf-editor-indicator" data-testid="pdf-editor-page-indicator">
-				Page {editState.pages.length ? activePage : 1} of {editState.pages.length || '–'}
+				Page {doc.pages.length ? activePage : 1} of {doc.pages.length || '–'}
 			</span>
+			<span class="pdf-editor-separator" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="pdf-editor-button"
+				aria-label="Undo"
+				title="Undo (⌘Z)"
+				disabled={!canEdit || !canUndo(history)}
+				onclick={undo}
+			>
+				&#8630;
+			</button>
+			<button
+				type="button"
+				class="pdf-editor-button"
+				aria-label="Redo"
+				title="Redo (⌘⇧Z)"
+				disabled={!canEdit || !canRedo(history)}
+				onclick={redo}
+			>
+				&#8631;
+			</button>
+			{#if modeSpecs.length > 1}
+				<span class="pdf-editor-separator" aria-hidden="true"></span>
+				<div class="pdf-editor-modes" role="group" aria-label="Editor mode">
+					{#each modeSpecs as spec (spec.id)}
+						<button
+							type="button"
+							class="pdf-editor-mode"
+							aria-pressed={mode === spec.id}
+							onclick={() => setMode(spec.id)}
+						>
+							{spec.label}
+						</button>
+					{/each}
+				</div>
+			{/if}
 			<span class="pdf-editor-separator" aria-hidden="true"></span>
 			<button
 				type="button"
@@ -628,13 +1649,44 @@
 			>
 				+
 			</button>
+			{#if resolvedFeatures.capture}
+				<button
+					type="button"
+					class="pdf-editor-button pdf-editor-capture"
+					aria-label="Capture area as image"
+					title="Capture area as image"
+					aria-pressed={tool === 'capture'}
+					disabled={!canEdit || doc.pages.length === 0 || capturing}
+					onclick={toggleCapture}
+				>
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<path d="M4 8h3l2-3h6l2 3h3v11H4z" />
+						<circle cx="12" cy="13" r="3.5" />
+					</svg>
+				</button>
+			{/if}
 			<span class="pdf-editor-separator" aria-hidden="true"></span>
+			{#if toolbarActions}
+				{@render toolbarActions()}
+				<span class="pdf-editor-separator" aria-hidden="true"></span>
+			{/if}
+			<PdfEditorSearch
+				{engine}
+				pageCount={numPages}
+				pages={sourceOrder}
+				disabled={!canEdit}
+				bind:open={searchOpen}
+				onResultsChange={(results) => (searchResults = results)}
+				onNavigate={goToMatch}
+				isHidden={(pageNumber, rect) =>
+					isRedacted(pageNumber, { x: rect.left, y: rect.top, width: rect.width, height: rect.height })}
+			/>
 			{#if showDownload}
 				<button
 					type="button"
 					class="pdf-editor-button pdf-editor-export"
 					aria-label="Download"
-					disabled={!canEdit || editState.pages.length === 0 || exporting}
+					disabled={!canEdit || doc.pages.length === 0 || exporting}
 					onclick={() => void downloadDocument()}
 				>
 					{exporting ? 'Downloading…' : 'Download'}
@@ -664,6 +1716,25 @@
 		</div>
 	{/if}
 
+	{#if showToolbar && canEdit && mode !== 'view'}
+		<div inert={modalOpen}>
+			<PdfEditorRibbon
+				{mode}
+				{tool}
+				features={resolvedFeatures}
+				{panel}
+				selectionCount={selection.length}
+				onToolChange={(next) => (tool = next)}
+				onPanelToggle={togglePanel}
+				onDeleteSelected={() => deleteAnnotations(selection)}
+				onCreateSignature={() => (signatureDialogOpen = true)}
+				pendingRedactions={pendingMarks.length}
+				onApplyRedactions={() => requestApply(null)}
+				onClearRedactions={() => commit(clearRedactions(doc))}
+			/>
+		</div>
+	{/if}
+
 	{#if status === 'loading'}
 		<div class="pdf-editor-state" role="status">Loading PDF…</div>
 	{:else if status === 'error'}
@@ -681,10 +1752,12 @@
 		{#if exportError}
 			<div class="pdf-editor-state pdf-editor-error" role="alert">{exportError}</div>
 		{/if}
-		{#if pageNotice}
-			<div class="pdf-editor-notice" role="alert">{pageNotice}</div>
+		{#if notice}
+			<div class="pdf-editor-notice" data-tone={notice.tone} role={notice.tone === 'error' ? 'alert' : 'status'}>
+				{notice.message}
+			</div>
 		{/if}
-		<div class="pdf-editor-body" style={`height: ${height}px;`} inert={confirmingDelete}>
+		<div class="pdf-editor-body" style={`height: ${height}px;`} inert={modalOpen}>
 			<div class="pdf-editor-sidebar">
 				<!-- Like upstream's pages panel, page actions act on the selection from a toolbar. -->
 				<div
@@ -725,7 +1798,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Move down"
-						disabled={!selectedPage || selectedSafeIndex === editState.pages.length - 1}
+						disabled={!selectedPage || selectedSafeIndex === doc.pages.length - 1}
 						onclick={() => move(selectedSafeIndex, 1)}
 					>
 						&#8595;
@@ -754,7 +1827,7 @@
 					onkeydown={handleListKeyDown}
 					onmousedown={(event) => event.currentTarget.focus({ preventScroll: true })}
 				>
-					<VirtualList tabindex={null} items={editState.pages} itemHeight={ROW_HEIGHT} height={height - ACTIONS_HEIGHT}>
+					<VirtualList tabindex={null} items={doc.pages} itemHeight={ROW_HEIGHT} height={height - ACTIONS_HEIGHT}>
 						{#snippet children(page, index)}
 							{@const thumbScale = thumbnailScale(page)}
 							{@const thumbSize = editedSize(page)}
@@ -780,6 +1853,10 @@
 											rotation={page.rotation}
 											width={thumbSize.width * thumbScale}
 											height={thumbSize.height * thumbScale}
+											textLayer={false}
+											overlay={doc.appliedRedactions.some((mark) => mark.pageNumber === page.sourcePage)
+												? thumbnailRedactions
+												: undefined}
 										/>
 									{/if}
 								</span>
@@ -795,7 +1872,7 @@
 				</div>
 			</div>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable regions need a keyboard focus target.) -->
-			<div class="pdf-editor-preview" data-testid="pdf-editor-preview" role="group" aria-label="PDF page preview" tabindex="0" bind:this={preview}>
+			<div class="pdf-editor-preview" data-testid="pdf-editor-preview" role="group" aria-label="PDF page preview" tabindex="0" bind:this={preview} onscroll={() => (textSelection = null)}>
 				{#if selectedPage && engine}
 					{@const size = editedSize(selectedPage)}
 					<PdfPage
@@ -805,10 +1882,147 @@
 						rotation={selectedPage.rotation}
 						width={size.width * zoom}
 						height={size.height * zoom}
-					/>
+						highlights={previewHighlights}
+						textLayer={previewRedacted.length === 0}
+					>
+						{#snippet overlay(overlayProps)}
+							{#if formFields.length}
+								<PdfEditorFormLayer
+									fields={formFields}
+									pageNumber={overlayProps.pageNumber}
+									values={doc.formValues}
+									scale={overlayProps.scale}
+									interactive={mode === 'forms'}
+									isHidden={isRedacted}
+									onChange={setFieldValue}
+									onCommit={() => (typingField = null)}
+								/>
+							{/if}
+							<PdfEditorPageLayer
+								pageSize={{ width: overlayProps.pageWidth, height: overlayProps.pageHeight }}
+								scale={overlayProps.scale}
+								rotation={overlayProps.rotation}
+								annotations={previewAnnotations}
+								selectedIds={selection}
+								redactions={previewMarks}
+								{activeRedactionId}
+								redactedRects={previewRedacted}
+								tool={editable || mode === 'redact' || tool === 'capture' ? tool : 'select'}
+								toolStyle={activeToolStyle ?? undefined}
+								{editable}
+								onShape={handleShape}
+								onSelect={(ids) => (selectedIds = ids)}
+								onMove={(id, dx, dy) => commit(translateAnnotation(doc, id, dx, dy))}
+								onResize={(id, rect) => commit(resizeAnnotation(doc, id, rect))}
+								onTextChange={(id, text) => updateSelectedAnnotation(id, { contents: text })}
+							/>
+							{@render renderPageOverlay?.(overlayProps)}
+						{/snippet}
+					</PdfPage>
 				{/if}
 			</div>
+			{#if sidePanel}
+				<aside class="pdf-editor-side-panel" aria-label="Side panel" style={`height: ${height}px;`}>
+					{#if sidePanel === 'properties' || sidePanel === 'comments'}
+						<PdfEditorAnnotationPanel
+							panel={sidePanel}
+							annotations={orderedAnnotations}
+							selectedIds={selection}
+							pagePosition={(annotation) => sourceOrder.indexOf(annotation.pageNumber) + 1}
+							{colorPresets}
+							{tool}
+							toolStyle={activeToolStyle}
+							onSelect={focusAnnotation}
+							onUpdate={updateSelectedAnnotation}
+							onToolStyleChange={setToolStyle}
+							onDelete={(id) => deleteAnnotations([id])}
+						/>
+					{:else if sidePanel === 'signatures'}
+						<PdfEditorSignaturePanel
+							entries={signatures}
+							placement={activePlacement}
+							onCreate={() => (signatureDialogOpen = true)}
+							onPlace={togglePlacement}
+							onDelete={deleteSignature}
+						/>
+					{:else if sidePanel === 'forms'}
+						<PdfEditorFormsPanel
+							fields={formFields}
+							values={doc.formValues}
+							loading={formFieldsStatus !== 'ready'}
+							onFocusField={focusFormField}
+							onExport={exportFormValues}
+							onImport={(file) => void importFormValues(file)}
+							onClear={clearFormValues}
+						/>
+					{:else if sidePanel === 'redactions'}
+						<PdfEditorRedactionPanel
+							marks={pendingMarks}
+							pagePosition={(mark) => sourceOrder.indexOf(mark.pageNumber) + 1}
+							activeId={activeRedactionId}
+							appliedCount={doc.appliedRedactions.length}
+							onFocus={focusRedaction}
+							onApply={(mark) => requestApply([mark.id])}
+							onRemove={(mark) => commit(removeRedaction(doc, mark.id))}
+							onApplyAll={() => requestApply(null)}
+							onClearAll={() => commit(clearRedactions(doc))}
+						/>
+					{/if}
+				</aside>
+			{/if}
+			{#if selectionMenu}
+				<PdfEditorSelectionMenu
+					x={selectionMenu.at.x}
+					y={selectionMenu.at.y}
+					below={selectionMenu.at.below}
+					canAnnotate={resolvedFeatures.annotate}
+					canComment={resolvedFeatures.comments}
+					canRedact={resolvedFeatures.redact}
+					actions={selectionActions}
+					onCopy={() => void copySelection()}
+					onMarkup={(markup) => markupSelection(markup)}
+					onComment={() => markupSelection('highlight', true)}
+					onRedact={redactSelection}
+					onAction={runSelectionAction}
+				/>
+			{/if}
 		</div>
+	{/if}
+	{#if signatureDialogOpen}
+		<PdfEditorSignatureDialog
+			fontsStylesheetUrl={signatureFontsStylesheetUrl}
+			onSave={saveSignature}
+			onClose={() => (signatureDialogOpen = false)}
+		/>
+	{/if}
+	{#if captured}
+		{@const shot = captured}
+		<PdfEditorCaptureDialog
+			pageNumber={shot.pageNumber}
+			blob={shot.blob}
+			canCopy={canCopyImage()}
+			onCopy={() => void copyCapture(shot.blob)}
+			onDownload={() => downloadCapture(shot)}
+			onClose={() => (captured = null)}
+		/>
+	{/if}
+	{#if redactConfirm}
+		{@const ids = redactConfirm.ids}
+		{@const count = ids ? ids.length : pendingMarks.length}
+		<PdfEditorDialog
+			title={ids ? 'Apply this redaction?' : `Apply ${count} redaction${count === 1 ? '' : 's'}?`}
+			description={ids
+				? 'The marked content is removed permanently.'
+				: 'Redaction permanently removes the marked content from the document. This cannot be undone.'}
+			onClose={() => (redactConfirm = null)}
+		>
+			{#snippet footer()}
+				<button type="button" class="pdf-editor-modal-button" onclick={() => (redactConfirm = null)}>Cancel</button>
+				<button type="button" class="pdf-editor-modal-button pdf-editor-modal-danger" onclick={() => applyMarks(ids)}>
+					{ids ? 'Apply' : 'Apply redactions'}
+				</button>
+			{/snippet}
+		</PdfEditorDialog>
 	{/if}
 	{#if confirmingDelete}
 		<!-- Like upstream's Base UI Dialog, a press outside the popup dismisses it. -->
@@ -910,6 +2124,17 @@
 		line-height: 1.25;
 	}
 
+	.pdf-editor-capture {
+		display: inline-grid;
+		place-items: center;
+	}
+
+	.pdf-editor-capture[aria-pressed='true'] {
+		border-color: var(--pdf-editor-accent);
+		background: var(--pdf-editor-accent);
+		color: #ffffff;
+	}
+
 	.pdf-editor-button:disabled {
 		opacity: 0.45;
 		cursor: default;
@@ -975,6 +2200,7 @@
 	}
 
 	.pdf-editor-body {
+		position: relative;
 		display: flex;
 		min-height: 0;
 	}
@@ -1016,6 +2242,12 @@
 		border-radius: 0.375rem;
 	}
 
+	.pdf-editor-thumb-redactions {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
 	.pdf-editor-entry.selected .pdf-editor-thumb {
 		outline: 2px solid var(--pdf-editor-accent);
 		outline-offset: 2px;
@@ -1024,8 +2256,24 @@
 	.pdf-editor-notice {
 		padding: 0.5rem 0.75rem;
 		border-bottom: 1px solid var(--pdf-editor-border);
-		color: #b91c1c;
+		color: var(--pdf-editor-fg);
 		font-size: 12px;
+	}
+
+	.pdf-editor-notice[data-tone='error'] {
+		color: #b91c1c;
+	}
+
+	.pdf-editor-notice[data-tone='success'] {
+		color: #15803d;
+	}
+
+	.pdf-editor.dark .pdf-editor-notice[data-tone='error'] {
+		color: #f87171;
+	}
+
+	.pdf-editor.dark .pdf-editor-notice[data-tone='success'] {
+		color: #4ade80;
 	}
 
 	.pdf-editor-dialog-backdrop {
@@ -1190,6 +2438,43 @@
 		padding: 0 0.625rem;
 		pointer-events: none;
 		color: var(--pdf-editor-fg);
+	}
+
+	.pdf-editor-modes {
+		display: inline-flex;
+		padding: 0.125rem;
+		border: 1px solid var(--pdf-editor-border);
+		border-radius: 0.5rem;
+		gap: 0.125rem;
+	}
+
+	.pdf-editor-mode {
+		padding: 0.25rem 0.625rem;
+		border: none;
+		border-radius: 0.375rem;
+		background: transparent;
+		color: var(--pdf-editor-muted);
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.pdf-editor-mode[aria-pressed='true'] {
+		background: var(--pdf-editor-accent);
+		color: #ffffff;
+	}
+
+	.pdf-editor-side-panel {
+		flex: none;
+		width: 16rem;
+		overflow: auto;
+		border-left: 1px solid var(--pdf-editor-border);
+		background: var(--pdf-editor-bg);
+		box-sizing: border-box;
+	}
+
+	/* The page keeps its real size; the pane scrolls instead. */
+	.pdf-editor-preview > :global(.pdf-page) {
+		flex: none;
 	}
 
 	.pdf-editor-preview:focus-visible {

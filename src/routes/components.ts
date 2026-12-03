@@ -56,7 +56,7 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "pdf-editor",
     title: "PDF Editor",
-    description: "PDF viewer with annotation and page editing tools.",
+    description: "PDF editor with annotations, signatures, forms, redaction, search and undo.",
   },
   {
     slug: "docx-editor",

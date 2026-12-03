@@ -67,7 +67,7 @@ export function moveEditPage(state: PdfEditState, fromIndex: number, toIndex: nu
 }
 
 /**
- * Build the edited PDF bytes: source pages copied in the edited order with
+ * Build the edited PDF bytes: source pages kept in the edited order with
  * per-page rotations applied on top of any rotation the source page already
  * has. Deleted pages are omitted. pdf-lib loads lazily so this module stays
  * safe to import during SSR; call it from client-only code paths.
@@ -76,21 +76,16 @@ export async function exportEditedPdf(
 	sourceBytes: Uint8Array,
 	state: PdfEditState
 ): Promise<Uint8Array> {
-	const { PDFDocument, degrees } = await import('pdf-lib');
-	const source = await PDFDocument.load(sourceBytes, { ignoreEncryption: true });
-	const output = await PDFDocument.create();
-	const sourcePageCount = source.getPageCount();
-	for (const page of state.pages) {
-		if (page.sourcePage < 1 || page.sourcePage > sourcePageCount) continue;
-		const [copied] = await output.copyPages(source, [page.sourcePage - 1]);
-		if (!copied) continue;
-		if (page.rotation !== 0) {
-			const existing = copied.getRotation().angle;
-			copied.setRotation(degrees((existing + page.rotation) % 360));
-		}
-		output.addPage(copied);
-	}
-	return await output.save();
+	// The full editor export rewrites the source in place, so form fields,
+	// outlines and metadata survive page edits.
+	const { exportEditorPdf } = await import('./export-pdf.js');
+	return await exportEditorPdf(sourceBytes, {
+		pages: state.pages,
+		annotations: [],
+		formValues: {},
+		redactions: [],
+		appliedRedactions: []
+	});
 }
 
 /**
