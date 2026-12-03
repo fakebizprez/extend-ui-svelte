@@ -4,8 +4,9 @@
 	apps/v4/components/ui/color-picker.tsx: keeps an editing draft, commits on
 	blur or Enter, reverts on Escape, steps numerics on ArrowUp/ArrowDown, and,
 	given `copyValue`, copies that text when the whole field is selected.
-	Not part of the public API. The upstream focus-reselect is omitted (see
-	ColorPicker.svelte).
+	Like upstream it keeps the whole value selected: the mouseup after a focus
+	click keeps the focus selection, and Enter or an arrow step reselects on
+	the next frame. Not part of the public API.
 -->
 <script lang="ts">
 	interface DraftInputProps {
@@ -32,6 +33,13 @@
 	}: DraftInputProps = $props();
 
 	let draft = $state<string | null>(null);
+	let input = $state<HTMLInputElement>();
+	// Keep mouseup from clearing the focus selection.
+	let keepSelection = false;
+
+	function reselect() {
+		requestAnimationFrame(() => input?.select());
+	}
 
 	function commit() {
 		if (draft !== null && draft.trim() !== value) onCommitText(draft);
@@ -45,6 +53,7 @@
 	autocorrect="off"
 	spellcheck={false}
 	{...rest}
+	bind:this={input}
 	class={className}
 	{disabled}
 	inputmode={inputMode}
@@ -52,6 +61,13 @@
 	onfocus={(event) => {
 		draft = event.currentTarget.value;
 		event.currentTarget.select();
+		keepSelection = true;
+	}}
+	onmouseup={(event) => {
+		if (keepSelection) {
+			event.preventDefault();
+			keepSelection = false;
+		}
 	}}
 	oninput={(event) => {
 		draft = event.currentTarget.value;
@@ -69,6 +85,7 @@
 	onkeydown={(event) => {
 		if (event.key === 'Enter') {
 			commit();
+			reselect();
 		} else if (event.key === 'Escape') {
 			if (draft !== null) {
 				event.stopPropagation();
@@ -78,6 +95,7 @@
 			event.preventDefault();
 			draft = null;
 			onStep(event.key === 'ArrowUp' ? 1 : -1, event.shiftKey);
+			reselect();
 		}
 	}}
 />

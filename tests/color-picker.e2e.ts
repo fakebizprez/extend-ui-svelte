@@ -19,6 +19,31 @@ test('color picker page shows the input, swatch, alpha, panel, and disabled vari
 	await expect(page.getByRole('button', { name: 'Disabled color' })).toBeDisabled();
 });
 
+test('dragging on the opacity value scrubs it, and a click selects the whole field', async ({
+	page
+}) => {
+	const opacity = page.getByLabel('Overlay color value').locator('xpath=..').getByLabel('Opacity');
+	const before = Number(await opacity.inputValue());
+	await opacity.scrollIntoViewIfNeeded();
+	const box = (await opacity.boundingBox())!;
+	const y = box.y + box.height / 2;
+
+	await page.mouse.move(box.x + 4, y);
+	await page.mouse.down();
+	await page.mouse.move(box.x - 36, y, { steps: 5 });
+	await page.mouse.up();
+	await expect(opacity).toHaveValue(String(before - 20));
+	await expect(opacity).not.toBeFocused();
+
+	await opacity.click();
+	await expect(opacity).toBeFocused();
+	const selection = await opacity.evaluate((input: HTMLInputElement) => [
+		input.selectionStart,
+		input.selectionEnd
+	]);
+	expect(selection).toEqual([0, String(before - 20).length]);
+});
+
 test('typing a color and pressing Enter reports it to the parent', async ({ page }) => {
 	const field = page.getByLabel('Brand color value');
 	await field.fill('#10b981');

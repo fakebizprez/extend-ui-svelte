@@ -6,9 +6,29 @@
 	mouse or pen hover (never on touch) and at once on keyboard focus, and it
 	closes on leave, blur, click, or Escape. Like upstream's TooltipContent its
 	popup is portaled to document.body, on the top side, 4px away, centered.
-	Not ported: Tooltip.Provider grouping (a neighbor opening at once) and
-	the hoverable popup; the popup ignores the pointer.
+	Tooltips under one `setTooltipGroup()` share a delay like Base UI's
+	Tooltip.Provider: hovering a neighbor within 400ms of one closing opens it
+	at once. The popup is not hoverable; it ignores the pointer.
 -->
+<script lang="ts" module>
+	import { getContext, setContext } from 'svelte';
+
+	interface TooltipGroup {
+		/** Hover open delay (Base UI Provider `delay`, default 600ms). */
+		delay: number;
+		/** Window after a close in which a neighbor opens at once (Base UI `timeout`). */
+		timeout: number;
+		closedAt: number;
+	}
+
+	const TOOLTIP_GROUP = Symbol('tooltip-group');
+
+	/** Groups the tooltips rendered below the caller, like Base UI's Tooltip.Provider. */
+	export function setTooltipGroup() {
+		setContext<TooltipGroup>(TOOLTIP_GROUP, { delay: 600, timeout: 400, closedAt: -Infinity });
+	}
+</script>
+
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { cn } from '../../utils.js';
@@ -38,8 +58,12 @@
 		children
 	}: Props = $props();
 
-	// Base UI Tooltip.Trigger `delay` default.
-	const OPEN_DELAY = 600;
+	// Without a group each tooltip stands alone, like Base UI without a Provider.
+	const group = getContext<TooltipGroup | undefined>(TOOLTIP_GROUP) ?? {
+		delay: 600,
+		timeout: 400,
+		closedAt: -Infinity
+	};
 	// Upstream TooltipPopup classes, verbatim, plus the `border-border` of
 	// upstream's base layer (the docs site has no preflight).
 	const TOOLTIP_POPUP =
@@ -56,6 +80,7 @@
 
 	function close() {
 		cancel();
+		if (open) group.closedAt = Date.now();
 		open = false;
 	}
 
@@ -88,7 +113,8 @@
 	onpointerenter={(event) => {
 		if (event.pointerType === 'touch' || open) return;
 		cancel();
-		timer = setTimeout(() => (open = true), OPEN_DELAY);
+		if (Date.now() - group.closedAt < group.timeout) open = true;
+		else timer = setTimeout(() => (open = true), group.delay);
 	}}
 	onpointerleave={close}
 	onfocus={(event) => {

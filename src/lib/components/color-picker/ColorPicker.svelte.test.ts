@@ -717,3 +717,134 @@ describe('ColorPicker tooltips', () => {
 		expect(screen.getByRole('tooltip').parentElement).toHaveClass('dark');
 	});
 });
+
+// Upstream's DraftInput keeps the whole value selected: the mouseup after a
+// focus click doesn't clear the selection, and Enter or an arrow step reselects.
+describe('ColorPicker focus-reselect', () => {
+	const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+	it('keeps the focus selection through the mouseup that follows', async () => {
+		render(ColorPicker, { value: '#FF0000' });
+		const input = screen.getByLabelText('Choose color value') as HTMLInputElement;
+
+		await fireEvent.focus(input);
+		expect(await fireEvent.mouseUp(input)).toBe(false);
+		expect(await fireEvent.mouseUp(input)).toBe(true);
+	});
+
+	it('reselects the value after Enter and after an arrow step', async () => {
+		render(ColorPicker, { value: '#FF000080', showAlpha: true });
+		const value = screen.getByLabelText('Choose color value') as HTMLInputElement;
+		value.focus();
+		await fireEvent.input(value, { target: { value: '#00FF00' } });
+		value.setSelectionRange(2, 2);
+		await fireEvent.keyDown(value, { key: 'Enter' });
+		await nextFrame();
+		expect([value.selectionStart, value.selectionEnd]).toEqual([0, value.value.length]);
+
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' }) as HTMLInputElement;
+		opacity.focus();
+		opacity.setSelectionRange(1, 1);
+		await fireEvent.keyDown(opacity, { key: 'ArrowUp' });
+		await nextFrame();
+		expect([opacity.selectionStart, opacity.selectionEnd]).toEqual([0, opacity.value.length]);
+	});
+});
+
+// Upstream's AlphaScrubField: dragging sideways on the opacity value changes
+// it by half a percent per pixel once the pointer moves 3px; a press without a
+// drag focuses the field. The panel's opacity field is not scrubbable.
+describe('ColorPicker opacity scrubbing', () => {
+	it('scrubs the opacity by dragging on the value', async () => {
+		const onChange = vi.fn();
+		render(ColorPicker, { value: '#FF000080', showAlpha: true, onChange });
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' });
+		const field = opacity.parentElement!;
+		expect(field).toHaveClass('cursor-ew-resize');
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 102, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.pointerMove(field, { clientX: 120, pointerId: 1, buttons: 1 });
+		expect(onChange).toHaveBeenLastCalledWith('#FF00009A');
+		await fireEvent.pointerMove(field, { clientX: 0, pointerId: 1, buttons: 1 });
+		expect(onChange).toHaveBeenLastCalledWith('#FF000000');
+		await fireEvent.pointerUp(field, { clientX: 0, pointerId: 1 });
+		expect(opacity).not.toHaveFocus();
+
+		onChange.mockClear();
+		await fireEvent.pointerMove(field, { clientX: 300, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('focuses the field on a press without a drag, and ignores presses while editing or disabled', async () => {
+		const onChange = vi.fn();
+		const { rerender } = render(ColorPicker, { value: '#FF000080', showAlpha: true, onChange });
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' });
+		const field = opacity.parentElement!;
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerUp(field, { clientX: 100, pointerId: 1 });
+		expect(opacity).toHaveFocus();
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 140, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+
+		opacity.blur();
+		await rerender({ value: '#FF000080', showAlpha: true, onChange, disabled: true });
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 140, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('leaves the panel opacity field unscrubbable, like upstream', () => {
+		render(ColorPicker, { value: '#FF000080', variant: 'panel', showAlpha: true });
+		expect(screen.getByLabelText('Opacity', { selector: 'input' }).parentElement).not.toHaveClass(
+			'cursor-ew-resize'
+		);
+	});
+});
+
+// Base UI's Tooltip.Provider groups tooltips: once one has opened, a neighbor
+// hovered within 400ms of it closing opens at once instead of after the delay.
+describe('ColorPicker tooltip grouping', () => {
+	afterEach(() => vi.useRealTimers());
+
+	it('opens a neighbor at once after one tooltip closes, until the group timeout passes', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const [first, second, third] = screen.getAllByRole('button', { name: 'Copy color' });
+
+		await fireEvent.pointerEnter(first!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+		await fireEvent.pointerLeave(first!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(100);
+
+		await fireEvent.pointerEnter(second!, { pointerType: 'mouse' });
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+		await fireEvent.pointerLeave(second!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(400);
+
+		await fireEvent.pointerEnter(third!, { pointerType: 'mouse' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+	});
+
+	it('does not group tooltips across separate pickers', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		render(ColorPicker, { value: '#00FF00', variant: 'panel' });
+		const buttons = screen.getAllByRole('button', { name: 'Copy color' });
+		const first = buttons[0]!;
+		const other = buttons[buttons.length - 1]!;
+
+		await fireEvent.pointerEnter(first, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		await fireEvent.pointerLeave(first, { pointerType: 'mouse' });
+		await fireEvent.pointerEnter(other, { pointerType: 'mouse' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+	});
+});

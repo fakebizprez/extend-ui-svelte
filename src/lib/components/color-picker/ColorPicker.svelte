@@ -14,9 +14,8 @@
 	  control after the trigger) through key handling instead of focus guards.
 	  No open/close animation.
 	- Copy buttons and the eyedropper carry Base UI-style tooltips
-	  (tooltip-button.svelte); "Copied" is also announced in a live region.
-	- Focus-reselect and alpha scrub-dragging are omitted. Copying a fully
-	  selected value field copies the CSS color, like upstream.
+	  (tooltip-button.svelte), grouped per picker like a Tooltip.Provider;
+	  "Copied" is also announced in a live region.
 	- Like upstream, `disabled` reaches only the channel and opacity fields
 	  inside the panel; the plane, sliders, eyedropper, copy buttons, value
 	  field, and format select stay interactive.
@@ -93,7 +92,7 @@
 	import CopyColorButton from './copy-color-button.svelte';
 	import DraftInput from './draft-input.svelte';
 	import { autoUpdate, portal, positionFloating } from './floating.js';
-	import TooltipButton from './tooltip-button.svelte';
+	import TooltipButton, { setTooltipGroup } from './tooltip-button.svelte';
 	import VerticalSlider from './vertical-slider.svelte';
 
 	export interface ColorPickerProps extends DarkModeProps {
@@ -159,6 +158,8 @@
 		onIsDarkChange: _onIsDarkChange,
 		...rest
 	}: ColorPickerProps = $props();
+
+	setTooltipGroup();
 
 	const COLOR_FORMAT_OPTIONS: Array<{ value: ColorFormat; label: string }> = [
 		{ value: 'oklch', label: 'OKLCH' },
@@ -289,6 +290,35 @@
 
 	function commitAlphaPercent(percent: number) {
 		commitHsva({ ...hsva, a: clamp(percent, 0, 100) / 100 });
+	}
+
+	// Upstream AlphaScrubField: drag sideways on the opacity value to change it
+	// (half a percent per pixel after 3px); a press without a drag focuses it.
+	let scrub: { startX: number; startPercent: number; scrubbed: boolean } | null = null;
+
+	function scrubInput(event: PointerEvent) {
+		return (event.currentTarget as HTMLElement).querySelector('input');
+	}
+
+	function handleScrubDown(event: PointerEvent) {
+		if (disabled || document.activeElement === scrubInput(event)) return;
+		event.preventDefault();
+		(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+		scrub = { startX: event.clientX, startPercent: hsva.a * 100, scrubbed: false };
+	}
+
+	function handleScrubMove(event: PointerEvent) {
+		if (!scrub || (event.buttons & 1) === 0) return;
+		const dx = event.clientX - scrub.startX;
+		if (!scrub.scrubbed && Math.abs(dx) < 3) return;
+		scrub.scrubbed = true;
+		commitAlphaPercent(scrub.startPercent + dx / 2);
+	}
+
+	function handleScrubUp(event: PointerEvent) {
+		const pressed = scrub;
+		scrub = null;
+		if (pressed && !pressed.scrubbed) scrubInput(event)?.focus();
 	}
 
 	const hsva = $derived({ ...picker.plane, a: picker.a });
@@ -872,7 +902,14 @@
 					onCommitText={commitText}
 				/>
 				{#if showAlpha}
-					<div class="flex h-full shrink-0 items-center gap-0.5 pr-[calc(--spacing(3)-1px)] pl-1">
+					<!-- svelte-ignore a11y_no_static_element_interactions: scrubbing is a pointer shortcut; the Opacity field inside is the accessible control. -->
+					<div
+						class="flex h-full shrink-0 cursor-ew-resize touch-none items-center gap-0.5 pr-[calc(--spacing(3)-1px)] pl-1 select-none"
+						onpointerdown={handleScrubDown}
+						onpointermove={handleScrubMove}
+						onpointerup={handleScrubUp}
+						onpointercancel={() => (scrub = null)}
+					>
 						<DraftInput
 							aria-label="Opacity"
 							class="w-8 border-0 bg-transparent p-0 text-right text-base tabular-nums text-inherit outline-none"

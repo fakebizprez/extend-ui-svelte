@@ -119,17 +119,14 @@
 		</li>
 		<li>
 			The copy and eyedropper buttons carry a built-in tooltip with Base UI's timing (600ms
-			hover delay, instant on keyboard focus, closes on click). Adjacent tooltips do not open
-			instantly after one closes (no <code>Tooltip.Provider</code> grouping), and the pointer
-			cannot rest on a tooltip.
+			hover delay, instant on keyboard focus, closes on click). Each picker groups its tooltips
+			like a <code>Tooltip.Provider</code>, so a neighbor hovered within 400ms of one closing
+			opens at once; the provider is per picker rather than app-wide. The pointer cannot rest
+			on a tooltip.
 		</li>
 		<li>
 			Port additions to the copy buttons: "Copied" is also announced through a polite live
 			region, and another click restarts the 1.2 second "Copied" window.
-		</li>
-		<li>
-			Focus-reselect and opacity scrub-dragging are not ported. Copying a fully selected value
-			field copies the CSS color, like upstream.
 		</li>
 		<li>
 			In containers narrower than the panel (phones), the fields column wraps under the plane;
