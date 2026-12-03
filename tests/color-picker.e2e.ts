@@ -59,8 +59,9 @@ test('color picker dark mode follows the parent toggle outside the component', a
 	await expect(demos.locator('.dark')).toHaveCount(0);
 
 	await page.getByLabel('Dark mode').check();
-	// One themed root per picker: input, swatch, alpha, panel, disabled swatch, disabled panel.
-	await expect(demos.locator('.dark')).toHaveCount(6);
+	// One themed root per picker: input, swatch, alpha, toolbar swatch, panel, disabled swatch,
+	// disabled panel. Open popups and tooltips are portaled to the body.
+	await expect(demos.locator('.dark')).toHaveCount(7);
 
 	await page.getByLabel('Dark mode').uncheck();
 	await expect(demos.locator('.dark')).toHaveCount(0);
@@ -197,4 +198,239 @@ test('copying a fully selected value field copies the CSS color, like upstream',
 		return text;
 	});
 	expect(copied).toBe('rgb(239, 68, 68)');
+});
+
+// Upstream's PopoverContent: portaled to document.body, side bottom,
+// sideOffset 8, align end on a swatch and start on the input field, with Base
+// UI's collision avoidance (flip, then shift) inside a 5px padding.
+test.describe('floating popover', () => {
+	async function positionerOf(dialog: import('@playwright/test').Locator) {
+		return dialog.locator('xpath=..');
+	}
+
+	test('the input panel floats in a portal 8px under the field, aligned to its start', async ({
+		page
+	}) => {
+		// Tall enough for the panel to fit below the field (the default 720px flips it up).
+		await page.setViewportSize({ width: 1280, height: 1000 });
+		const field = page.getByLabel('Brand color value').locator('xpath=..');
+		await page.getByRole('button', { name: 'Brand color', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Brand color panel' });
+		await expect(dialog).toBeVisible();
+
+		expect(await dialog.evaluate((el) => el.parentElement?.parentElement === document.body)).toBe(true);
+		const positioner = await positionerOf(dialog);
+		await expect(positioner).toHaveAttribute('data-side', 'bottom');
+		await expect(positioner).toHaveAttribute('data-align', 'start');
+		await expect(positioner).toHaveCSS('position', 'fixed');
+
+		const anchor = (await field.boundingBox())!;
+		const popup = (await dialog.boundingBox())!;
+		expect(Math.abs(popup.x - anchor.x)).toBeLessThanOrEqual(1);
+		expect(Math.abs(popup.y - (anchor.y + anchor.height + 8))).toBeLessThanOrEqual(1);
+		// Upstream popup chrome: rounded-lg border, bg-popover, and the 14px viewport padding.
+		await expect(dialog).toHaveCSS('border-top-style', 'solid');
+		await expect(dialog.locator('[data-slot="popover-viewport"]')).toHaveCSS('padding-top', '14px');
+	});
+
+	test('a swatch panel aligns its end with the swatch, 8px below it', async ({ page }) => {
+		const trigger = page.getByRole('button', { name: 'Text color', exact: true });
+		await trigger.click();
+		const dialog = page.getByRole('dialog', { name: 'Text color panel' });
+		await expect(dialog).toBeVisible();
+		await expect(await positionerOf(dialog)).toHaveAttribute('data-align', 'end');
+
+		const anchor = (await trigger.boundingBox())!;
+		const popup = (await dialog.boundingBox())!;
+		expect(Math.abs(popup.x + popup.width - (anchor.x + anchor.width))).toBeLessThanOrEqual(1);
+		expect(Math.abs(popup.y - (anchor.y + anchor.height + 8))).toBeLessThanOrEqual(1);
+	});
+
+	test('the panel flips above its trigger near the bottom of the window', async ({ page }) => {
+		await page.setViewportSize({ width: 1280, height: 600 });
+		const trigger = page.getByRole('button', { name: 'Text color', exact: true });
+		// Scroll so the toolbar sits just above the bottom edge.
+		await trigger.evaluate((el) => {
+			const box = el.getBoundingClientRect();
+			window.scrollBy(0, box.bottom - window.innerHeight + 16);
+		});
+		const before = (await trigger.boundingBox())!;
+		expect(before.y + before.height).toBeGreaterThan(500);
+
+		await trigger.click();
+		const dialog = page.getByRole('dialog', { name: 'Text color panel' });
+		await expect(dialog).toBeVisible();
+		await expect(await positionerOf(dialog)).toHaveAttribute('data-side', 'top');
+		const anchor = (await trigger.boundingBox())!;
+		const popup = (await dialog.boundingBox())!;
+		expect(Math.abs(popup.y + popup.height - (anchor.y - 8))).toBeLessThanOrEqual(1);
+		expect(popup.y).toBeGreaterThanOrEqual(0);
+	});
+
+	test('the panel follows its trigger when the page scrolls', async ({ page }) => {
+		await page.setViewportSize({ width: 1280, height: 700 });
+		const field = page.getByLabel('Brand color value').locator('xpath=..');
+		await page.getByRole('button', { name: 'Brand color', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Brand color panel' });
+		await expect(dialog).toBeVisible();
+
+		await page.evaluate(() => window.scrollBy(0, 40));
+		await expect
+			.poll(async () => {
+				const anchor = (await field.boundingBox())!;
+				const popup = (await dialog.boundingBox())!;
+				return Math.round(popup.y - (anchor.y + anchor.height));
+			})
+			.toBe(8);
+		await expect(dialog).toBeVisible();
+	});
+
+	test('at phone width the panel stays inside the window and scrolls when taller', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 390, height: 640 });
+		await page.reload();
+		await page.locator('[data-ready]').waitFor();
+
+		await page.getByRole('button', { name: 'Brand color', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Brand color panel' });
+		await expect(dialog).toBeVisible();
+		const popup = (await dialog.boundingBox())!;
+		expect(popup.x).toBeGreaterThanOrEqual(5 - 0.5);
+		expect(popup.x + popup.width).toBeLessThanOrEqual(390 - 5 + 0.5);
+		expect(popup.y + popup.height).toBeLessThanOrEqual(640 + 0.5);
+		// The viewport caps its height to the space left and scrolls the rest.
+		const viewport = dialog.locator('[data-slot="popover-viewport"]');
+		await expect(viewport).toHaveCSS('overflow-y', 'auto');
+		const fits = await viewport.evaluate((el) => el.scrollHeight <= el.clientHeight + 1);
+		const scrolled = await viewport.evaluate((el) => {
+			el.scrollTop = el.scrollHeight;
+			return el.scrollTop > 0;
+		});
+		expect(fits || scrolled).toBe(true);
+	});
+
+	test('Tab order runs trigger, panel, then the control after the trigger, like Base UI', async ({
+		page
+	}) => {
+		const trigger = page.getByRole('button', { name: 'Brand color', exact: true });
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+		const dialog = page.getByRole('dialog', { name: 'Brand color panel' });
+		const plane = dialog.getByRole('button', { name: 'Chroma and lightness' });
+		await expect(plane).toBeFocused();
+
+		await page.keyboard.press('Shift+Tab');
+		await expect(trigger).toBeFocused();
+		await expect(dialog).toBeVisible();
+		await page.keyboard.press('Tab');
+		await expect(plane).toBeFocused();
+
+		for (let presses = 0; presses < 40 && (await dialog.isVisible()); presses++) {
+			await page.keyboard.press('Tab');
+		}
+		await expect(dialog).toBeHidden();
+		await expect(page.getByLabel('Brand color value')).toBeFocused();
+	});
+
+	test('the panel takes the dark theme with the picker', async ({ page }) => {
+		await page.getByRole('button', { name: 'Brand color', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Brand color panel' });
+		const light = await dialog.evaluate((el) => getComputedStyle(el).backgroundColor);
+		await page.keyboard.press('Escape');
+
+		await page.getByLabel('Dark mode').check();
+		await page.getByRole('button', { name: 'Brand color', exact: true }).click();
+		await expect(await positionerOf(dialog)).toHaveClass(/(^|\s)dark(\s|$)/);
+		const dark = await dialog.evaluate((el) => getComputedStyle(el).backgroundColor);
+		expect(dark).not.toBe(light);
+		// Text fields inherit the popup's text color, as upstream's preflight makes them.
+		const popupColor = await dialog.evaluate((el) => getComputedStyle(el).color);
+		for (const name of ['Color value', 'Red']) {
+			await expect(dialog.getByRole('textbox', { name, exact: true })).toHaveCSS('color', popupColor);
+		}
+	});
+});
+
+test.describe('copy buttons and tooltips', () => {
+	test.beforeEach(async ({ context }) => {
+		await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	});
+
+	test('each channel row copies its format to the clipboard with "Copied" feedback', async ({
+		page
+	}) => {
+		const panel = page.getByTestId('panel-demo');
+		const [oklch, hsl, rgb] = await panel.getByRole('button', { name: 'Copy color' }).all();
+		// Upstream outline icon-sm buttons, forced to 32px like `size-8!`.
+		const box = (await rgb!.boundingBox())!;
+		expect(Math.round(box.width)).toBe(32);
+		expect(Math.round(box.height)).toBe(32);
+		await expect(rgb!).toHaveCSS('border-top-style', 'solid');
+
+		await rgb!.click();
+		expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('rgb(239, 68, 68)');
+		await expect(rgb!.locator('svg.lucide-check')).toBeVisible();
+		await expect(rgb!.locator('xpath=..').getByRole('status')).toHaveText('Copied');
+
+		await hsl!.click();
+		expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^hsl\(0, 84\.\d+%, 60\.\d+%\)$/);
+		await oklch!.click();
+		expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^oklch\([\d.]+% [\d.]+ [\d.]+\)$/);
+
+		// The check and the status reset after 1.2 seconds.
+		await expect(rgb!.locator('svg.lucide-copy')).toBeVisible({ timeout: 3000 });
+		await expect(rgb!.locator('xpath=..').getByRole('status')).toHaveText('');
+	});
+
+	test('a copy button inside the floating panel copies with alpha', async ({ page }) => {
+		await page.getByRole('button', { name: 'Overlay color', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Overlay color panel' });
+		await dialog.getByRole('button', { name: 'Copy color' }).nth(2).click();
+		expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('rgba(17, 24, 39, 0.502)');
+		await expect(dialog).toBeVisible();
+	});
+
+	test('tooltips open above the button after the hover delay and say "Copied" after a copy', async ({
+		page
+	}) => {
+		const rgb = page.getByTestId('panel-demo').getByRole('button', { name: 'Copy color' }).nth(2);
+		const tooltip = page.getByRole('tooltip');
+
+		await rgb.hover();
+		await expect(tooltip).toHaveText('Copy');
+		const anchor = (await rgb.boundingBox())!;
+		const popup = (await tooltip.boundingBox())!;
+		expect(Math.abs(popup.y + popup.height - (anchor.y - 4))).toBeLessThanOrEqual(1);
+		expect(Math.abs(popup.x + popup.width / 2 - (anchor.x + anchor.width / 2))).toBeLessThanOrEqual(1);
+
+		// A click closes it, like Base UI's closeOnClick; hovering again shows "Copied".
+		await rgb.click();
+		await expect(tooltip).toBeHidden();
+		await page.mouse.move(0, 0);
+		await rgb.hover();
+		await expect(tooltip).toHaveText('Copied');
+		await expect(tooltip).toHaveText('Copy', { timeout: 3000 });
+	});
+
+	test('keyboard focus opens the eyedropper tooltip at once, without a title attribute', async ({
+		page
+	}) => {
+		const panel = page.getByTestId('panel-demo');
+		const eyedropper = panel.getByRole('button', { name: 'Pick color from screen' });
+		await expect(eyedropper).not.toHaveAttribute('title');
+
+		await panel.getByRole('slider', { name: 'Hue' }).focus();
+		await page.keyboard.press('Tab');
+		await expect(eyedropper).toBeFocused();
+		await expect(page.getByRole('tooltip')).toHaveText('Pick color from screen');
+		// The first row's copy button follows its three channel fields.
+		await panel.getByLabel('OKLCH hue').focus();
+		await expect(page.getByRole('tooltip')).toBeHidden();
+		await page.keyboard.press('Tab');
+		await expect(panel.getByRole('button', { name: 'Copy color' }).first()).toBeFocused();
+		await expect(page.getByRole('tooltip')).toHaveText('Copy');
+		await page.keyboard.press('Escape');
+		await expect(page.getByRole('tooltip')).toBeHidden();
+	});
 });

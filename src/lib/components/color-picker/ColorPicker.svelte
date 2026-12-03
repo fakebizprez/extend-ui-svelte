@@ -5,18 +5,25 @@
 	- `class` and `className` are both accepted and merged onto the root.
 	- `icon` is a Svelte snippet instead of a React component type.
 	- The format picker is a native `select` (no Select primitive ported yet).
-	- The popover renders inline below the trigger (no floating positioning or
-	  portal). It keeps upstream's Popover behavior: aria-expanded on the
-	  trigger, focus moves in on open, Escape / outside press / tabbing out
-	  close it, and focus returns to the trigger.
-	- Channel-row copy buttons, focus-reselect, and alpha scrub-dragging are
-	  omitted. Copying a fully selected value field copies the CSS color, like
-	  upstream.
+	- The popover is a dependency-free stand-in for Base UI's Popover: portaled
+	  to document.body, anchored like upstream (side bottom, sideOffset 8, align
+	  end on the swatch, align start on the whole input field), flipping and
+	  shifting to stay in the viewport (floating.ts). Focus moves in on open;
+	  Escape, an outside press, or focus leaving closes it and focus returns to
+	  the trigger. Tab order follows Base UI (trigger, then panel, then the
+	  control after the trigger) through key handling instead of focus guards.
+	  No open/close animation.
+	- Copy buttons and the eyedropper carry Base UI-style tooltips
+	  (tooltip-button.svelte); "Copied" is also announced in a live region.
+	- Focus-reselect and alpha scrub-dragging are omitted. Copying a fully
+	  selected value field copies the CSS color, like upstream.
 	- Like upstream, `disabled` reaches only the channel and opacity fields
-	  inside the panel; the plane, sliders, eyedropper, value field, and format
-	  select stay interactive.
+	  inside the panel; the plane, sliders, eyedropper, copy buttons, value
+	  field, and format select stay interactive.
 	- The panel wraps its fields column under the plane when its container is
 	  narrower than the panel (upstream keeps one row and overflows).
+	- No Tailwind preflight on the docs site: `text-inherit`, `p-0`, `border-0`,
+	  and `bg-transparent` on fields and buttons stand in for its reset.
 	- Accepts the shared dark-mode contract (`isDark`, `onIsDarkChange`); the
 	  parent controls the theme, so `onIsDarkChange` is never invoked here.
 -->
@@ -26,15 +33,30 @@
 	export type ColorPickerVariant = 'input' | 'swatch' | 'panel';
 	export type { ColorFormat } from './color-utils.js';
 
-	// Upstream renders the swatch trigger (and the eyedropper) as <Button size="icon-sm"> with the
-	// outline variant (ghost when an icon or rainbow trigger is shown). These
-	// are the layout, size, and variant classes of that Button; `p-0` stands in
-	// for the preflight reset so native button padding never shrinks it.
-	const SWATCH_TRIGGER_BASE =
-		'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border p-0 outline-none transition-shadow focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 sm:size-7';
-	const SWATCH_TRIGGER_OUTLINE =
-		'border-input bg-popover text-foreground shadow-xs/5 hover:bg-accent/50 dark:bg-input/32 dark:hover:bg-input/64';
-	const SWATCH_TRIGGER_GHOST = 'border-transparent bg-transparent text-foreground hover:bg-accent';
+	// Upstream class lists from color-picker.tsx, verbatim. `input-focus` is not
+	// a theme color upstream either, so those focus classes are no-ops there too.
+	const COSS_INPUT_KEYBOARD_FOCUS_RING =
+		'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background';
+	const COSS_INPUT_WRAPPER_FOCUS_RING =
+		'focus-within:border-input-focus focus-within:ring-1 focus-within:ring-input-focus/24 focus-within:ring-offset-0 dark:focus-within:border-input-focus dark:focus-within:ring-input-focus/24';
+	const COSS_OUTLINE_EDGE =
+		'before:pointer-events-none before:absolute before:inset-0 before:rounded-[inherit]';
+	const COSS_OUTLINE_EDGE_HIGHLIGHT =
+		'before:shadow-[0_1px_--theme(--color-black/4%)] dark:before:shadow-[0_-1px_--theme(--color-white/6%)]';
+	const TRIGGER_GROUP_CLASS =
+		'relative flex h-10 w-full min-w-0 items-center rounded-md border border-input bg-popover not-dark:bg-clip-padding text-base text-foreground shadow-xs/5 ring-input-focus/32 transition-shadow before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-md)-1px)] not-has-disabled:not-has-focus-visible:before:shadow-[0_1px_--theme(--color-black/4%)] has-focus-visible:border-input-focus has-focus-visible:ring-[3px] has-disabled:opacity-64 has-[:disabled,:focus-visible]:shadow-none dark:bg-input/32 dark:ring-input-focus/32 dark:has-focus-visible:border-input-focus dark:not-has-focus-visible:border-white/[0.08] dark:not-has-disabled:before:shadow-[0_-1px_--theme(--color-white/2%)] dark:not-has-disabled:not-has-focus-visible:before:shadow-[0_-1px_--theme(--color-white/6%)]';
+	const FIELD_SURFACE_CLASS = [
+		'relative rounded-md border border-input bg-popover text-foreground shadow-xs/5 transition-shadow not-dark:bg-clip-padding dark:border-white/[0.08] dark:bg-input/32',
+		COSS_OUTLINE_EDGE,
+		COSS_OUTLINE_EDGE_HIGHLIGHT,
+		COSS_INPUT_WRAPPER_FOCUS_RING
+	].join(' ');
+	const CHANNEL_INPUT_CLASS =
+		'h-full w-full min-w-0 border-0 bg-transparent px-1 py-0 text-center text-sm leading-none tabular-nums text-foreground outline-none [transition:background-color_5000000s_ease-in-out_0s] placeholder:text-muted-foreground/72 focus:border-0 focus:outline-none focus:ring-0';
+	// Upstream PopoverPopup classes plus the color picker's `w-auto p-0`, and the
+	// `border-border` of upstream's base layer (the docs site has no preflight).
+	const POPOVER_POPUP_CLASS =
+		'relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg border border-border bg-popover text-popover-foreground shadow-lg/5 transition-[width,height,scale,opacity] outline-none not-dark:bg-clip-padding before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] data-starting-style:scale-98 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)] w-auto p-0';
 
 	const OK_HUE_TRACK = `linear-gradient(to bottom, ${Array.from(
 		{ length: 25 },
@@ -43,7 +65,7 @@
 </script>
 
 <script lang="ts">
-	import { type Snippet } from 'svelte';
+	import { type Snippet, untrack } from 'svelte';
 	import {
 		clamp,
 		formatColorValue,
@@ -67,7 +89,11 @@
 	} from './color-utils.js';
 	import type { DarkModeProps } from '../../dark-mode.js';
 	import { cn } from '../../utils.js';
+	import { BUTTON_BASE, BUTTON_GHOST, BUTTON_OUTLINE, BUTTON_SIZE_ICON_SM } from './button-variants.js';
+	import CopyColorButton from './copy-color-button.svelte';
 	import DraftInput from './draft-input.svelte';
+	import { autoUpdate, portal, positionFloating } from './floating.js';
+	import TooltipButton from './tooltip-button.svelte';
 	import VerticalSlider from './vertical-slider.svelte';
 
 	export interface ColorPickerProps extends DarkModeProps {
@@ -146,6 +172,7 @@
 
 	let open = $state(false);
 	// Initial capture is intended: the format default applies at mount.
+	// svelte-ignore state_referenced_locally
 	let format = $state<ColorFormat>(defaultFormat);
 
 	function parseInitialPicker(): PickerState {
@@ -162,6 +189,8 @@
 
 	let picker = $state<PickerState>(parseInitialPicker());
 	let pending = $state<string[]>([]);
+	// Initial capture is intended: the sync effect below compares against it.
+	// svelte-ignore state_referenced_locally
 	let prevExternal = $state({ value: externalValue, showAlpha });
 
 	// Ignore hue noise from RGB round trips.
@@ -361,7 +390,12 @@
 		}))
 	);
 
-	const allChannelGroups = $derived([oklchChannels, hslChannels, rgbChannels]);
+	// Each row's copy button copies the color in that row's format, like upstream.
+	const channelGroups = $derived<Array<{ format: ColorFormat; channels: ChannelSpec[] }>>([
+		{ format: 'oklch', channels: oklchChannels },
+		{ format: 'hsl', channels: hslChannels },
+		{ format: 'rgb', channels: rgbChannels }
+	]);
 
 	const supportsEyeDropper =
 		typeof window !== 'undefined' &&
@@ -385,18 +419,85 @@
 	}
 
 	// Popover behavior, like upstream's Base UI Popover: focus moves to the first
-	// tabbable element on open; Escape, an outside press, or tabbing out closes
-	// it; focus returns to the trigger unless it already moved elsewhere.
+	// tabbable element on open; Escape, an outside press, or focus leaving
+	// closes it; focus returns to the trigger unless it already moved elsewhere.
 	const panelId = $props.id();
 	let triggerEl = $state<HTMLButtonElement | undefined>(undefined);
+	let triggerGroupEl = $state<HTMLDivElement | undefined>(undefined);
 	let popupEl = $state<HTMLDivElement | undefined>(undefined);
 	const TABBABLE =
-		'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+		'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+	function tabbables(root: ParentNode): HTMLElement[] {
+		return Array.from(root.querySelectorAll<HTMLElement>(TABBABLE)).filter(
+			(element) => element.tabIndex >= 0 && !element.closest('[inert]')
+		);
+	}
+
+	// Upstream's PopoverContent: portaled to document.body, below the anchor,
+	// 8px away, aligned to the swatch's end or the whole input field's start.
+	function popover(node: HTMLDivElement) {
+		return untrack(() => {
+			portal(node);
+			const swatch = resolvedVariant === 'swatch';
+			const anchor = (swatch ? triggerEl : triggerGroupEl) ?? triggerEl;
+			const stop = anchor
+				? autoUpdate(anchor, node, () =>
+						positionFloating(anchor, node, {
+							side: 'bottom',
+							align: swatch ? 'end' : 'start',
+							sideOffset: 8
+						})
+					)
+				: undefined;
+			// Placed before it takes focus, so focusing never scrolls the page.
+			tabbables(node)[0]?.focus();
+			return () => {
+				stop?.();
+				node.remove();
+			};
+		});
+	}
+
+	// Base UI keeps a portaled popup next to its trigger in the Tab order (with
+	// focus guards); key handling gives the same order: trigger, panel, then
+	// whatever follows the trigger on the page.
+	function focusAfterTrigger() {
+		const trigger = triggerEl;
+		if (!trigger) return;
+		const popup = popupEl;
+		const page = tabbables(document).filter((element) => !popup?.contains(element));
+		for (const candidate of page.slice(page.indexOf(trigger) + 1)) {
+			candidate.focus();
+			if (document.activeElement === candidate) return;
+		}
+		trigger.focus();
+	}
+
+	function handlePopupTab(event: KeyboardEvent) {
+		if (event.key !== 'Tab' || !popupEl) return;
+		const inside = tabbables(popupEl);
+		if (event.shiftKey && event.target === inside[0]) {
+			event.preventDefault();
+			triggerEl?.focus();
+		} else if (!event.shiftKey && event.target === inside.at(-1)) {
+			event.preventDefault();
+			focusAfterTrigger();
+			open = false;
+		}
+	}
+
+	function handleTriggerKeyDown(event: KeyboardEvent) {
+		if (event.key !== 'Tab' || event.shiftKey || !open || !popupEl) return;
+		const first = tabbables(popupEl)[0];
+		if (!first) return;
+		event.preventDefault();
+		first.focus();
+	}
 
 	$effect(() => {
 		const popup = popupEl;
 		if (!open || !popup) return;
-		popup.querySelector<HTMLElement>(TABBABLE)?.focus();
 		// Bubble phase, so a text field's Escape (which only reverts its draft) stops here.
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -420,9 +521,11 @@
 		};
 	});
 
+	// Non-modal, like Base UI: focus leaving both the trigger and the panel closes it.
 	function closeOnFocusOut(event: FocusEvent) {
 		const next = event.relatedTarget as Node | null;
-		if (next && !popupEl?.contains(next) && next !== triggerEl) open = false;
+		if (!open || !next || popupEl?.contains(next) || next === triggerEl) return;
+		open = false;
 	}
 
 	function handleFormatChange(event: Event) {
@@ -467,14 +570,14 @@
 	></span>
 {/snippet}
 
-{#snippet channelGroup(channels: ChannelSpec[])}
+{#snippet channelGroup(channels: ChannelSpec[], copyValue: string)}
 	<div class="flex items-start gap-1.5">
 		<div class="min-w-0 flex-1">
-			<div class="relative grid h-8 grid-cols-3 rounded-md border border-input bg-popover">
+			<div class={cn(FIELD_SURFACE_CLASS, 'grid h-8 grid-cols-3')}>
 				{#each channels as channel (channel.key)}
 					<DraftInput
 						aria-label={channel.ariaLabel}
-						class="h-full w-full min-w-0 border-0 bg-transparent px-1 py-0 text-center text-sm leading-none tabular-nums outline-none"
+						class={CHANNEL_INPUT_CLASS}
 						{disabled}
 						inputMode="decimal"
 						value={channel.value}
@@ -486,13 +589,24 @@
 							channel.commit(channel.numericValue + direction * (big ? channel.bigStep : channel.step))}
 					/>
 				{/each}
+				<span
+					aria-hidden="true"
+					class="pointer-events-none absolute inset-y-0 left-1/3 w-px bg-input dark:bg-white/[0.08]"
+				></span>
+				<span
+					aria-hidden="true"
+					class="pointer-events-none absolute inset-y-0 left-2/3 w-px bg-input dark:bg-white/[0.08]"
+				></span>
 			</div>
-			<div class="mt-1 grid h-4 grid-cols-3 items-center text-center text-xs font-medium">
+			<div
+				class="mt-1 grid h-4 grid-cols-3 items-center text-center text-xs font-medium text-muted-foreground"
+			>
 				{#each channels as channel (channel.key)}
 					<span>{channel.label}</span>
 				{/each}
 			</div>
 		</div>
+		<CopyColorButton text={copyValue} {isDark} />
 	</div>
 {/snippet}
 
@@ -578,11 +692,11 @@
 				</VerticalSlider>
 			</div>
 			{#if supportsEyeDropper}
-				<button
-					type="button"
-					aria-label="Pick color from screen"
-					title="Pick color from screen"
-					class={cn(SWATCH_TRIGGER_BASE, SWATCH_TRIGGER_OUTLINE, 'size-8! shrink-0')}
+				<TooltipButton
+					label="Pick color from screen"
+					tooltip="Pick color from screen"
+					tooltipClass="whitespace-nowrap"
+					{isDark}
 					onclick={handleEyeDropper}
 				>
 					<!-- Lucide "pipette", the upstream IconPlaceholder default. -->
@@ -602,21 +716,21 @@
 							d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"
 						/>
 					</svg>
-				</button>
+				</TooltipButton>
 			{/if}
 		</div>
 
 		<div class="flex w-64 shrink-0 flex-col gap-2">
-			{#each allChannelGroups as channels, index (index)}
-				{@render channelGroup(channels)}
+			{#each channelGroups as group (group.format)}
+				{@render channelGroup(group.channels, formatCssColor(group.format, parts, { includeAlpha: showAlpha }))}
 			{/each}
 
 			<div class="flex items-center gap-1.5">
-				<div class="flex h-8 min-w-0 flex-1 items-center rounded-md border border-input bg-popover">
+				<div class={cn(FIELD_SURFACE_CLASS, 'flex h-8 min-w-0 flex-1 items-center')}>
 					<DraftInput
 						aria-label="Color value"
 						copyValue={() => cssColor}
-						class="h-full min-w-0 flex-1 rounded-[inherit] border-0 bg-transparent px-2 py-0 text-center text-sm leading-none tabular-nums outline-none"
+						class="h-full min-w-0 flex-1 rounded-[inherit] border-0 bg-transparent px-2 py-0 text-center text-sm leading-none tabular-nums text-inherit outline-none focus:border-0 focus:ring-0"
 						value={formatColorValue(format, parts)}
 						onCommitText={commitText}
 					/>
@@ -624,7 +738,7 @@
 						<div class="flex h-full shrink-0 items-center gap-0.5 pr-2 pl-0.5">
 							<DraftInput
 								aria-label="Opacity"
-								class="w-8 border-0 bg-transparent p-0 text-right text-sm tabular-nums outline-none"
+								class="w-8 border-0 bg-transparent p-0 text-right text-sm tabular-nums text-inherit outline-none"
 								{disabled}
 								inputMode="decimal"
 								value={String(Math.round(hsva.a * 100))}
@@ -635,7 +749,7 @@
 								onStep={(direction, big) =>
 									commitAlphaPercent(clamp(hsva.a * 100 + direction * (big ? 10 : 1), 0, 100))}
 							/>
-							<span class="text-sm">%</span>
+							<span class="text-sm text-muted-foreground">%</span>
 						</div>
 					{/if}
 				</div>
@@ -672,26 +786,30 @@
 				bind:this={triggerEl}
 				data-color-picker-trigger=""
 				class={cn(
-					SWATCH_TRIGGER_BASE,
-					icon || rainbowTrigger ? SWATCH_TRIGGER_GHOST : SWATCH_TRIGGER_OUTLINE,
+					BUTTON_BASE,
+					BUTTON_SIZE_ICON_SM,
+					icon || rainbowTrigger ? BUTTON_GHOST : BUTTON_OUTLINE,
+					'relative shrink-0',
 					className,
 					classNameAlias
 				)}
 				onclick={toggleOpen}
+				onkeydown={handleTriggerKeyDown}
+				onfocusout={closeOnFocusOut}
 				onmousedown={(event) => onTriggerMouseDown?.(event)}
 				onpointerdown={(event) => onTriggerPointerDown?.(event)}
 			>
 				{#if rainbowTrigger}
 					<span
 						aria-hidden="true"
-						class="size-5 shrink-0 rounded-full"
+						class="size-5 shrink-0 rounded-full shadow-[0_0_0_1px_rgb(0_0_0/10%)]"
 						style="background: conic-gradient(from 90deg,#ff3b30,#ffcc00,#34c759,#00c7be,#007aff,#af52de,#ff2d55,#ff3b30);"
 					></span>
 				{:else if icon}
 					{@render icon()}
 					<span
 						aria-hidden="true"
-						class="absolute right-1 bottom-1 h-1 w-4 rounded-full border"
+						class="absolute right-1 bottom-1 h-1 w-4 rounded-full border border-background"
 						style="background-color: {currentColor};"
 					></span>
 				{:else}
@@ -715,14 +833,12 @@
 			</button>
 		{:else}
 			<div
+				bind:this={triggerGroupEl}
 				data-color-picker-trigger=""
 				data-slot="color-picker"
-				class={cn(
-					'relative flex h-10 w-full min-w-0 items-center rounded-md border border-input bg-popover text-base',
-					className,
-					classNameAlias
-				)}
+				class={cn(TRIGGER_GROUP_CLASS, className, classNameAlias)}
 			>
+				<!-- `border-0 p-0` stand in for the preflight button reset. -->
 				<button
 					type="button"
 					aria-label={label}
@@ -732,16 +848,25 @@
 					aria-controls={open ? panelId : undefined}
 					data-popup-open={open || undefined}
 					bind:this={triggerEl}
-					class="relative ml-2 size-6 shrink-0 overflow-hidden rounded-[calc(var(--radius-md)-2px)]"
+					class={cn(
+						'relative ml-2 size-6 shrink-0 overflow-hidden rounded-[calc(var(--radius-md)-2px)] border-0 p-0',
+						COSS_INPUT_KEYBOARD_FOCUS_RING
+					)}
 					onclick={toggleOpen}
+					onkeydown={handleTriggerKeyDown}
+					onfocusout={closeOnFocusOut}
 				>
 					{@render checkerboard(6)}
 					<span aria-hidden="true" class="absolute inset-0" style="background-color: {currentColor};"></span>
+					<span
+						aria-hidden="true"
+						class="absolute inset-0 rounded-[inherit] ring-1 ring-black/12 ring-inset dark:ring-white/16"
+					></span>
 				</button>
 				<DraftInput
 					aria-label="{label} value"
 					copyValue={() => cssColor}
-					class="h-full w-full min-w-0 grow border-0 bg-transparent px-[calc(--spacing(2.5)-1px)] text-base tabular-nums outline-none"
+					class="h-full w-full min-w-0 grow border-0 bg-transparent px-[calc(--spacing(2.5)-1px)] text-base tabular-nums text-inherit outline-none [transition:background-color_5000000s_ease-in-out_0s] placeholder:text-muted-foreground/72 focus:border-0 focus:ring-0"
 					{disabled}
 					value={formatColorValue(format, parts)}
 					onCommitText={commitText}
@@ -750,7 +875,7 @@
 					<div class="flex h-full shrink-0 items-center gap-0.5 pr-[calc(--spacing(3)-1px)] pl-1">
 						<DraftInput
 							aria-label="Opacity"
-							class="w-8 border-0 bg-transparent p-0 text-right text-base tabular-nums outline-none"
+							class="w-8 border-0 bg-transparent p-0 text-right text-base tabular-nums text-inherit outline-none"
 							{disabled}
 							inputMode="decimal"
 							value={String(Math.round(hsva.a * 100))}
@@ -761,21 +886,35 @@
 							onStep={(direction, big) =>
 								commitAlphaPercent(clamp(hsva.a * 100 + direction * (big ? 10 : 1), 0, 100))}
 						/>
-						<span class="text-base">%</span>
+						<span class="text-base text-muted-foreground">%</span>
 					</div>
 				{/if}
 			</div>
 		{/if}
 		{#if open}
 			<div
-				bind:this={popupEl}
-				id={panelId}
-				role="dialog"
-				aria-label="{label} panel"
-				tabindex={-1}
-				onfocusout={closeOnFocusOut}
+				{@attach popover}
+				data-slot="popover-positioner"
+				class={cn('fixed top-0 left-0 z-50 max-w-(--available-width)', isDark && 'dark')}
 			>
-				{@render panel()}
+				<div
+					bind:this={popupEl}
+					id={panelId}
+					role="dialog"
+					aria-label="{label} panel"
+					tabindex={-1}
+					data-slot="popover-popup"
+					class={POPOVER_POPUP_CLASS}
+					onfocusout={closeOnFocusOut}
+					onkeydown={handlePopupTab}
+				>
+					<div
+						data-slot="popover-viewport"
+						class="relative size-full max-h-(--available-height) overflow-y-auto p-3.5"
+					>
+						{@render panel()}
+					</div>
+				</div>
 			</div>
 		{/if}
 	</div>

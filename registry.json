@@ -361,7 +361,7 @@
 			"name": "color-picker",
 			"type": "registry:component",
 			"title": "Color Picker",
-			"description": "Color picker primitive. Svelte 5 port of Extend UI color-picker.",
+			"description": "Color picker primitive (ColorPicker, ColorPickerPanel) with an OKLCH plane, a floating popover that flips and shifts to stay in view, per-format copy buttons with Copied feedback, and Base UI-style tooltips, all without extra dependencies. Svelte 5 port of Extend UI color-picker.",
 			"files": [
 				{ "path": "src/lib/components/color-picker/ColorPicker.svelte", "type": "registry:component" },
 				{
@@ -376,8 +376,18 @@
 					"path": "src/lib/components/color-picker/draft-input.svelte",
 					"type": "registry:component"
 				},
+				{
+					"path": "src/lib/components/color-picker/tooltip-button.svelte",
+					"type": "registry:component"
+				},
+				{
+					"path": "src/lib/components/color-picker/copy-color-button.svelte",
+					"type": "registry:component"
+				},
 				{ "path": "src/lib/components/color-picker/index.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/color-picker/color-utils.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/color-picker/color-utils.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/color-picker/floating.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/color-picker/button-variants.ts", "type": "registry:lib" }
 			],
 			"registryDependencies": ["dark-mode", "utils"]
 		},
