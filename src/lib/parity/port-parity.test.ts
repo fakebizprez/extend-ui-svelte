@@ -207,14 +207,7 @@ function header(source: string): string {
 const read = (path: string) => readFileSync(join(COMPONENTS_DIR, path), 'utf8');
 
 // Upstream props the port neither implements nor records as a deliberate change.
-const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {
-	'pdf-viewer/PdfViewer.svelte': [
-		'onPagePointerDown',
-		'onPagePointerMove',
-		'onPagePointerUp',
-		'onPagePointerCancel'
-	]
-};
+const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {};
 
 describe('port parity: props', () => {
 	it('covers every registry component', () => {

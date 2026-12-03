@@ -3,6 +3,8 @@
 	Internal single-page renderer: owns one canvas and re-renders it through
 	the shared PDF engine whenever the page, scale, or rotation changes. Above
 	the canvas sit PDF.js's selectable text layer and the search highlights.
+	Given `visibleRect`, it tiles like upstream's TilingLayer: the page canvas
+	is capped at 100% and only the visible 768px tiles draw at full zoom.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -10,7 +12,10 @@
 	import type { PdfEngine } from '../../engines/pdf/index.js';
 	import type { PdfTextRect } from './text-search.js';
 	import type { PdfViewerPageOverlayProps } from './types.js';
-	import { rotatedPageSize } from './zoom.js';
+	import { rotatedPageSize, TILE_SIZE, visibleTiles, type PdfTile } from './zoom.js';
+
+	/** Upstream's tile overlap (overlapPx), hiding seams between tiles. */
+	const TILE_OVERLAP = 2.5;
 
 	interface Props {
 		/** Engine instance, or null before it loads on the client. */
@@ -33,6 +38,8 @@
 		textLayer?: boolean;
 		/** Search highlights in page space at scale 1; `active` marks the current result. */
 		highlights?: readonly { rects: readonly PdfTextRect[]; active: boolean }[];
+		/** Part of the page in view, in its CSS px. Set it to render tiles; omit for one full canvas. */
+		visibleRect?: { left: number; top: number; right: number; bottom: number } | null;
 	}
 
 	let {
@@ -45,8 +52,48 @@
 		pageClass,
 		overlay,
 		textLayer = true,
-		highlights = []
+		highlights = [],
+		visibleRect = null
 	}: Props = $props();
+
+	const pixelRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1;
+	// Upstream draws the page at most at 100% and 1x; tiles add detail only beyond that.
+	const tiled = $derived(visibleRect !== null && scale * pixelRatio > Math.min(scale, 1));
+	const canvasScale = $derived(tiled ? Math.min(scale, 1) : scale);
+	const tiles = $derived(
+		tiled && visibleRect ? visibleTiles(width, height, visibleRect, TILE_SIZE / pixelRatio) : []
+	);
+
+	function tileBox(tile: PdfTile): { width: number; height: number } {
+		return {
+			width: Math.min(tile.width + TILE_OVERLAP, width - tile.x),
+			height: Math.min(tile.height + TILE_OVERLAP, height - tile.y)
+		};
+	}
+
+	// One render per tile canvas, cancelled when the tile scrolls out of view.
+	function renderTile(tile: PdfTile): Attachment<HTMLCanvasElement> {
+		return (canvas) => {
+			const eng = engine;
+			if (!eng) return;
+			const box = tileBox(tile);
+			const controller = new AbortController();
+			eng
+				.renderPage(pageNumber, canvas, {
+					scale: scale * pixelRatio,
+					rotation,
+					region: {
+						x: tile.x * pixelRatio,
+						y: tile.y * pixelRatio,
+						width: box.width * pixelRatio,
+						height: box.height * pixelRatio
+					},
+					signal: controller.signal
+				})
+				.catch(() => {});
+			return () => controller.abort();
+		};
+	}
 
 	// Re-renders when the engine, page, scale or rotation changes. The text layer
 	// only adds selection, so a failure leaves the page as it is.
@@ -67,7 +114,7 @@
 		const eng = engine;
 		const target = canvas;
 		const page = pageNumber;
-		const pageScale = scale;
+		const pageScale = canvasScale;
 		const pageRotation = rotation;
 		if (!eng || !target) return;
 		let cancelled = false;
@@ -109,6 +156,17 @@
 		style={`width: ${width}px; height: ${height}px;`}
 		aria-label={`Page ${pageNumber}`}
 	></canvas>
+	{#each tiles as tile (`${scale}:${rotation}:${tile.key}`)}
+		{@const box = tileBox(tile)}
+		<canvas
+			{@attach renderTile(tile)}
+			class="pdf-page-tile"
+			data-testid="pdf-tile"
+			data-tile={tile.key}
+			aria-hidden="true"
+			style={`left: ${tile.x}px; top: ${tile.y}px; width: ${box.width}px; height: ${box.height}px;`}
+		></canvas>
+	{/each}
 	{#if textLayer}
 		<div
 			{@attach renderTextLayer}
@@ -159,6 +217,11 @@
 
 	.pdf-page-canvas {
 		display: block;
+	}
+
+	.pdf-page-tile {
+		position: absolute;
+		pointer-events: none;
 	}
 
 	.pdf-page-error {

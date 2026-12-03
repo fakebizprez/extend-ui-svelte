@@ -7,6 +7,7 @@ type FakeTask = { promise: Promise<void>; cancel: ReturnType<typeof vi.fn>; fini
 const tasks: FakeTask[] = [];
 
 const viewportCalls: Array<{ page: number; scale: number; rotation: number }> = [];
+const renderParams: Array<{ transform?: number[] }> = [];
 
 vi.mock('pdfjs-dist', () => {
 	// Page 1 portrait, page 2 landscape, page 3 portrait stored with /Rotate 90.
@@ -26,7 +27,8 @@ vi.mock('pdfjs-dist', () => {
 				height: (quarter ? shape.width : shape.height) * scale
 			};
 		},
-		render: () => {
+		render: (params: { transform?: number[] }) => {
+			renderParams.push(params);
 			let finish!: () => void;
 			const promise = new Promise<void>((resolve) => (finish = resolve));
 			const task: FakeTask = { promise, cancel: vi.fn(), finish };
@@ -125,5 +127,40 @@ describe('pdf engine page sizes and rotation', () => {
 
 		await expect(rendered).resolves.toEqual({ width: 612, height: 792 });
 		expect(viewportCalls.at(-1)).toEqual({ page: 3, scale: 1, rotation: 180 });
+	});
+});
+
+describe('pdf engine tile rendering', () => {
+	it('renders only the requested region, sized to it and shifted into place', async () => {
+		tasks.length = 0;
+		renderParams.length = 0;
+		const engine = createPdfEngine();
+		await engine.load('fixture.pdf');
+		const canvas = fakeCanvas();
+
+		const rendered = engine.renderPage(1, canvas, {
+			scale: 4,
+			region: { x: 768, y: 1536, width: 768, height: 400 }
+		});
+		await flush();
+		tasks.forEach((task) => task.finish());
+
+		await expect(rendered).resolves.toEqual({ width: 2448, height: 3168 });
+		expect(canvas.width).toBe(768);
+		expect(canvas.height).toBe(400);
+		expect(renderParams.at(-1)?.transform).toEqual([1, 0, 0, 1, -768, -1536]);
+	});
+
+	it('cancels a render when its abort signal fires', async () => {
+		tasks.length = 0;
+		const engine = createPdfEngine();
+		await engine.load('fixture.pdf');
+		const controller = new AbortController();
+
+		void engine.renderPage(1, fakeCanvas(), { signal: controller.signal }).catch(() => {});
+		await flush();
+		controller.abort();
+
+		expect(tasks[0].cancel).toHaveBeenCalledOnce();
 	});
 });

@@ -13,6 +13,8 @@ function blankCanvasCount(page: Page): Promise<number> {
 		const canvases = Array.from(document.querySelectorAll('canvas'));
 		return canvases.filter((canvas) => {
 			if (canvas.getClientRects().length === 0) return false;
+			// A zoomed-in tile over a page margin is white by design; pdf-viewer.e2e checks tiles draw.
+			if (canvas.dataset.testid === 'pdf-tile') return false;
 			const context = canvas.getContext('2d');
 			if (!context || canvas.width === 0 || canvas.height === 0) return true;
 			const { data } = context.getImageData(0, 0, canvas.width, canvas.height);

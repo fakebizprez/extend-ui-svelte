@@ -16,9 +16,22 @@
 	  selection uses PDF.js's TextLayer (native selection and copy), and search
 	  matches PDF.js text items, so highlight boxes are sliced per character
 	  instead of using PDFium character boxes.
-	- Out of scope: tiling, page pointer callbacks, resolveScrollAreaViewport,
-	  and the imperative ref handle.
+	- The ref handle (PDFViewerHandle: scrollToPage, scrollToPageArea,
+	  getViewportElement) is exported from the component instance; use
+	  bind:this. The viewer renders its own scroll viewport, marked
+	  data-slot="scroll-area-viewport"; the resolver picks the scrolling
+	  element inside data-slot="pdf-viewer-scroll-area".
+	- Tiling follows upstream's TilingLayer on PDF.js: the page canvas is capped
+	  at 100%, and visible 768px tiles render at full zoom and device pixel ratio.
 -->
+<script lang="ts" module>
+	import type { PDFViewerScrollAreaViewportResolver } from './types.js';
+
+	const DEFAULT_SCROLL_AREA_VIEWPORT_SELECTOR = '[data-slot="scroll-area-viewport"]';
+
+	const resolveDefaultScrollAreaViewport: PDFViewerScrollAreaViewportResolver = (container) =>
+		container.querySelector<HTMLDivElement>(DEFAULT_SCROLL_AREA_VIEWPORT_SELECTOR);
+</script>
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
@@ -33,7 +46,11 @@
 	import PdfThumbnails from './PdfThumbnails.svelte';
 	import { findTextMatches, type PdfTextItem, type PdfTextMatch } from './text-search.js';
 	import { nextPageSelection, type PageSelectionMode } from './thumbnails.js';
-	import type { PdfViewerPageOverlayProps } from './types.js';
+	import type {
+		PDFViewerHandle,
+		PDFViewerPagePointerHandler,
+		PdfViewerPageOverlayProps
+	} from './types.js';
 	import {
 		anchorOffset,
 		computePageLayout,
@@ -47,9 +64,11 @@
 		normalizeRotation,
 		mostVisiblePage,
 		pageAnchorAt,
+		pageRect,
 		pageWindow,
 		resolveZoom,
 		rotatedPageSize,
+		rotatePagePoint,
 		zoomSelectOptions,
 		zoomSelectValue,
 		ZOOM_MODES,
@@ -87,6 +106,13 @@
 		onDocumentLoadSuccess?: (numPages: number) => void;
 		/** Called with the file chosen through the upload control. */
 		onPdfUpload?: (file: File) => void;
+		/** Finds the scrolling element in the scroll-area container. Default: `[data-slot="scroll-area-viewport"]`. */
+		resolveScrollAreaViewport?: PDFViewerScrollAreaViewportResolver;
+		/** Pointer events on a page; `event.currentTarget` is the page element. */
+		onPagePointerDown?: PDFViewerPagePointerHandler;
+		onPagePointerMove?: PDFViewerPagePointerHandler;
+		onPagePointerUp?: PDFViewerPagePointerHandler;
+		onPagePointerCancel?: PDFViewerPagePointerHandler;
 		/** Parent-controlled dark mode flag. */
 		isDark?: boolean;
 		/** Part of the dark-mode contract; the viewer itself never toggles dark mode. */
@@ -120,6 +146,11 @@
 		onActivePageChange,
 		onDocumentLoadSuccess,
 		onPdfUpload,
+		resolveScrollAreaViewport = resolveDefaultScrollAreaViewport,
+		onPagePointerDown,
+		onPagePointerMove,
+		onPagePointerUp,
+		onPagePointerCancel,
 		isDark = false,
 		height = 600,
 		pageWidth = 612,
@@ -144,10 +175,32 @@
 	let viewportWidth = $state(0);
 	let viewportHeight = $state(0);
 	let scrollTop = $state(0);
+	let scrollLeft = $state(0);
 	/** An uploaded file shows until `src` changes, like upstream. */
 	let upload = $state.raw<{ url: string; forSrc: string | undefined } | null>(null);
 	let downloading = $state(false);
+	let scrollArea: HTMLDivElement | null = $state(null);
+	/** The scrolling element, found in `scrollArea` by `resolveScrollAreaViewport`. */
 	let viewport: HTMLDivElement | null = $state(null);
+
+	// Like upstream's PDFViewerScrollArea: resolve the scroll viewport from the container.
+	$effect(() => {
+		const container = scrollArea;
+		if (!container) return;
+		const resolved = resolveScrollAreaViewport(container);
+		if (!resolved) {
+			console.error(
+				`PDFViewer could not resolve the scroll viewport. Add ${DEFAULT_SCROLL_AREA_VIEWPORT_SELECTOR} to your ScrollArea viewport or pass resolveScrollAreaViewport.`
+			);
+			return;
+		}
+		viewport = resolved;
+		resolved.addEventListener('scroll', handleScroll);
+		return () => {
+			resolved.removeEventListener('scroll', handleScroll);
+			viewport = null;
+		};
+	});
 
 	// Thumbnail sidebar (upstream starts closed) and page selection.
 	let sidebarOpen = $state(false);
@@ -503,31 +556,98 @@
 		const match = searchMatches[index];
 		const rect = match?.rects[0];
 		if (!match || !rect) return;
-		const base = baseSizes[match.pageIndex];
-		if (!base) return;
-		const rotation = pageRotations.get(match.pageIndex) ?? 0;
-		const centerX = rect.left + rect.width / 2;
-		const centerY = rect.top + rect.height / 2;
-		// Where the box centre lands once the page is turned by `rotation`.
-		const y =
-			rotation === 90 ? centerX : rotation === 180 ? base.height - centerY : rotation === 270 ? base.width - centerX : centerY;
-		const page = match.pageIndex + 1;
-		setActivePage(page);
-		const top = Math.max(0, (layout.tops[match.pageIndex] ?? 0) + y * zoom - height * 0.3);
-		scrollTop = top;
-		if (viewport) {
-			viewport.scrollTop = top;
-			requestedScrollTop = viewport.scrollTop;
-		}
+		const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+		const offset = pagePointOffset(match.pageIndex, center);
+		if (!offset) return;
+		scrollViewportTo(match.pageIndex + 1, Math.max(0, offset.top - height * 0.3), null);
+	}
+
+	/** Content offset of a point given in a page's unrotated space at scale 1 (`pageIndex` is 0-based). */
+	function pagePointOffset(
+		pageIndex: number,
+		point: { x: number; y: number }
+	): { top: number; left: number } | null {
+		const base = baseSizes[pageIndex];
+		const box = pageRect(layout, pageIndex, viewportWidth);
+		if (!base || !box) return null;
+		const turned = rotatePagePoint(base, pageRotations.get(pageIndex) ?? 0, point);
+		return { top: box.top + turned.y * zoom, left: box.left + turned.x * zoom };
 	}
 
 	/** Scroll position a goToPage() call is landing on; its own scroll event keeps that page. */
 	let requestedScrollTop: number | null = null;
 
+	/** Make `page` current and scroll to `top` (and `left`, when given). */
+	function scrollViewportTo(
+		page: number,
+		top: number,
+		left: number | null,
+		behavior: ScrollBehavior = 'auto'
+	): void {
+		setActivePage(page);
+		const element = viewport;
+		if (behavior === 'smooth' && element) {
+			// The page under the viewport becomes current as the smooth scroll moves.
+			element.scrollTo({ top, ...(left === null ? {} : { left }), behavior });
+			return;
+		}
+		scrollTop = top;
+		if (!element) return;
+		element.scrollTop = top;
+		if (left !== null) {
+			element.scrollLeft = left;
+			scrollLeft = element.scrollLeft;
+		}
+		// The browser may clamp the position (e.g. the last page cannot reach the top).
+		requestedScrollTop = element.scrollTop;
+	}
+
+	/** Upstream ref handle: scroll so a page's top is at the viewport top. */
+	export function scrollToPage(pageNumber: number, options?: ScrollIntoViewOptions): void {
+		goToPage(pageNumber, options?.behavior === 'smooth' ? 'smooth' : 'auto');
+	}
+
+	/**
+	 * Upstream ref handle: scroll to an area given in percent of the page, its
+	 * top 25% down the viewport and its left edge centred (EmbedPDF's alignment).
+	 */
+	export function scrollToPageArea(
+		pageNumber: number,
+		area: { top: number; left?: number; width?: number; height?: number },
+		options?: ScrollToOptions
+	): void {
+		if (numPages === 0) return;
+		const page = Math.min(Math.max(Math.floor(pageNumber), 1), numPages);
+		const behavior = options?.behavior === 'smooth' ? 'smooth' : 'auto';
+		const base = baseSizes[page - 1];
+		const offset =
+			base &&
+			pagePointOffset(page - 1, {
+				x: ((area.left ?? 0) / 100) * base.width,
+				y: (area.top / 100) * base.height
+			});
+		if (!offset) {
+			goToPage(page, behavior);
+			return;
+		}
+		scrollViewportTo(
+			page,
+			Math.max(0, offset.top - height * 0.25),
+			Math.max(0, offset.left - viewportWidth / 2),
+			behavior
+		);
+	}
+
+	/** Upstream ref handle: the element that scrolls. */
+	export function getViewportElement(): HTMLDivElement | null {
+		return viewport;
+	}
+
 	function handleScroll(event: Event): void {
 		const target = event.currentTarget;
 		if (!(target instanceof HTMLElement)) return;
 		scrollTop = target.scrollTop;
+		scrollLeft = target.scrollLeft;
 		const requested = requestedScrollTop;
 		requestedScrollTop = null;
 		// Like EmbedPDF, a requested page stays current while its own scroll lands.
@@ -536,17 +656,21 @@
 		if (page > 0 && page !== activePage) setActivePage(page);
 	}
 
-	function goToPage(page: number): void {
+	function goToPage(page: number, behavior?: ScrollBehavior): void {
 		if (numPages === 0) return;
 		const clamped = Math.min(Math.max(Math.floor(page), 1), numPages);
-		setActivePage(clamped);
-		const top = layout.tops[clamped - 1] ?? 0;
-		scrollTop = top;
-		if (viewport) {
-			viewport.scrollTop = top;
-			// The browser may clamp the position (e.g. the last page cannot reach the top).
-			requestedScrollTop = viewport.scrollTop;
-		}
+		scrollViewportTo(clamped, layout.tops[clamped - 1] ?? 0, null, behavior);
+	}
+
+	/** The part of a page (0-based index) in view, in its CSS px, for tiling. */
+	function visibleRect(index: number): { left: number; top: number; right: number; bottom: number } | null {
+		const box = pageRect(layout, index, viewportWidth);
+		if (!box) return null;
+		const top = scrollTop - box.top;
+		// An unmeasured viewport (width 0) counts the page as visible across.
+		if (viewportWidth <= 0) return { left: 0, top, right: box.width, bottom: top + height };
+		const left = scrollLeft - box.left;
+		return { left, top, right: left + viewportWidth, bottom: top + height };
 	}
 
 	/** Rotate the selected pages a quarter turn, or the active page when none is selected, like upstream. */
@@ -881,16 +1005,16 @@
 				/>
 			{/if}
 		</DocumentViewerThumbnailSidebar>
+		<div class="pdf-scroll-area" data-slot="pdf-viewer-scroll-area" bind:this={scrollArea}>
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable regions need a keyboard focus target.) -->
 		<div
 			class="pdf-viewport"
+			data-slot="scroll-area-viewport"
 			data-testid="pdf-viewport"
 			role="group"
 			aria-label="PDF pages"
 			tabindex="0"
 			style={`height: ${height}px;`}
-			bind:this={viewport}
-			onscroll={handleScroll}
 		>
 			<div
 				class="pdf-spacer"
@@ -902,20 +1026,34 @@
 						class="pdf-slot"
 						style={`top: ${layout.tops[pageNumber - 1]}px; height: ${size?.height ?? 0}px;`}
 					>
-						<PdfPage
-							engine={engine}
-							pageNumber={pageNumber}
-							scale={zoom}
-							rotation={pageRotations.get(pageNumber - 1) ?? 0}
-							width={size?.width ?? 0}
-							height={size?.height ?? 0}
-							pageClass={pageClassName?.(pageNumber)}
-							overlay={pageOverlay}
-							highlights={highlightsByPage.get(pageNumber - 1)}
-						/>
+						<!-- Upstream's PagePointerProvider: pointer callbacks fire on the page box. -->
+						<div
+							class="pdf-page-pointer"
+							role="presentation"
+							data-pdf-viewer-page={pageNumber}
+							style={`width: ${size?.width ?? 0}px; height: ${size?.height ?? 0}px;`}
+							onpointerdown={(event) => onPagePointerDown?.(event, pageNumber)}
+							onpointermove={(event) => onPagePointerMove?.(event, pageNumber)}
+							onpointerup={(event) => onPagePointerUp?.(event, pageNumber)}
+							onpointercancel={(event) => onPagePointerCancel?.(event, pageNumber)}
+						>
+							<PdfPage
+								engine={engine}
+								pageNumber={pageNumber}
+								scale={zoom}
+								rotation={pageRotations.get(pageNumber - 1) ?? 0}
+								width={size?.width ?? 0}
+								height={size?.height ?? 0}
+								pageClass={pageClassName?.(pageNumber)}
+								overlay={pageOverlay}
+								highlights={highlightsByPage.get(pageNumber - 1)}
+								visibleRect={visibleRect(pageNumber - 1)}
+							/>
+						</div>
 					</div>
 				{/each}
 			</div>
+		</div>
 		</div>
 		</div>
 	{/if}
@@ -1185,6 +1323,16 @@
 
 	.dark .pdf-error {
 		color: #f87171;
+	}
+
+	.pdf-scroll-area {
+		display: flex;
+		flex: 1;
+		min-width: 0;
+	}
+
+	.pdf-page-pointer {
+		flex: none;
 	}
 
 	.pdf-viewport {

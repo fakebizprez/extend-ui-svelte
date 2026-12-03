@@ -252,3 +252,57 @@ test('pdf viewer search highlights every match on the text and steps through the
 	await expect(status).toHaveText('No search');
 	await expect(viewer.locator('[data-testid="pdf-search-highlight"]')).toHaveCount(0);
 });
+
+test('pdf viewer handle scrolls to pages and page areas', async ({ page }) => {
+	const viewer = await openViewer(page, 3);
+
+	await page.getByRole('button', { name: 'Go to page 3' }).click();
+	await expect(viewer.getByTestId('pdf-page-indicator')).toContainText('Page 3 of 3');
+
+	await page.getByRole('button', { name: 'Middle of page 2' }).click();
+	await expect(viewer.getByTestId('pdf-page-indicator')).toContainText('Page 2 of 3');
+	// The middle of page 2 sits a quarter of the way down the viewport.
+	const viewport = viewer.getByTestId('pdf-viewport');
+	const [pageBox, viewportBox] = await Promise.all([
+		viewer.locator('[data-pdf-viewer-page="2"]').boundingBox(),
+		viewport.boundingBox()
+	]);
+	if (!pageBox || !viewportBox) throw new Error('missing boxes');
+	expect(Math.abs(pageBox.y + pageBox.height / 2 - (viewportBox.y + viewportBox.height / 4))).toBeLessThan(2);
+});
+
+test('pdf viewer reports page pointer events with the page as currentTarget', async ({ page }) => {
+	const viewer = await openViewer(page, 3);
+	const firstPage = viewer.locator('[data-pdf-viewer-page="1"]');
+	const box = await firstPage.boundingBox();
+	if (!box) throw new Error('missing page box');
+
+	await firstPage.click({ position: { x: box.width * 0.05, y: box.height * 0.1 } });
+	await expect(page.getByTestId('pdf-pointer-status')).toHaveText('Page 1 at 5%, 10%');
+});
+
+test('pdf viewer draws a zoomed page as visible tiles only', async ({ page }) => {
+	const viewer = await openViewer(page, 3);
+	const firstPage = viewer.getByTestId('pdf-page').first();
+	const tiles = firstPage.getByTestId('pdf-tile');
+	await expect(tiles.first()).toBeAttached();
+
+	// At 200% the letter page is 1224x1584: six 768px tiles, but only the top row is in view.
+	expect(await tiles.count()).toBeLessThan(6);
+	// At least one visible tile holds drawn page content.
+	await expect
+		.poll(() =>
+			tiles.evaluateAll((canvases) =>
+				(canvases as HTMLCanvasElement[]).some((canvas) => {
+					const context = canvas.getContext('2d');
+					if (!context || !canvas.width || !canvas.height) return false;
+					const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+					for (let i = 0; i < data.length; i += 4) {
+						if (data[i + 3] !== 0 && (data[i] < 200 || data[i + 1] < 200 || data[i + 2] < 200)) return true;
+					}
+					return false;
+				})
+			)
+		)
+		.toBe(true);
+});

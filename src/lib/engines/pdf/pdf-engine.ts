@@ -21,6 +21,13 @@ export interface PdfRenderOptions {
 	scale?: number;
 	/** Extra rotation in degrees, added to the page's own rotation. Defaults to 0. */
 	rotation?: number;
+	/**
+	 * renderPage only: draw just this part of the page, in output pixels of the
+	 * scaled, rotated page. The canvas is sized to the region (a tile).
+	 */
+	region?: { x: number; y: number; width: number; height: number };
+	/** renderPage only: aborting cancels the render. */
+	signal?: AbortSignal;
 }
 
 /** One PDF.js text item in page space at scale 1 (CSS px, y down), with the page's own rotation applied. */
@@ -342,16 +349,23 @@ export function createPdfEngine(): PdfEngine {
 			});
 			// Stop the canvas's previous render before resizing it under that render.
 			renderTasks.get(canvas)?.cancel();
-			canvas.width = Math.ceil(viewport.width);
-			canvas.height = Math.ceil(viewport.height);
+			const { region, signal } = options;
+			canvas.width = Math.ceil(region ? region.width : viewport.width);
+			canvas.height = Math.ceil(region ? region.height : viewport.height);
 			const task = page.render({
 				canvasContext: context,
-				viewport
+				viewport,
+				// Applied before the viewport transform, so it shifts in output pixels.
+				...(region ? { transform: [1, 0, 0, 1, -region.x, -region.y] } : {})
 			} as RenderParameters);
 			renderTasks.set(canvas, task);
+			const abort = () => task.cancel();
+			if (signal?.aborted) abort();
+			signal?.addEventListener('abort', abort, { once: true });
 			try {
 				await task.promise;
 			} finally {
+				signal?.removeEventListener('abort', abort);
 				if (renderTasks.get(canvas) === task) {
 					renderTasks.delete(canvas);
 				}

@@ -278,6 +278,75 @@ export function mostVisiblePage(
 	return best || (layout.tops.length ? 1 : 0);
 }
 
+/** A page's box in the scroll content (CSS px). Pages are centred across the content. */
+export function pageRect(
+	layout: PdfPageLayout,
+	index: number,
+	viewportWidth: number
+): { left: number; top: number; width: number; height: number } | null {
+	const width = layout.widths[index];
+	if (width === undefined) return null;
+	const left = (Math.max(layout.totalWidth, viewportWidth) - width) / 2;
+	return { left, top: layout.tops[index]!, width, height: layout.heights[index]! };
+}
+
+/** Where a point of the unrotated page (`size`) lands once the page turns `rotation` degrees clockwise. */
+export function rotatePagePoint(
+	size: PdfLayoutSize,
+	rotation: number,
+	point: { x: number; y: number }
+): { x: number; y: number } {
+	switch (normalizeRotation(rotation)) {
+		case 90:
+			return { x: size.height - point.y, y: point.x };
+		case 180:
+			return { x: size.width - point.x, y: size.height - point.y };
+		case 270:
+			return { x: point.y, y: size.width - point.x };
+		default:
+			return { x: point.x, y: point.y };
+	}
+}
+
+/** Tile edge in device pixels, matching upstream's tiling plugin (tileSize: 768). */
+export const TILE_SIZE = 768;
+
+/** One tile of a displayed page, in the page's CSS pixels. */
+export interface PdfTile {
+	key: string;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/** The `tileSize` grid tiles of a `width` x `height` page that intersect `visible` (page px). */
+export function visibleTiles(
+	width: number,
+	height: number,
+	visible: { left: number; top: number; right: number; bottom: number },
+	tileSize: number
+): PdfTile[] {
+	const tiles: PdfTile[] = [];
+	if (tileSize <= 0) return tiles;
+	const right = Math.min(width, visible.right);
+	const bottom = Math.min(height, visible.bottom);
+	for (let row = Math.floor(Math.max(0, visible.top) / tileSize); row * tileSize < bottom; row += 1) {
+		for (let col = Math.floor(Math.max(0, visible.left) / tileSize); col * tileSize < right; col += 1) {
+			const x = col * tileSize;
+			const y = row * tileSize;
+			tiles.push({
+				key: `${col}:${row}`,
+				x,
+				y,
+				width: Math.min(tileSize, width - x),
+				height: Math.min(tileSize, height - y)
+			});
+		}
+	}
+	return tiles;
+}
+
 /** A document point: a page and how far down it is, as a fraction of the page height. */
 export interface PageAnchor {
 	index: number;

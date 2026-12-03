@@ -90,7 +90,9 @@ export {
 export {
 	PDFViewer,
 	PdfViewer,
+	type PDFViewerHandle,
 	type PDFViewerProps,
+	type PDFViewerScrollAreaViewportResolver,
 	type PdfViewerProps
 } from './components/pdf-viewer/index.js';
 export { PptxViewer, PptxViewerPreview } from './components/pptx-viewer/index.js';

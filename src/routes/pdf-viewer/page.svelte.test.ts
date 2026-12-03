@@ -11,7 +11,7 @@ describe('pdf-viewer docs page', () => {
 		expect(screen.getByRole('heading', { name: 'PDF Viewer' })).toBeVisible();
 		// Toolbar shells render before the client-only engine loads the fixture.
 		expect(await screen.findAllByRole('toolbar', { name: 'PDF viewer toolbar' })).toHaveLength(
-			3
+			4
 		);
 		expect(screen.getByText('Upload a PDF to preview')).toBeVisible();
 	});

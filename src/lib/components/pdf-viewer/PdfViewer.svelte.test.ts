@@ -24,7 +24,8 @@ const mockState = vi.hoisted(() => ({
 	loadError: null as Error | null,
 	// Text per page for search: one horizontal text item per string.
 	text: [] as string[][],
-	textLayers: [] as { page: number; scale: number; rotation: number }[]
+	textLayers: [] as { page: number; scale: number; rotation: number }[],
+	renders: [] as { page: number; scale?: number; region?: { x: number; y: number } }[]
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -41,7 +42,14 @@ vi.mock('../../engines/pdf/index.js', () => ({
 				for (const listener of listeners) listener(engine.currentPage);
 				return engine.pageCount;
 			},
-			renderPage: async () => ({ width: 612, height: 792 }),
+			renderPage: async (
+				page: number,
+				_canvas: HTMLCanvasElement,
+				options?: { scale?: number; region?: { x: number; y: number } }
+			) => {
+				mockState.renders.push({ page, scale: options?.scale, region: options?.region });
+				return { width: 612, height: 792 };
+			},
 			getTextItems: async (page: number) =>
 				(mockState.text[page - 1] ?? []).map((str, line) => ({
 					str,
@@ -91,6 +99,7 @@ beforeEach(() => {
 	mockState.loadError = null;
 	mockState.text = [];
 	mockState.textLayers = [];
+	mockState.renders = [];
 });
 
 afterEach(() => {
@@ -750,5 +759,148 @@ describe('PdfViewer thumbnails, page jump and search', () => {
 		await vi.waitFor(() =>
 			expect(mockState.textLayers).toContainEqual({ page: 1, scale: 1, rotation: 90 })
 		);
+	});
+});
+
+describe('PdfViewer page pointer callbacks, scroll viewport, handle and tiling', () => {
+	const ready = (pages = 3) => screen.findByText(pageIndicatorText(`Page 1 of ${pages}`));
+
+	it('calls the page pointer callbacks with the event and page number on the page element, like upstream', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const seen: [string, number, EventTarget | null][] = [];
+		const record = (name: string) => (event: PointerEvent, pageNumber: number) =>
+			seen.push([name, pageNumber, event.currentTarget]);
+		const { container } = render(PdfViewer, {
+			src: SRC,
+			onPagePointerDown: record('down'),
+			onPagePointerMove: record('move'),
+			onPagePointerUp: record('up'),
+			onPagePointerCancel: record('cancel')
+		});
+		expect(await ready()).toBeVisible();
+
+		const page = container.querySelector<HTMLElement>('[data-pdf-viewer-page="2"]')!;
+		// The page element is the page box, so currentTarget gives page-relative coordinates.
+		expect(page.style.width).toBe('612px');
+		expect(page.style.height).toBe('792px');
+		await fireEvent.pointerDown(page.querySelector('canvas')!);
+		await fireEvent.pointerMove(page);
+		await fireEvent.pointerUp(page);
+		await fireEvent.pointerCancel(page);
+
+		expect(seen).toEqual([
+			['down', 2, page],
+			['move', 2, page],
+			['up', 2, page],
+			['cancel', 2, page]
+		]);
+	});
+
+	it('finds its scroll viewport through resolveScrollAreaViewport, like upstream', async () => {
+		const resolve = vi.fn((container: HTMLDivElement) =>
+			container.querySelector<HTMLDivElement>('[data-testid="pdf-viewport"]')
+		);
+		const { component } = render(PdfViewer, { src: SRC, resolveScrollAreaViewport: resolve });
+		expect(await ready()).toBeVisible();
+
+		expect(resolve).toHaveBeenCalled();
+		expect(resolve.mock.calls[0]![0].dataset.slot).toBe('pdf-viewer-scroll-area');
+		expect(component.getViewportElement()).toBe(screen.getByTestId('pdf-viewport'));
+	});
+
+	it('marks its viewport for the default resolver', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		render(PdfViewer, { src: SRC });
+		expect(await ready()).toBeVisible();
+
+		expect(screen.getByTestId('pdf-viewport').dataset.slot).toBe('scroll-area-viewport');
+		expect(error).not.toHaveBeenCalled();
+	});
+
+	it('reports a resolver that finds no viewport, like upstream', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { component } = render(PdfViewer, { src: SRC, resolveScrollAreaViewport: () => null });
+		expect(await ready()).toBeVisible();
+
+		expect(error).toHaveBeenCalledWith(
+			expect.stringContaining('PDFViewer could not resolve the scroll viewport')
+		);
+		expect(component.getViewportElement()).toBeNull();
+	});
+
+	it('scrolls to a page through the component handle', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const onActivePageChange = vi.fn();
+		const { component } = render(PdfViewer, { src: SRC, pageGap: 0, height: 600, onActivePageChange });
+		expect(await ready()).toBeVisible();
+
+		component.scrollToPage(3);
+		const viewport = screen.getByTestId('pdf-viewport');
+		await vi.waitFor(() => expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 3 of 3'));
+		expect(viewport.scrollTop).toBe(1584);
+		expect(onActivePageChange).toHaveBeenCalledWith(3);
+	});
+
+	it('passes smooth scrolling through to the viewport', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const { component } = render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
+		expect(await ready()).toBeVisible();
+		const viewport = screen.getByTestId('pdf-viewport');
+		const scrollTo = vi.fn();
+		viewport.scrollTo = scrollTo as typeof viewport.scrollTo;
+
+		component.scrollToPage(2, { behavior: 'smooth' });
+		expect(scrollTo).toHaveBeenCalledWith({ top: 792, behavior: 'smooth' });
+	});
+
+	it('scrolls a page area (percent of the page) a quarter of the way down the viewport, like upstream', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const { component } = render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
+		expect(await ready()).toBeVisible();
+		const viewport = screen.getByTestId('pdf-viewport');
+
+		// Page 2 starts at 792; 50% down it is 396 more; alignY 25 leaves 150px above.
+		component.scrollToPageArea(2, { top: 50, left: 10, width: 20, height: 5 });
+		await vi.waitFor(() => expect(viewport.scrollTop).toBe(792 + 396 - 150));
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 2 of 3');
+
+		// A page rotated a quarter turn moves the same point with it.
+		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
+		component.scrollToPageArea(2, { top: 50, left: 25 });
+		// The rotated page is 792x612; x 153 of 612 lands 153px down it.
+		await vi.waitFor(() => expect(viewport.scrollTop).toBe(792 + 153 - 150));
+	});
+
+	it('renders a zoomed page as tiles and draws only the visible ones, like upstream', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		stubViewportSize({ width: 800, height: 600 });
+		const { container } = render(PdfViewer, { src: SRC, defaultZoom: 2, height: 600 });
+		expect(await ready()).toBeVisible();
+
+		const tileKeys = (pageNumber: number) =>
+			[...pageBox(container, pageNumber).querySelectorAll<HTMLElement>('[data-testid="pdf-tile"]')].map(
+				(tile) => tile.dataset.tile
+			);
+		// The 1224x1584 page sits 24px into the content; 800x600 of it shows tiles 0:0 and 1:0.
+		await vi.waitFor(() => expect(tileKeys(1)).toEqual(['0:0', '1:0']));
+		// The page canvas is capped at 100%; tiles draw at the full zoom.
+		expect(mockState.renders).toContainEqual({ page: 1, scale: 1, region: undefined });
+		expect(mockState.renders).toContainEqual(
+			expect.objectContaining({ page: 1, scale: 2, region: expect.objectContaining({ x: 768, y: 0 }) })
+		);
+
+		const viewport = screen.getByTestId('pdf-viewport');
+		viewport.scrollTop = 800;
+		await fireEvent.scroll(viewport);
+		await vi.waitFor(() => expect(tileKeys(1)).toEqual(['0:1', '1:1']));
+		expect(tileKeys(2)).toEqual([]);
+	});
+
+	it('keeps a single canvas per page at 100%', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const { container } = render(PdfViewer, { src: SRC });
+		expect(await ready()).toBeVisible();
+
+		expect(container.querySelectorAll('[data-testid="pdf-tile"]')).toHaveLength(0);
 	});
 });
