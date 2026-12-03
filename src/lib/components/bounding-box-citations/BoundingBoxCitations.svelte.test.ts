@@ -234,6 +234,56 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	});
 });
 
+describe('BoundingBoxCitations selected array cells', () => {
+	// transactions[row].column sits on page 2: one 15% x 4% box per cell.
+	const resolveLocation = (path: string) => {
+		const match = /^transactions\[(\d)\]\.(\w+)$/.exec(path);
+		if (!match) return undefined;
+		const left = ['date', 'description', 'amount'].indexOf(match[2]) * 20;
+		return { page: 2, area: { left, top: 40 + Number(match[1]) * 5, width: 15, height: 4 } };
+	};
+	const expectedGrid = () => within(card('transactions')).getByRole('grid', { name: 'Expected' });
+	const gridCell = (row: number, column: string) =>
+		expectedGrid().querySelector<HTMLElement>(`[data-row="${row}"][data-column="${column}"]`)!;
+
+	it('draws the citation box of every selected cell on its page', async () => {
+		const onSelectedLocationsChange = vi.fn();
+		const { container } = render(BoundingBoxCitations, {
+			src: SRC,
+			resolveLocation,
+			onSelectedLocationsChange
+		});
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.click(gridCell(0, 'date'));
+		await fireEvent.click(gridCell(1, 'description'), { shiftKey: true });
+
+		const boxes = screen.getAllByTestId('citation-selection');
+		const page2 = container.querySelector('[data-page-number="2"]')!;
+		expect(boxes.every((box) => page2.contains(box))).toBe(true);
+		expect(boxes.map(areaOf)).toEqual([
+			['0%', '40%', '15%', '4%'],
+			['20%', '40%', '15%', '4%'],
+			['0%', '45%', '15%', '4%'],
+			['20%', '45%', '15%', '4%']
+		]);
+		expect(onSelectedLocationsChange).toHaveBeenLastCalledWith(
+			expect.arrayContaining([{ page: 2, area: { left: 20, top: 45, width: 15, height: 4 } }]),
+			'transactions'
+		);
+	});
+
+	it('clears the boxes with the selection', async () => {
+		render(BoundingBoxCitations, { src: SRC, resolveLocation });
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.click(gridCell(1, 'amount'));
+		expect(screen.getAllByTestId('citation-selection')).toHaveLength(1);
+		await fireEvent.keyDown(expectedGrid(), { key: 'Escape' });
+		expect(screen.queryAllByTestId('citation-selection')).toHaveLength(0);
+	});
+});
+
 describe('bounding-box-citations docs', () => {
 	it('lists every port-only export under Differences from upstream', async () => {
 		const exports = Object.keys(await import('./index.js'));

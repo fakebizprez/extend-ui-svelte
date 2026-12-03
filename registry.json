@@ -300,7 +300,7 @@
 			"name": "bounding-box-citations",
 			"type": "registry:component",
 			"title": "Bounding Box Citations",
-			"description": "Human review panel (editable actual and expected values, array tables, undo, Set to NULL, JSON diff) and the PDF block with bounding-box citations. Svelte 5 port of Extend UI bounding-box-citations.",
+			"description": "Human review panel (editable actual and expected values, array tables with range, row, and column selection, undo, Set to NULL, JSON diff with word-level highlights) and the PDF block with bounding-box citations for the focused, hovered, and selected values. Svelte 5 port of Extend UI bounding-box-citations.",
 			"files": [
 				{
 					"path": "src/lib/components/bounding-box-citations/BoundingBoxCitations.svelte",
@@ -336,7 +336,9 @@
 				},
 				{ "path": "src/lib/components/bounding-box-citations/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/bounding-box-citations/citations.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/bounding-box-citations/review.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/bounding-box-citations/review.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/bounding-box-citations/grid-selection.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/bounding-box-citations/word-diff.ts", "type": "registry:lib" }
 			],
 			"registryDependencies": ["pdf-viewer", "utils", "virtual-list"]
 		},

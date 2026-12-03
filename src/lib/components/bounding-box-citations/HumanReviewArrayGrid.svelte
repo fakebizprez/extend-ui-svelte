@@ -3,13 +3,39 @@
 	Port of upstream HumanReviewArrayValueGrid. A DOM table replaces the
 	glide-data-grid canvas: row numbers, double-click (or Enter / typing) to
 	edit a cell, Enter/Tab/Escape in the editor, drill-in on object and array
-	cells, and selection mirrored onto the paired Actual/Expected grid. Rows
-	are windowed with the shared virtual-list math, so long arrays stay cheap.
+	cells, and the cell range mirrored onto the paired Actual/Expected grid.
+	Selection follows glide's defaults (grid-selection.ts): click, shift-click,
+	drag, and shift+arrows span one rectangle from the anchor cell; row numbers
+	and column headers select whole rows and columns (Cmd/Ctrl toggles, shift
+	extends); Cmd/Ctrl+A selects all, shift+Space / ctrl+Space the anchor's row
+	/ column, and Escape clears. Rows are windowed with the shared virtual-list
+	math, so long arrays stay cheap.
+	Port addition: `onSelectedLocationsChange` reports the citation location of
+	every selected cell, so the PDF block can draw all of their boxes.
 -->
 <script lang="ts">
 	import { computeWindow } from '../../virtual-list/window.js';
 	import type { JsonValue, ReviewFieldSchema, ReviewLocation } from './citations.js';
-	import { getObjectValue } from './citations.js';
+	import { getObjectValue, getReviewLocationKey } from './citations.js';
+	import {
+		EMPTY_GRID_SELECTION,
+		extendGridSelection,
+		getSelectedGridCells,
+		gridSelectionsEqual,
+		growGridSelection,
+		isGridCellInRange,
+		isGridCellSelected,
+		moveGridSelection,
+		selectAllGridCells,
+		selectGridCell,
+		selectGridColumn,
+		selectGridRow,
+		toggleAllGridRows,
+		toggleAnchorColumn,
+		toggleAnchorRow,
+		type ArrayGridSelection,
+		type GridPickModifiers
+	} from './grid-selection.js';
 	import HumanReviewArrayGrid from './HumanReviewArrayGrid.svelte';
 	import HumanReviewFieldCard from './HumanReviewFieldCard.svelte';
 	import ReviewIcon from './ReviewIcon.svelte';
@@ -41,15 +67,21 @@
 		readOnly?: boolean;
 		schema: ReviewFieldSchema;
 		selectionDepth?: number;
-		sharedSelection?: GridItem | null;
+		sharedSelection?: ArrayGridSelection | null;
 		sharedNestedStack?: ArrayNestedView[];
 		value: JsonValue;
 		viewSide?: ArrayReviewSide;
 		metadataPath?: string;
 		onChange?: (value: JsonValue) => void;
-		onSelectionChange?: (cell: GridItem | null, side: ArrayReviewSide, depth: number) => void;
+		onSelectionChange?: (
+			selection: ArrayGridSelection,
+			side: ArrayReviewSide,
+			depth: number
+		) => void;
 		onNestedStackChange?: (stack: ArrayNestedView[], side: ArrayReviewSide) => void;
 		onLocationHover?: (location?: ReviewLocation) => void;
+		/** Port addition: the locations of every selected cell, anchor first. */
+		onSelectedLocationsChange?: (locations: ReviewLocation[]) => void;
 		resolveArrayItemMetadataPath?: (
 			metadataPath: string,
 			rowIndex: number,
@@ -75,6 +107,7 @@
 		onSelectionChange,
 		onNestedStackChange,
 		onLocationHover,
+		onSelectedLocationsChange,
 		resolveArrayItemMetadataPath,
 		resolveLocation
 	}: Props = $props();
@@ -84,16 +117,22 @@
 	const HEADER_HEIGHT = 34;
 	const ROW_HEIGHT = 32;
 	const MARKER_WIDTH = 36;
+	const GRID_KEY_ROLES = new Set(['gridcell', 'columnheader', 'rowheader']);
 
 	let localNestedStack: ArrayNestedView[] = $state.raw([]);
-	let selected: GridItem | null = $state.raw(null);
+	let selection: ArrayGridSelection = $state.raw(EMPTY_GRID_SELECTION);
 	let editing: { item: GridItem; text: string } | null = $state(null);
 	let scrollTop = $state(0);
 	let gridElement: HTMLDivElement | null = $state(null);
+	// True between a primary-button press on a cell and its release.
+	let dragging = false;
 
 	const rows = $derived(getArrayValue(value));
 	const itemSchema = $derived(getArrayItemSchema(schema));
 	const columns = $derived(getArrayColumns(itemSchema));
+	const bounds = $derived({ columnCount: columns.length, rowCount: rows.length });
+	const anchor = $derived(selection.cell);
+	const selectedCellCount = $derived(getSelectedGridCells(selection, bounds).length);
 	const totalWidth = $derived(MARKER_WIDTH + columns.reduce((sum, column) => sum + column.width, 0));
 	const nestedStack = $derived(sharedNestedStack ?? localNestedStack);
 	const visibleNestedStack = $derived(nestedStack.slice(nestedStackBaseDepth));
@@ -105,7 +144,7 @@
 	const isMirroredNestedTarget = $derived(
 		Boolean(activeNestedView) && activeNestedSide !== null && activeNestedSide !== viewSide
 	);
-	const mirroredCell = $derived(
+	const mirroredSelection = $derived(
 		activeSelectionSide && activeSelectionSide !== viewSide && selectionDepth === nestedStackBaseDepth
 			? sharedSelection
 			: null
@@ -148,10 +187,52 @@
 		localNestedStack = next;
 	}
 
-	function select(item: GridItem | null): void {
-		if (selected?.[0] === item?.[0] && selected?.[1] === item?.[1]) return;
-		selected = item;
-		onSelectionChange?.(item, viewSide, nestedStackBaseDepth);
+	function applySelection(next: ArrayGridSelection): void {
+		if (gridSelectionsEqual(selection, next)) return;
+		selection = next;
+		onSelectionChange?.(next, viewSide, nestedStackBaseDepth);
+		if (onSelectedLocationsChange && resolveLocation && metadataPath) {
+			const seen = new Set<string>();
+			const locations: ReviewLocation[] = [];
+			for (const [col, row] of getSelectedGridCells(next, bounds)) {
+				const location = locationForCell(row, columns[col]);
+				const key = location && getReviewLocationKey(location);
+				if (!location || !key || seen.has(key)) continue;
+				seen.add(key);
+				locations.push(location);
+			}
+			onSelectedLocationsChange(locations);
+		}
+	}
+
+	function select(item: GridItem): void {
+		applySelection(selectGridCell(item));
+	}
+
+	/** Cmd on macOS, Ctrl elsewhere: glide's multi-select key. */
+	function pickModifiers(event: MouseEvent): GridPickModifiers {
+		const isMac = navigator.platform.toLowerCase().startsWith('mac');
+		return { shift: event.shiftKey, multi: isMac ? event.metaKey : event.ctrlKey };
+	}
+
+	function handleCellPointerDown(event: PointerEvent, item: GridItem): void {
+		if (event.button !== 0 || (event.target as Element).closest('.hr-cell-editor')) return;
+		dragging = true;
+		applySelection(event.shiftKey ? extendGridSelection(selection, item) : selectGridCell(item));
+	}
+
+	function handleCellClick(event: MouseEvent, item: GridItem): void {
+		applySelection(event.shiftKey ? extendGridSelection(selection, item) : selectGridCell(item));
+	}
+
+	function isColumnFocused(col: number): boolean {
+		const range = selection.range;
+		return Boolean(range && col >= range.x && col < range.x + range.width);
+	}
+
+	function isRowFocused(row: number): boolean {
+		const range = selection.range;
+		return Boolean(range && row >= range.y && row < range.y + range.height);
 	}
 
 	function writeCell(row: number, column: ArrayColumn, nextValue: JsonValue): void {
@@ -238,9 +319,15 @@
 	}
 
 	function handleGridKeydown(event: KeyboardEvent): void {
-		if (event.target !== event.currentTarget || !rows.length) return;
-		const [col, row] = selected ?? [0, 0];
-		const moves: Record<string, [number, number]> = {
+		// Keys reach the grid from the grid itself or a focused cell, header, or
+		// row number; the editor and checkboxes keep their own keys.
+		const target = event.target as HTMLElement;
+		const role = target.getAttribute('role') ?? '';
+		if (target !== event.currentTarget && !GRID_KEY_ROLES.has(role)) return;
+		if (!rows.length || !columns.length) return;
+		const isMac = navigator.platform.toLowerCase().startsWith('mac');
+		const primary = isMac ? event.metaKey : event.ctrlKey;
+		const moves: Record<string, [-1 | 0 | 1, -1 | 0 | 1]> = {
 			ArrowUp: [0, -1],
 			ArrowDown: [0, 1],
 			ArrowLeft: [-1, 0],
@@ -249,23 +336,42 @@
 		const move = moves[event.key];
 		if (move) {
 			event.preventDefault();
-			select(
-				selected
-					? [
-							Math.min(Math.max(col + move[0], 0), columns.length - 1),
-							Math.min(Math.max(row + move[1], 0), rows.length - 1)
-						]
-					: [0, 0]
-			);
-			scrollRowIntoView(selected?.[1] ?? 0);
+			const next = event.shiftKey
+				? growGridSelection(selection, move, bounds)
+				: moveGridSelection(selection, move, bounds);
+			applySelection(next);
+			const range = next.range;
+			if (event.shiftKey && range && move[1]) {
+				scrollRowIntoView(move[1] < 0 ? range.y : range.y + range.height - 1);
+			} else if (next.cell) {
+				scrollRowIntoView(next.cell[1]);
+			}
 			return;
 		}
-		if (!selected) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			applySelection(EMPTY_GRID_SELECTION);
+			return;
+		}
+		if (primary && event.key.toLowerCase() === 'a') {
+			event.preventDefault();
+			applySelection(selectAllGridCells(selection, bounds));
+			return;
+		}
+		if (event.key === ' ' && (event.shiftKey || event.ctrlKey)) {
+			event.preventDefault();
+			applySelection(event.shiftKey ? toggleAnchorRow(selection) : toggleAnchorColumn(selection));
+			return;
+		}
+		const current = selection.cell;
+		if (!current) return;
+		const [col, row] = current;
 		const column = columns[col];
+		if (!column) return;
 		const { cellSchema, complex } = cellInfo(row, column);
 		if (event.key === 'Enter' || event.key === 'F2' || (event.key === ' ' && cellSchema.type === 'boolean')) {
 			event.preventDefault();
-			activate(selected, undefined, true);
+			activate(current, undefined, true);
 		} else if (
 			event.key.length === 1 &&
 			!event.metaKey &&
@@ -275,7 +381,7 @@
 			cellSchema.type !== 'boolean'
 		) {
 			event.preventDefault();
-			activate(selected, event.key);
+			activate(current, event.key);
 		}
 	}
 
@@ -288,23 +394,23 @@
 		else if (bottom > gridElement.scrollTop + viewport) gridElement.scrollTop = bottom - viewport;
 	}
 
-	function handleHover(row: number, column: ArrayColumn): void {
-		if (!onLocationHover || !resolveLocation || !metadataPath) return;
+	/** A cell's citation: its property's location, else its row's (like upstream hover). */
+	function locationForCell(row: number, column: ArrayColumn | undefined): ReviewLocation | undefined {
+		if (!resolveLocation || !metadataPath || !column) return undefined;
 		const rowValue = rows[row];
-		if (rowValue === undefined) {
-			onLocationHover(undefined);
-			return;
-		}
+		if (rowValue === undefined) return undefined;
 		const rowMetadataPath = resolveArrayItemMetadataPath
 			? resolveArrayItemMetadataPath(metadataPath, row, rowValue)
 			: `${metadataPath}[${row}]`;
-		if (!rowMetadataPath) {
-			onLocationHover(undefined);
-			return;
-		}
+		if (!rowMetadataPath) return undefined;
 		const propertyMetadataPath =
 			itemSchema.type === 'object' ? `${rowMetadataPath}.${column.id}` : rowMetadataPath;
-		onLocationHover(resolveLocation(propertyMetadataPath) ?? resolveLocation(rowMetadataPath));
+		return resolveLocation(propertyMetadataPath) ?? resolveLocation(rowMetadataPath);
+	}
+
+	function handleHover(row: number, column: ArrayColumn): void {
+		if (!onLocationHover || !resolveLocation || !metadataPath) return;
+		onLocationHover(locationForCell(row, column));
 	}
 
 	function updateNestedValue(nextNestedValue: JsonValue): void {
@@ -338,6 +444,8 @@
 	}
 </script>
 
+<svelte:window onpointerup={() => (dragging = false)} onpointercancel={() => (dragging = false)} />
+
 <div
 	class={`hr-grid-card${isActiveNestedSource ? ' source' : ''}`}
 	role="presentation"
@@ -354,6 +462,8 @@
 		aria-label={label}
 		aria-rowcount={rows.length + 1}
 		aria-colcount={columns.length + 1}
+		aria-multiselectable="true"
+		data-multi-selection={selectedCellCount > 1 ? 'true' : undefined}
 		bind:this={gridElement}
 		onkeydown={handleGridKeydown}
 		onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
@@ -369,12 +479,24 @@
 				{/each}
 			</div>
 			<div class="hr-grid-header" role="row" aria-rowindex={1}>
-				<div class="hr-marker hr-head" role="columnheader" aria-label="Row number"></div>
+				<!-- svelte-ignore a11y_click_events_have_key_events: Cmd/Ctrl+A selects every cell from the keyboard. -->
+				<div
+					class="hr-marker hr-head"
+					role="columnheader"
+					tabindex="-1"
+					aria-label="Row number"
+					onclick={() => applySelection(toggleAllGridRows(selection, rows.length))}
+				></div>
 				{#each columns as column, col (column.id)}
+					<!-- svelte-ignore a11y_click_events_have_key_events: ctrl+Space selects the focused cell's column. -->
 					<div
-						class={`hr-head${selected?.[0] === col ? ' focus' : ''}`}
+						class={['hr-head', isColumnFocused(col) && 'focus']}
 						role="columnheader"
+						tabindex="-1"
 						style={`width: ${column.width}px;`}
+						data-column-header={column.id}
+						aria-selected={selection.columns.includes(col)}
+						onclick={(event) => applySelection(selectGridColumn(selection, col, pickModifiers(event)))}
 					>
 						{column.title}
 					</div>
@@ -387,26 +509,39 @@
 					aria-rowindex={row + 2}
 					style={`top: ${HEADER_HEIGHT + row * ROW_HEIGHT}px;`}
 				>
-					<div class={`hr-marker${selected?.[1] === row ? ' focus' : ''}`} role="rowheader">
+					<!-- svelte-ignore a11y_click_events_have_key_events: shift+Space selects the focused cell's row. -->
+					<div
+						class={['hr-marker', isRowFocused(row) && 'focus']}
+						role="rowheader"
+						tabindex="-1"
+						data-row-marker={row}
+						aria-selected={selection.rows.includes(row)}
+						onclick={(event) => applySelection(selectGridRow(selection, row, pickModifiers(event)))}
+					>
 						{row + 1}
 					</div>
 					{#each columns as column, col (column.id)}
 						{@const info = cellInfo(row, column)}
-						{@const isSelected = isSame(selected, col, row)}
-						{@const isMirrored = isSame(mirroredCell, col, row)}
 						{@const nestedMatch =
 							activeNestedView?.rowIndex === row && activeNestedView.columnId === column.id}
 						<!-- svelte-ignore a11y_click_events_have_key_events: the grid element handles keyboard navigation and activation. -->
 						<div
-							class={`hr-cell${info.complex ? ' complex' : ''}${nestedMatch ? (isMirroredNestedTarget ? ' nested-mirrored' : ' nested-selected') : ''}`}
+							class={[
+								'hr-cell',
+								info.complex && 'complex',
+								nestedMatch && (isMirroredNestedTarget ? 'nested-mirrored' : 'nested-selected')
+							]}
 							role="gridcell"
 							tabindex="-1"
 							style={`width: ${column.width}px;`}
 							data-row={row}
 							data-column={column.id}
-							aria-selected={isSelected}
-							data-mirrored={isMirrored ? 'true' : undefined}
-							onclick={() => select([col, row])}
+							aria-selected={isGridCellSelected(selection, col, row)}
+							data-anchor={isSame(anchor, col, row) ? 'true' : undefined}
+							data-mirrored={isGridCellInRange(mirroredSelection, col, row) ? 'true' : undefined}
+							onpointerdown={(event) => handleCellPointerDown(event, [col, row])}
+							onpointerenter={() => dragging && applySelection(extendGridSelection(selection, [col, row]))}
+							onclick={(event) => handleCellClick(event, [col, row])}
 							ondblclick={() => activate([col, row])}
 							onmouseenter={() => handleHover(row, column)}
 						>
@@ -557,6 +692,8 @@
 		position: relative;
 		min-width: 100%;
 		min-height: 100%;
+		/* Drag-selecting cells must not select their text. */
+		user-select: none;
 	}
 
 	/* Empty grid lines below the last row, like glide-data-grid's canvas. */
@@ -686,10 +823,26 @@
 		outline-offset: -1px;
 	}
 
-	.hr-cell[aria-selected='true'] {
+	/* Like glide: a lone selected cell only gets the focus ring; ranges, rows, and columns are filled. */
+	.hr-grid-scroll[data-multi-selection='true'] .hr-cell[aria-selected='true'] {
+		background: var(--hr-accent-light);
+	}
+
+	.hr-cell[data-anchor='true'] {
 		outline: 2px solid var(--hr-accent);
 		outline-offset: -2px;
 		z-index: 1;
+	}
+
+	.hr-head[aria-selected='true'],
+	.hr-marker[aria-selected='true'] {
+		background: var(--hr-accent);
+		color: #ffffff;
+	}
+
+	.hr-grid-header .hr-head,
+	.hr-row .hr-marker {
+		cursor: pointer;
 	}
 
 	.hr-cell-check {
@@ -714,6 +867,7 @@
 		color: var(--hr-grid-text);
 		font: inherit;
 		outline: none;
+		user-select: text;
 	}
 
 	.hr-nested {

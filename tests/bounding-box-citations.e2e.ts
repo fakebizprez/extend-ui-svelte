@@ -149,6 +149,108 @@ test('panel demo: clicking another field after a grid edit keeps focus there', a
 	await expect(expectedGrid.locator('[data-row="0"][data-column="category"]')).toHaveText('Other');
 });
 
+test('panel demo: drag, shift-click, and shift+arrows select a cell range mirrored on the other grid', async ({
+	page
+}) => {
+	await openPage(page);
+	const transactions = page
+		.getByTestId('human-review-demo')
+		.locator('[data-review-field="transactions"]');
+	const actualGrid = transactions.getByRole('grid', { name: 'Actual' }).first();
+	const expectedGrid = transactions.getByRole('grid', { name: 'Expected' }).first();
+	const cellIn = (grid: Locator, row: number, column: string) =>
+		grid.locator(`[data-row="${row}"][data-column="${column}"]`);
+	const selectedIn = (grid: Locator) => grid.locator('[role="gridcell"][aria-selected="true"]');
+
+	// Drag with the real mouse from date (row 1) to amount (row 2).
+	await expectedGrid.scrollIntoViewIfNeeded();
+	const from = await cellIn(expectedGrid, 0, 'date').boundingBox();
+	const to = await cellIn(expectedGrid, 1, 'amount').boundingBox();
+	await page.mouse.move(from!.x + 10, from!.y + 10);
+	await page.mouse.down();
+	await page.mouse.move(from!.x + 60, from!.y + 20, { steps: 4 });
+	await page.mouse.move(to!.x + 10, to!.y + 10, { steps: 6 });
+	await page.mouse.up();
+	await expect(selectedIn(expectedGrid)).toHaveCount(6);
+	await expect(actualGrid.locator('[role="gridcell"][data-mirrored="true"]')).toHaveCount(6);
+	await expect(cellIn(expectedGrid, 0, 'date')).toHaveAttribute('data-anchor', 'true');
+
+	// Shift-click redraws the rectangle from the same anchor; shift+ArrowDown grows it.
+	await cellIn(expectedGrid, 0, 'description').click({ modifiers: ['Shift'] });
+	await expect(selectedIn(expectedGrid)).toHaveCount(2);
+	await page.keyboard.press('Shift+ArrowDown');
+	await expect(selectedIn(expectedGrid)).toHaveCount(4);
+	await expect(cellIn(expectedGrid, 1, 'description')).toHaveAttribute('aria-selected', 'true');
+
+	// Whole columns from the header, then Escape clears everything.
+	await expectedGrid.locator('[data-column-header="amount"]').click();
+	await expect(expectedGrid.locator('[data-column-header="amount"]')).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+	await expect(selectedIn(expectedGrid)).toHaveCount(await expectedGrid.locator('[data-row-marker]').count());
+	await page.keyboard.press('Escape');
+	await expect(selectedIn(expectedGrid)).toHaveCount(0);
+});
+
+test('block: selecting transaction cells draws every selected cell box on the statement', async ({
+	page
+}) => {
+	await openPage(page);
+	const block = page.getByTestId('bounding-box-citations');
+	const actualGrid = block
+		.locator('[data-review-field="transactions"]')
+		.getByRole('grid', { name: 'Actual' })
+		.first();
+
+	await actualGrid.locator('[data-row="0"][data-column="date"]').click();
+	await actualGrid.locator('[data-row="2"][data-column="amount"]').click({ modifiers: ['Shift'] });
+	await expect(actualGrid.locator('[role="gridcell"][aria-selected="true"]')).toHaveCount(9);
+
+	// The sample cites whole transaction lines, so the nine cells share three boxes.
+	const boxes = block.getByTestId('citation-selection');
+	await expect(boxes).toHaveCount(3);
+	await expect(page.getByTestId('docs-selected-citations')).toContainText('3 in transactions');
+	for (let index = 0; index < 3; index++) {
+		await expect(boxes.nth(index)).toHaveAttribute('data-page', '1');
+		await expect
+			.poll(() => inkUnderHighlight(boxes.nth(index)), { timeout: 10000 })
+			.toBeGreaterThan(0.02);
+	}
+	// One box per statement line: row 1 is the first line (y = 130.2048pt of 792pt).
+	const tops = await boxes.evaluateAll((elements) =>
+		elements.map((element) => Number.parseFloat((element as HTMLElement).style.top))
+	);
+	expect(new Set(tops).size).toBe(3);
+	expect(tops[0]).toBeCloseTo((130.2048 / 792) * 100, 1);
+
+	await actualGrid.press('Escape');
+	await expect(boxes).toHaveCount(0);
+	await expect(page.getByTestId('docs-selected-citations')).toContainText('0 in transactions');
+});
+
+test('panel demo: the JSON diff highlights only the changed words', async ({ page }) => {
+	await openPage(page);
+	const demo = page.getByTestId('human-review-demo');
+	await demo.getByRole('tab', { name: 'JSON' }).click();
+	const diff = demo.getByTestId('json-diff');
+
+	const removed = diff.locator('[data-kind="removed"]').filter({ hasText: '"statement_period"' });
+	const added = diff.locator('[data-kind="added"]').filter({ hasText: '"statement_period"' });
+	await expect(removed.locator('[data-diff-span]')).toHaveText(['Jan']);
+	await expect(added.locator('[data-diff-span]')).toHaveText(['January']);
+	// @pierre/diffs light theme: deletion #ff2e3f and addition #07c480 at 15%.
+	await expect(removed.locator('[data-diff-span]')).toHaveCSS(
+		'background-color',
+		'rgba(255, 46, 63, 0.15)'
+	);
+	await expect(added.locator('[data-diff-span]')).toHaveCSS(
+		'background-color',
+		'rgba(7, 196, 128, 0.15)'
+	);
+	await expect(diff.locator('[data-kind="context"] [data-diff-span]')).toHaveCount(0);
+});
+
 test('block: focusing a field on page 3 centers its box in the viewer', async ({ page }) => {
 	await page.goto('/bounding-box-citations/multi-page');
 	await expect(page.getByTestId('pdf-page-indicator').first()).toContainText('Page 1 of 3', {

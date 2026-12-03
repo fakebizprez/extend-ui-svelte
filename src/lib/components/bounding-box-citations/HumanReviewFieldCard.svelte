@@ -4,6 +4,8 @@
 	value beside an editable expected value, per-field undo and Set to NULL,
 	nested cards for object properties, and paired Actual/Expected grids for
 	arrays whose drill-in and selection stay in sync.
+	Port addition: `onSelectedLocationsChange` reports the citation locations
+	of the cells selected in this field's grids.
 -->
 <script lang="ts">
 	import {
@@ -24,9 +26,9 @@
 		jsonValuesEqual,
 		setObjectValue,
 		type ArrayNestedView,
-		type ArrayReviewSide,
-		type GridItem
+		type ArrayReviewSide
 	} from './review.js';
+	import { EMPTY_GRID_SELECTION, gridSelectionsEqual, type ArrayGridSelection } from './grid-selection.js';
 
 	interface Props {
 		field: ReviewField;
@@ -39,6 +41,8 @@
 		onChange: (value: JsonValue) => void;
 		onFieldFocus?: (field: ReviewField) => void;
 		onLocationHover?: (location?: ReviewLocation) => void;
+		/** Port addition: locations of the selected array cells, with this field's key. */
+		onSelectedLocationsChange?: (locations: ReviewLocation[], fieldKey: string) => void;
 		onUndo: () => void;
 		onSetNull: () => void;
 		resolveArrayItemMetadataPath?: (
@@ -60,6 +64,7 @@
 		onChange,
 		onFieldFocus,
 		onLocationHover,
+		onSelectedLocationsChange,
 		onUndo,
 		onSetNull,
 		resolveArrayItemMetadataPath,
@@ -70,8 +75,11 @@
 		activeSide: null,
 		stack: []
 	});
-	let syncedSelection: { activeSide: ArrayReviewSide | null; depth: number; cell: GridItem | null } =
-		$state.raw({ activeSide: null, depth: 0, cell: null });
+	let syncedSelection: {
+		activeSide: ArrayReviewSide | null;
+		depth: number;
+		selection: ArrayGridSelection;
+	} = $state.raw({ activeSide: null, depth: 0, selection: EMPTY_GRID_SELECTION });
 
 	const isExpectedEditable = $derived(showExpected && !readOnly);
 	const modified = $derived(showExpected && !jsonValuesEqual(value, originalValue));
@@ -98,8 +106,25 @@
 		syncedNested = { activeSide: stack.length ? side : null, stack };
 	}
 
-	function updateSyncedSelection(cell: GridItem | null, side: ArrayReviewSide, depth: number): void {
-		syncedSelection = { activeSide: cell ? side : null, depth, cell };
+	/** Like upstream, only a cell range (not whole rows or columns) makes a side active for mirroring. */
+	function updateSyncedSelection(
+		selection: ArrayGridSelection,
+		side: ArrayReviewSide,
+		depth: number
+	): void {
+		const activeSide = selection.range ? side : null;
+		if (
+			syncedSelection.activeSide === activeSide &&
+			syncedSelection.depth === depth &&
+			gridSelectionsEqual(syncedSelection.selection, selection)
+		) {
+			return;
+		}
+		syncedSelection = { activeSide, depth, selection };
+	}
+
+	function reportSelectedLocations(locations: ReviewLocation[]): void {
+		onSelectedLocationsChange?.(locations, field.key);
 	}
 
 	/**
@@ -246,6 +271,7 @@
 						onChange={(childValue) => onChange(setObjectValue(value, propertyKey, childValue))}
 						{onFieldFocus}
 						{onLocationHover}
+						{onSelectedLocationsChange}
 						onUndo={() => onChange(setObjectValue(value, propertyKey, child.expected))}
 						onSetNull={() => onChange(setObjectValue(value, propertyKey, null))}
 						{resolveArrayItemMetadataPath}
@@ -268,12 +294,13 @@
 				{resolveLocation}
 				schema={field.schema}
 				selectionDepth={syncedSelection.depth}
-				sharedSelection={syncedSelection.cell}
+				sharedSelection={syncedSelection.selection}
 				sharedNestedStack={syncedNested.stack}
 				value={field.actual}
 				viewSide="actual"
 				onSelectionChange={updateSyncedSelection}
 				{onLocationHover}
+				onSelectedLocationsChange={reportSelectedLocations}
 				onNestedStackChange={updateSyncedNested}
 			/>
 			{#if showExpected}
@@ -287,13 +314,14 @@
 					{resolveLocation}
 					schema={field.schema}
 					selectionDepth={syncedSelection.depth}
-					sharedSelection={syncedSelection.cell}
+					sharedSelection={syncedSelection.selection}
 					sharedNestedStack={syncedNested.stack}
 					{value}
 					viewSide="expected"
 					{onChange}
 					onSelectionChange={updateSyncedSelection}
 					{onLocationHover}
+					onSelectedLocationsChange={reportSelectedLocations}
 					onNestedStackChange={updateSyncedNested}
 				/>
 			{/if}

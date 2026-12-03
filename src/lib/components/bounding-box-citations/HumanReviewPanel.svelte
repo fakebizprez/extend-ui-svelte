@@ -11,10 +11,14 @@
 	- `class` and `className` are both accepted and merged.
 	- `bind:values` exposes the edited expected output (upstream keeps it
 	  internal although its usage sample passes `values`).
-	- Array grids are a DOM table instead of glide-data-grid: single-cell
-	  selection (no range or drag selection).
-	- The JSON diff is a built-in line diff instead of @pierre/diffs (no
-	  word-level highlights).
+	- Array grids are a DOM table instead of glide-data-grid. Selection keeps
+	  glide's defaults (click, shift-click, drag, and shift+arrows span one
+	  rectangle; row numbers and headers pick rows and columns; Cmd/Ctrl+A,
+	  Escape), without glide's search, fill handle, or copy and paste.
+	- The JSON diff is a built-in line diff instead of @pierre/diffs. Changed
+	  line pairs keep its default "word-alt" word highlights (`data-diff-span`).
+	- Addition: `onSelectedLocationsChange` reports the citation locations of
+	  the selected array cells with their field key.
 	- Panel height comes from `--human-review-panel-height` (default 560px).
 -->
 <script lang="ts">
@@ -37,6 +41,11 @@
 		onFieldFocus?: (field: ReviewField) => void;
 		/** Called with a field or array cell location on hover/focus, `undefined` on leave. */
 		onLocationHover?: (location?: ReviewLocation) => void;
+		/**
+		 * Port addition: called when an array grid's selection changes, with the
+		 * location of every selected cell (anchor first) and the field's key.
+		 */
+		onSelectedLocationsChange?: (locations: ReviewLocation[], fieldKey: string) => void;
 		/** Maps an array row to its metadata path (default `${path}[${row}]`). */
 		resolveArrayItemMetadataPath?: (
 			metadataPath: string,
@@ -62,6 +71,7 @@
 		activeFieldKey,
 		onFieldFocus,
 		onLocationHover,
+		onSelectedLocationsChange,
 		resolveArrayItemMetadataPath,
 		resolveLocation,
 		showExpected = true,
@@ -157,6 +167,7 @@
 					onChange={(value) => updateValue(field.key, value)}
 					{onFieldFocus}
 					{onLocationHover}
+					{onSelectedLocationsChange}
 					onUndo={() => updateValue(field.key, field.expected)}
 					onSetNull={() => updateValue(field.key, null)}
 					{resolveArrayItemMetadataPath}

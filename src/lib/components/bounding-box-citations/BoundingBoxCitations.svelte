@@ -5,6 +5,9 @@
 	field highlights its bounding box and scrolls the PDF there; hovering a
 	field or array cell previews its box.
 	Deliberate changes vs the React block:
+	- Selecting array cells (click, shift-click, drag, shift+arrows, row
+	  numbers, headers) draws every selected cell's box on the PDF; upstream
+	  shows only the hovered cell. `onSelectedLocationsChange` reports them.
 	- Every located field also gets a faint box on the page; clicking one
 	  focuses that field in the panel (upstream draws only the active box).
 	- Rendering runs on the shared PdfViewer (#lib/components/pdf-viewer) with
@@ -16,7 +19,8 @@
 	- `src` is the primary PDF prop; upstream's `file` is accepted as an alias.
 	- `class` and `className` are both accepted and merged.
 	- Additions: `bind:activeFieldKey`, `onActiveFieldChange`, `onFieldFocus`,
-	  `onLocationHover`, `bind:values`, `fileName`, and `height` (PDF viewport px).
+	  `onLocationHover`, `onSelectedLocationsChange`, `bind:values`, `fileName`,
+	  and `height` (PDF viewport px).
 	- The split stacks vertically below 900px instead of switching to a
 	  vertical resizable layout.
 -->
@@ -59,6 +63,8 @@
 		onActiveFieldChange?: (fieldKey: string | null) => void;
 		/** Called with the hovered location, `undefined` on leave. */
 		onLocationHover?: (location?: ReviewLocation) => void;
+		/** Called with the locations of the selected array cells (anchor first) and their field key. */
+		onSelectedLocationsChange?: (locations: ReviewLocation[], fieldKey: string) => void;
 		/** Citation metadata keyed by metadata path, for location resolution. */
 		metadata?: Record<string, ReviewMetadataEntry>;
 		/** Maps an array row to its metadata path (default `${path}[${row}]`). */
@@ -92,6 +98,7 @@
 		onFieldFocus,
 		onActiveFieldChange,
 		onLocationHover,
+		onSelectedLocationsChange,
 		metadata,
 		resolveArrayItemMetadataPath,
 		resolveLocation,
@@ -114,6 +121,12 @@
 	let dragging = false;
 	let hoverLocation: ReviewLocation | null = $state(null);
 	let hoverLocationKey: string | null = null;
+	// The selected cells of the array grid that changed last.
+	let selection: { fieldKey: string | null; locations: ReviewLocation[] } = $state.raw({
+		fieldKey: null,
+		locations: []
+	});
+	let selectionAnchorKey: string | null = null;
 
 	// svelte-ignore state_referenced_locally: like upstream, start on the first field.
 	if (!activeFieldKey && fields[0]) activeFieldKey = fields[0].key;
@@ -239,6 +252,17 @@
 		scrollToPageArea(location, 'auto');
 	}
 
+	function handleSelectedLocationsChange(locations: ReviewLocation[], fieldKey: string): void {
+		onSelectedLocationsChange?.(locations, fieldKey);
+		// An empty selection elsewhere must not clear another field's boxes.
+		if (!locations.length && fieldKey !== selection.fieldKey) return;
+		selection = { fieldKey, locations };
+		const anchorKey = getReviewLocationKey(locations[0]);
+		if (anchorKey === selectionAnchorKey) return;
+		selectionAnchorKey = anchorKey;
+		if (locations[0]) scrollToPageArea(locations[0], 'smooth');
+	}
+
 	function handleBoxClick(field: ReviewField): void {
 		focusField(field);
 		root
@@ -298,6 +322,11 @@
 							onclick={() => handleBoxClick(box.field)}
 						></button>
 					{/each}
+					{#each selection.locations as location (getReviewLocationKey(location))}
+						{#if location.page === overlay.pageNumber}
+							<HumanReviewHighlight {location} variant="selection" />
+						{/if}
+					{/each}
 					{#if activeLocation?.page === overlay.pageNumber}
 						<HumanReviewHighlight location={activeLocation} />
 					{/if}
@@ -335,6 +364,7 @@
 					{isDark}
 					onFieldFocus={focusField}
 					onLocationHover={handleLocationHover}
+					onSelectedLocationsChange={handleSelectedLocationsChange}
 					{resolveArrayItemMetadataPath}
 					resolveLocation={resolveFieldLocation}
 				/>
