@@ -82,6 +82,24 @@ export function borderCss(side: XlsxBorderSide): string {
 	return `${width}px ${style} ${safeColor(side.color) ?? 'var(--xlsx-fg)'}`;
 }
 
+/** A border side's width in px at 100% zoom, and its color (undefined for automatic). */
+export function borderLine(side: XlsxBorderSide): { width: number; color?: string } {
+	return { width: (BORDER_STYLES[side.style] ?? [1])[0], color: safeColor(side.color) };
+}
+
+/**
+ * A cell's fill and text colors as `#RRGGBB`. Plain black text without a fill
+ * and white fills are left undefined, for the grid's theme colors, so
+ * automatic-looking cells stay readable in dark mode.
+ */
+export function cellColors(style: XlsxCellStyle | undefined): { fill?: string; color?: string } {
+	const rawFill = safeColor(style?.fill);
+	const fill = rawFill && rawFill !== '#FFFFFF' ? rawFill : undefined;
+	const rawColor = safeColor(style?.color);
+	const color = rawColor && !(rawColor === '#000000' && !fill) ? rawColor : undefined;
+	return { fill, color };
+}
+
 function round(value: number): number {
 	return Math.round(value * 100) / 100;
 }
@@ -94,10 +112,7 @@ function round(value: number): number {
 export function cellStyleView(style: XlsxCellStyle | undefined, scale = 1): CellStyleView {
 	if (!style) return { css: '', wrap: false };
 	const parts: string[] = [];
-	const rawFill = safeColor(style.fill);
-	const fill = rawFill && rawFill !== '#FFFFFF' ? rawFill : undefined;
-	const rawColor = safeColor(style.color);
-	const color = rawColor && !(rawColor === '#000000' && !fill) ? rawColor : undefined;
+	const { fill, color } = cellColors(style);
 	if (fill) parts.push(`background: ${fill}`);
 	if (color) parts.push(`color: ${color}`);
 	if (style.bold) parts.push('font-weight: 700');
@@ -121,6 +136,38 @@ export function cellStyleView(style: XlsxCellStyle | undefined, scale = 1): Cell
 		parts.push(`padding-${side}: ${round((CELL_PADDING + style.indent * INDENT_WIDTH) * scale)}px`);
 	}
 	return { css: parts.join('; '), justify, align, wrap: Boolean(style.wrap) };
+}
+
+/** A cell format's font size in px at a zoom scale. */
+export function cellFontSize(style: XlsxCellStyle | undefined, scale = 1): number {
+	return round((BASE_FONT_SIZE * scale * (style?.fontSize ?? DEFAULT_FONT_POINTS)) / DEFAULT_FONT_POINTS);
+}
+
+/** Canvas font shorthand for a cell format at a zoom scale, for measuring or painting its text. */
+export function cellFont(style: XlsxCellStyle | undefined, scale = 1): string {
+	const size = cellFontSize(style, scale);
+	const family = style?.fontName ? fontFamily(style.fontName) : undefined;
+	return [
+		style?.italic ? 'italic' : '',
+		style?.bold ? '700' : '',
+		`${size}px`,
+		`${family ? `${family}, ` : ''}system-ui, sans-serif`
+	]
+		.filter(Boolean)
+		.join(' ');
+}
+
+/**
+ * Horizontal room a cell keeps around its text at 100% zoom: padding on both
+ * sides, indent, and the left and right borders (the grid line by default).
+ */
+export function cellTextInset(style: XlsxCellStyle | undefined): number {
+	const left = style?.border?.left;
+	const right = style?.border?.right;
+	const borders =
+		(left ? (BORDER_STYLES[left.style]?.[0] ?? 1) : 0) +
+		(right ? (BORDER_STYLES[right.style]?.[0] ?? 1) : 1);
+	return 2 * CELL_PADDING + (style?.indent ?? 0) * INDENT_WIDTH + borders;
 }
 
 /**

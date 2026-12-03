@@ -1,6 +1,7 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Generates tests/fixtures/formatted.xlsx: a two-sheet workbook with a frozen
-// header row and first column, column widths, number formats (currency,
+// header row and first column, column widths, row heights (a 24pt header
+// row, a 30pt note row, 15pt default), number formats (currency,
 // percent, date), fonts, fills (rgb and theme colors), borders, alignment and
 // a merged cell. Written as raw SpreadsheetML with jszip because SheetJS
 // Community Edition does not write styles. Also writes a served copy to
@@ -170,8 +171,9 @@ const textCell = (ref, text, style = 0) =>
 const numberCell = (ref, value, style = 0, formula) =>
 	`<c r="${ref}"${style ? ` s="${style}"` : ''}>${formula ? `<f>${esc(formula)}</f>` : ''}<v>${value}</v></c>`;
 
-/** @param {number} r one-based row @param {string[]} cells */
-const row = (r, cells) => `<row r="${r}">${cells.join('')}</row>`;
+/** @param {number} r one-based row @param {string[]} cells @param {number} [height] points */
+const row = (r, cells, height) =>
+	`<row r="${r}"${height ? ` ht="${height}" customHeight="1"` : ''}>${cells.join('')}</row>`;
 
 const QUARTERS = ['Q1 2025', 'Q2 2025', 'Q3 2025', 'Q4 2025', 'Q1 2026', 'Q2 2026', 'Q3 2026', 'Q4 2026'];
 const REGIONS = [
@@ -260,9 +262,9 @@ const SHEET1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <col min="12" max="12" width="14.7109375" customWidth="1"/>
   </cols>
   <sheetData>
-    ${row(1, headerCells)}
+    ${row(1, headerCells, 24)}
     ${bodyRows.join('\n    ')}
-    ${row(noteRow, [textCell(`A${noteRow}`, 'Figures are unaudited and rounded to the cent.', S.note)])}
+    ${row(noteRow, [textCell(`A${noteRow}`, 'Figures are unaudited and rounded to the cent.', S.note)], 30)}
     ${row(sampleRow, [
 			textCell(`A${sampleRow}`, 'Underlined', S.underline),
 			textCell(`B${sampleRow}`, 'Struck', S.strike),

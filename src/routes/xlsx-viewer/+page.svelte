@@ -20,9 +20,13 @@
 
 <h2>Fixture workbook</h2>
 <p>
-	The formatted report has a frozen header row and first column, currency, percent and date
-	formats, fonts, fills, borders and a merged note. Use the toolbar to zoom or to search every
-	sheet.
+	The formatted report has a frozen header row and first column, row heights from the file (a
+	tall header row and note row), currency, percent and date formats, fonts, fills, borders and a
+	merged note. Use the toolbar to zoom or to search every sheet, and drag a column header's right
+	edge to resize the column (double-click it to fit the text). Hover a sheet tab to preview that
+	sheet. The workbook actions menu (the
+	last toolbar button) switches dark mode, downloads the workbook, and uploads another
+	<code>.xlsx</code> or <code>.xls</code> file in its place until you pick another example.
 </p>
 <div class="example-picker" role="group" aria-label="Example workbook">
 	{#each EXAMPLES as option (option.id)}
@@ -43,15 +47,25 @@
 />
 
 <h2>Compact workbook</h2>
+<p>
+	<code>toolbarActions</code> adds an <em>Open file</em> link before the actions menu, and
+	<code>showUpload=&#123;false&#125;</code> leaves only Dark mode and Download in the menu.
+</p>
 <XlsxViewer
 	src={FIXTURE_URL}
 	fileName="sample.xlsx"
 	height={320}
+	showUpload={false}
 	isDark={darkPreview}
 	onIsDarkChange={(value) => (darkPreview = value)}
-/>
+>
+	{#snippet toolbarActions()}
+		<a class="toolbar-link" href={FIXTURE_URL} target="_blank" rel="noreferrer">Open file</a>
+	{/snippet}
+</XlsxViewer>
 
 <h2>Empty state</h2>
+<p>Without <code>src</code> or <code>data</code>, the viewer asks for a workbook to upload.</p>
 <XlsxViewer isDark={emptyDark} onIsDarkChange={(value) => (emptyDark = value)} />
 
 <h2>Differences from upstream</h2>
@@ -63,22 +77,32 @@
 		row numbers from A1, with row 1 as data and blank rows kept.
 	</li>
 	<li>
-		Added props: <code>data</code> (workbook bytes), <code>rowHeight</code>,
-		<code>height</code>, <code>overscan</code>. The toolbar shows a row count.
+		Added props: <code>data</code> (workbook bytes), <code>rowHeight</code> (the height of rows
+		the file gives no height), <code>height</code>, <code>overscan</code>. The toolbar shows a
+		row count.
 	</li>
 	<li>
-		The dark-mode control is a toolbar switch instead of an item in the workbook actions menu.
-		It only calls <code>onIsDarkChange</code>; the parent owns <code>isDark</code>.
+		The workbook actions menu follows upstream: a <em>Dark mode</em> switch item, then
+		<em>Download</em> (the workbook's bytes, named with an <code>.xlsx</code> extension unless
+		the name ends in <code>.xlsx</code> or <code>.xls</code>) and <em>Upload</em>
+		(<code>.xlsx</code> or <code>.xls</code>). An upload replaces <code>src</code> or
+		<code>data</code> until either changes. <code>showDownload</code> and
+		<code>showUpload</code> hide those items, and <code>toolbarActions</code> renders before the
+		menu. Dark mode only calls <code>onIsDarkChange</code>; the parent owns
+		<code>isDark</code>. The menu is the port's own <code>role="menu"</code> (arrows, Home, End,
+		Escape) rather than Radix. Unlike upstream, <code>showUpload=&#123;false&#125;</code> also
+		hides the <em>Upload XLSX</em> button of the empty and error states.
 	</li>
 	<li>
 		Cell formatting is read from the file by the port's own reader, because SheetJS Community
 		Edition does not expose fonts, borders or frozen panes: number formats, fonts (bold,
 		italic, underline, strikethrough, color, size, family), solid fills, borders, alignment,
 		wrap, indent, merged cells, column widths, and frozen rows and columns. Plain black text and
-		white fills follow the viewer's theme so dark mode stays readable. Not ported: custom row
-		heights (rows keep the fixed <code>rowHeight</code> that virtualization needs), hidden rows
-		and columns, conditional formats, rich text runs, and text spilling into empty neighbor
-		cells.
+		white fills follow the viewer's theme so dark mode stays readable. Row heights come from the
+		file too: each row's stored height and the sheet's default row height, with rows drawn at
+		least 16px tall as upstream does; rows are windowed by their offsets. Not ported: auto-fit
+		heights for wrapped rows that store no height, hidden rows and columns, conditional formats,
+		rich text runs, and text spilling into empty neighbor cells.
 	</li>
 	<li>
 		Zoom and search follow upstream. Zoom steps through 10% to 400% and resets to 100% for
@@ -88,15 +112,28 @@
 		switching sheets by hand after a result is shown does not jump back to it.
 	</li>
 	<li>
-		Not ported: column resize, sheet thumbnails, the formula display mode, and the
-		upload/download menu (<code>showDownload</code>, <code>showUpload</code>,
-		<code>toolbarActions</code>).
+		Columns resize as in upstream's preview: drag a column header's right edge, and double-click
+		it to fit the column to its text. Added: the edge is a focusable separator that the arrow
+		keys resize (Shift for bigger steps; Home and End for the narrowest and widest). Widths are
+		kept per sheet until another workbook loads. Not ported: row resize.
 	</li>
+	<li>
+		Sheet thumbnails follow upstream: hovering a sheet tab for 500 ms shows a picture of that
+		sheet above it, and while it is open, hovering another tab switches it at once. The picture
+		is painted on a canvas the way react-xlsx's <code>useXlsxViewerThumbnails</code> does (the
+		used range from its first cell, up to 200 rows or 900px and 80 columns or 1440px, with
+		fills, borders, text and headers, at up to 560 by 360). Pictures are made on first hover
+		rather than for every sheet up front. Not drawn: images, charts, shapes, sparklines,
+		conditional formats and rich text runs, which the port does not read.
+	</li>
+	<li>Not ported: the formula display mode.</li>
 	<li>
 		Exports: <code>WorkbookSheetTabs</code> is ported and shared with the editor. It takes
 		<code>sheets</code>, <code>activeSheetIndex</code>, and
 		<code>onActiveSheetIndexChange</code> instead of <code>workbookIdentity</code> plus the
-		react-xlsx context, and has no hover thumbnails. Not ported:
+		react-xlsx context, and takes its previews from an optional <code>getThumbnail</code>
+		(sheet index to image URL; without it there are none). The preview card is fixed-position
+		beside the tabs instead of portaled to the page body. Not ported:
 		<code>renderXlsxScroller</code> (a react-xlsx scroll-area helper),
 		<code>WorkbookTableHeaderMenu</code> (the column sort menu; the port has no sorting), and
 		<code>XlsxWorkbookSurface</code> (a context surface; <code>XlsxViewer</code> is
@@ -131,6 +168,13 @@
 		color: inherit;
 		font: inherit;
 		cursor: pointer;
+	}
+
+	.toolbar-link {
+		align-self: center;
+		padding: 0 0.5rem;
+		color: inherit;
+		font-size: 0.8125rem;
 	}
 
 	.example-picker button[aria-pressed='true'] {

@@ -108,11 +108,35 @@ describe('xlsx engine', () => {
 		expect(formulas).toEqual({ '0:1': 'NA()' });
 	});
 
+	it('reads row heights in pixels from the sheet rows (hpt, else hpx)', async () => {
+		const sheet = utils.aoa_to_sheet([['a'], ['b'], ['c'], ['d'], ['e']]);
+		sheet['!rows'] = [{ hpt: 24 }, {}, { hpt: 7.5 }, { hidden: true }];
+		const workbook = utils.book_new();
+		utils.book_append_sheet(workbook, sheet, 'Rows');
+		const bytes = new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+
+		// Heights are points in the file: 24pt is 32px, 7.5pt is 10px.
+		const grid = await sheetToGrid(await loadWorkbookFromBytes(bytes), 'Rows');
+		expect(grid.rowHeights).toEqual({ 0: 32, 2: 10 });
+
+		// Without hpt (some readers only set hpx), hpx is used as is.
+		const memory = utils.book_new();
+		const pixels = utils.aoa_to_sheet([['a'], ['b']]);
+		pixels['!rows'] = [{}, { hpx: 40 }];
+		utils.book_append_sheet(memory, pixels, 'Pixels');
+		expect((await sheetToGrid(memory, 'Pixels')).rowHeights).toEqual({ 1: 40 });
+	});
+
 	it('reads an empty sheet as an empty grid', async () => {
 		const workbook = await loadWorkbookFromBytes(fixtureBytes());
 		workbook.Sheets['Inventory'] = {};
 
-		expect(await sheetToGrid(workbook, 'Inventory')).toEqual({ values: [], formulas: {}, formatted: {} });
+		expect(await sheetToGrid(workbook, 'Inventory')).toEqual({
+			values: [],
+			formulas: {},
+			formatted: {},
+			rowHeights: {}
+		});
 		await expect(sheetToGrid(workbook, 'Missing')).rejects.toThrow('Unknown sheet: "Missing"');
 	});
 

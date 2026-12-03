@@ -1,6 +1,14 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-viewer. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it } from 'vitest';
-import { alignmentCss, borderCss, cellStyleView, generalJustify } from './cell-format.js';
+import {
+	alignmentCss,
+	borderCss,
+	borderLine,
+	cellColors,
+	cellFontSize,
+	cellStyleView,
+	generalJustify
+} from './cell-format.js';
 
 describe('cellStyleView', () => {
 	it('maps fonts, fills, borders and alignment to inline CSS', () => {
@@ -84,5 +92,26 @@ describe('alignment', () => {
 
 	it('maps unknown border styles to a thin solid line', () => {
 		expect(borderCss({ style: 'mystery', color: '#00FF00' })).toBe('1px solid #00FF00');
+	});
+});
+
+describe('canvas helpers', () => {
+	it('gives fill and text colors with the same theme rules as the grid CSS', () => {
+		expect(cellColors({ fill: '#ffeb9c', color: '#9c5700' })).toEqual({ fill: '#FFEB9C', color: '#9C5700' });
+		expect(cellColors({ fill: '#ffffff', color: '#000000' })).toEqual({});
+		expect(cellColors({ fill: '#dbeafe', color: '#000000' })).toEqual({ fill: '#DBEAFE', color: '#000000' });
+		expect(cellColors({ fill: 'red;x', color: 'url(x)' })).toEqual({});
+		expect(cellColors(undefined)).toEqual({});
+	});
+
+	it('gives border widths and colors', () => {
+		expect(borderLine({ style: 'medium', color: '#ff0000' })).toEqual({ width: 2, color: '#FF0000' });
+		expect(borderLine({ style: 'thick' })).toEqual({ width: 3, color: undefined });
+		expect(borderLine({ style: 'unknown' })).toEqual({ width: 1, color: undefined });
+	});
+
+	it('gives font sizes in px', () => {
+		expect(cellFontSize(undefined)).toBe(13);
+		expect(cellFontSize({ fontSize: 22 }, 2)).toBe(52);
 	});
 });

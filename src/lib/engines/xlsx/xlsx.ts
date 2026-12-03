@@ -31,7 +31,8 @@ export async function loadWorkbookFromBytes(
 	}
 
 	const XLSX = await loadSheetJs();
-	return XLSX.read(bytes, { type: 'array' });
+	// cellStyles also reads row heights (`!rows`) and column info (`!cols`).
+	return XLSX.read(bytes, { type: 'array', cellStyles: true });
 }
 
 /**
@@ -120,6 +121,26 @@ export interface XlsxSheetGrid {
 	 * raw value, keyed by zero-based `row:col`.
 	 */
 	formatted: Record<string, string>;
+	/**
+	 * Heights in pixels at 100% zoom of rows the file sizes (`ws['!rows']`),
+	 * keyed by zero-based row. Rows left out use the sheet's default height.
+	 */
+	rowHeights: Record<number, number>;
+}
+
+/**
+ * Row heights from SheetJS row info. Files store points, so `hpt` is
+ * converted at 96 dpi (4/3 px per pt); SheetJS's own `hpx` equals `hpt`
+ * at its default PPI, so it is only used when a reader sets nothing else.
+ */
+function readRowHeights(rows: readonly ({ hpt?: number; hpx?: number } | undefined)[] = []) {
+	const heights: Record<number, number> = {};
+	rows.forEach((info, row) => {
+		const height =
+			typeof info?.hpt === 'number' ? (info.hpt * 4) / 3 : typeof info?.hpx === 'number' ? info.hpx : NaN;
+		if (Number.isFinite(height) && height >= 0) heights[row] = height;
+	});
+	return heights;
 }
 
 function unknownSheetError(workbook: WorkBook, sheetName: string): Error {
@@ -136,7 +157,8 @@ function unknownSheetError(workbook: WorkBook, sheetName: string): Error {
 export async function sheetToGrid(workbook: WorkBook, sheetName: string): Promise<XlsxSheetGrid> {
 	const worksheet = workbook.Sheets?.[sheetName];
 	if (!worksheet) throw unknownSheetError(workbook, sheetName);
-	if (!worksheet['!ref']) return { values: [], formulas: {}, formatted: {} };
+	const rowHeights = readRowHeights(worksheet['!rows']);
+	if (!worksheet['!ref']) return { values: [], formulas: {}, formatted: {}, rowHeights };
 
 	const XLSX = await loadSheetJs();
 	// The sheet's own range starts at its first used cell; widen it to A1.
@@ -172,7 +194,7 @@ export async function sheetToGrid(workbook: WorkBook, sheetName: string): Promis
 			}
 		}
 	}
-	return { values, formulas, formatted };
+	return { values, formulas, formatted, rowHeights };
 }
 
 /** Returns the number of data rows `sheetToRows` would return for a sheet. */

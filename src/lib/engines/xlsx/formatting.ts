@@ -70,6 +70,8 @@ export interface XlsxSheetFormatting {
 	columnWidths: Record<number, number>;
 	/** The sheet's default column width in pixels, when it sets one. */
 	defaultColumnWidth?: number;
+	/** The sheet's default row height in pixels (`sheetFormatPr defaultRowHeight`), when it sets one. */
+	defaultRowHeight?: number;
 	merges: XlsxMergeRange[];
 	/** Rows above the frozen pane split. */
 	frozenRows: number;
@@ -319,7 +321,7 @@ export function parseStylesXml(
 	});
 }
 
-/** Reads one worksheet part's frozen pane, columns, merges and cell style indexes. */
+/** Reads one worksheet part's frozen pane, default sizes, columns, merges and cell style indexes. */
 export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxSheetFormatting {
 	const result = emptySheetFormatting();
 	if (!sheetXml) return result;
@@ -340,6 +342,9 @@ export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxS
 	const baseWidth = numberAttr(format, 'baseColWidth');
 	if (defaultWidth) result.defaultColumnWidth = columnWidthToPixels(defaultWidth);
 	else if (baseWidth) result.defaultColumnWidth = baseWidth * MAX_DIGIT_WIDTH + 8;
+	// Row heights are in points; 4/3 px per pt at 96 dpi.
+	const defaultHeight = numberAttr(format, 'defaultRowHeight');
+	if (defaultHeight) result.defaultRowHeight = (defaultHeight * 4) / 3;
 
 	for (const col of descendants(root, 'col')) {
 		const min = numberAttr(col, 'min');

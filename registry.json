@@ -149,7 +149,7 @@
 			"name": "xlsx-viewer",
 			"type": "registry:component",
 			"title": "XLSX Viewer",
-			"description": "Sheet tabs, virtual rows, cell formatting, frozen panes, zoom, search, dark mode. Svelte 5 port of Extend UI xlsx-viewer.",
+			"description": "Sheet tabs with hover previews, virtual rows with heights from the file, cell formatting, frozen panes, column resize, zoom, search, an actions menu with dark mode, download and upload. Svelte 5 port of Extend UI xlsx-viewer.",
 			"files": [
 				{ "path": "src/lib/components/xlsx-viewer/XlsxViewer.svelte", "type": "registry:component" },
 				{
@@ -163,6 +163,18 @@
 				},
 				{
 					"path": "src/lib/components/xlsx-viewer/cell-format.ts",
+					"type": "registry:lib"
+				},
+				{
+					"path": "src/lib/components/xlsx-viewer/column-sizing.ts",
+					"type": "registry:lib"
+				},
+				{
+					"path": "src/lib/components/xlsx-viewer/workbook-file.ts",
+					"type": "registry:lib"
+				},
+				{
+					"path": "src/lib/components/xlsx-viewer/sheet-thumbnail.ts",
 					"type": "registry:lib"
 				}
 			],

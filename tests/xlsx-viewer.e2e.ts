@@ -1,4 +1,5 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
+import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 
 test('xlsx-viewer preview renders sheet tabs and cell values', async ({ page }) => {
@@ -56,16 +57,86 @@ test('xlsx-viewer switches sheets when a tab is clicked', async ({ page }) => {
 	await expect(viewer.getByRole('gridcell', { name: 'Resistor kit' })).not.toBeVisible();
 });
 
-test('xlsx-viewer dark-mode toggle notifies the parent', async ({ page }) => {
+test('xlsx-viewer Dark mode in the workbook actions menu notifies the parent', async ({ page }) => {
 	await page.goto('/xlsx-viewer');
 
 	const viewer = page.getByTestId('xlsx-viewer').first();
 	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
 	await expect(viewer).toHaveAttribute('data-dark', 'false');
 
-	await viewer.getByRole('switch', { name: 'Toggle dark mode' }).click();
+	await viewer.getByRole('button', { name: 'Open workbook actions' }).click();
+	await viewer.getByRole('menuitemcheckbox', { name: 'Dark mode' }).click();
 
 	await expect(viewer).toHaveAttribute('data-dark', 'true');
+	await expect(viewer.getByRole('menu')).toHaveCount(0);
+});
+
+test('xlsx-viewer downloads the workbook from the actions menu', async ({ page }) => {
+	await page.goto('/xlsx-viewer');
+	const viewer = page.getByTestId('xlsx-viewer').first();
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+
+	await viewer.getByRole('button', { name: 'Open workbook actions' }).click();
+	const menu = viewer.getByRole('menu', { name: 'Workbook actions' });
+	await expect(menu.locator('[role^="menuitem"]')).toHaveText(['Dark mode', 'Download', 'Upload']);
+	const downloading = page.waitForEvent('download');
+	await menu.getByRole('menuitem', { name: 'Download' }).click();
+	const download = await downloading;
+
+	expect(download.suggestedFilename()).toBe('sample.xlsx');
+	const saved = readFileSync(await download.path());
+	expect(saved.equals(readFileSync('static/fixtures/sample.xlsx'))).toBe(true);
+});
+
+test('xlsx-viewer uploads a workbook in place of src until src changes', async ({ page }) => {
+	await page.goto('/xlsx-viewer');
+	const viewer = page.getByTestId('xlsx-viewer').first();
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+
+	await viewer.getByRole('button', { name: 'Open workbook actions' }).click();
+	const choosing = page.waitForEvent('filechooser');
+	await viewer.getByRole('menuitem', { name: 'Upload' }).click();
+	await (await choosing).setFiles('tests/fixtures/formatted.xlsx');
+
+	await expect(viewer.getByRole('gridcell', { name: 'North', exact: true })).toBeVisible();
+	await expect(viewer.getByRole('tab', { name: 'Revenue' })).toHaveAttribute('aria-selected', 'true');
+	await expect(viewer.getByTestId('workbook-name')).toHaveText('formatted.xlsx');
+
+	// A new src from the parent replaces the upload.
+	await page.getByRole('button', { name: 'Formatted revenue report' }).click();
+	await page.getByRole('button', { name: 'Simple workbook' }).click();
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+	await expect(viewer.getByTestId('workbook-name')).toHaveText('sample.xlsx');
+});
+
+test('xlsx-viewer empty state uploads a workbook; toolbarActions and showUpload', async ({ page }) => {
+	await page.goto('/xlsx-viewer');
+	const viewers = page.getByTestId('xlsx-viewer');
+	// The empty state is server-rendered; tabs only show once the page is hydrated.
+	await expect(viewers.first().getByRole('tab', { name: 'Inventory' })).toBeVisible();
+
+	const empty = viewers.nth(2);
+	await expect(empty.getByText('Upload a workbook to preview')).toBeVisible();
+	const choosing = page.waitForEvent('filechooser');
+	await empty.getByRole('button', { name: 'Upload XLSX' }).click();
+	await (await choosing).setFiles('tests/fixtures/sample.xlsx');
+	await expect(empty.getByRole('gridcell', { name: 'Resistor kit' })).toBeVisible();
+
+	// The compact viewer adds an Open file link and hides Upload.
+	const compact = viewers.nth(1);
+	await expect(compact.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+	const link = compact.getByRole('link', { name: 'Open file' });
+	const trigger = compact.getByRole('button', { name: 'Open workbook actions' });
+	await expect(link).toBeVisible();
+	expect((await link.boundingBox())!.x).toBeLessThan((await trigger.boundingBox())!.x);
+	await trigger.click();
+	await expect(compact.getByRole('menu').locator('[role^="menuitem"]')).toHaveText([
+		'Dark mode',
+		'Download'
+	]);
+	await page.keyboard.press('Escape');
+	await expect(compact.getByRole('menu')).toHaveCount(0);
+	await expect(trigger).toBeFocused();
 });
 
 test('xlsx-viewer shows error and boolean cells as text', async ({ page }) => {
@@ -145,7 +216,7 @@ test('xlsx-viewer selects cells and navigates by keyboard, read-only like upstre
 
 	// Read-only: typing does not open an editor.
 	await page.keyboard.type('9');
-	await expect(viewer.locator('input')).toHaveCount(0);
+	await expect(viewer.locator('input:not([type="file"])')).toHaveCount(0);
 	await expect(viewer.getByRole('gridcell', { name: '85', exact: true })).toBeVisible();
 });
 
@@ -216,6 +287,110 @@ test('xlsx-viewer keeps frozen rows and columns in place while scrolling', async
 	expect((quarterBox?.x ?? 0) + (quarterBox?.width ?? 0)).toBeLessThan(
 		(regionBox?.x ?? 0) + (regionBox?.width ?? 0)
 	);
+});
+
+test('xlsx-viewer sizes rows from the file', async ({ page }) => {
+	const viewer = await openFormattedReport(page);
+	const top = async (ref: string) =>
+		(await viewer.locator(`[data-cell="${ref}"]`).boundingBox())?.y ?? 0;
+
+	// Row 1 is 24pt (32px); rows without a height use the default 15pt (20px).
+	expect((await top('A2')) - (await top('A1'))).toBeCloseTo(32, 0);
+	expect((await top('A3')) - (await top('A2'))).toBeCloseTo(20, 0);
+	// Cells fill their row except its 1px bottom border.
+	expect((await viewer.locator('[data-cell="B2"]').boundingBox())?.height).toBeCloseTo(19, 0);
+
+	// The 30pt (40px) note row renders once scrolled into the windowed body.
+	const viewport = viewer.getByTestId('xlsx-viewport');
+	await viewport.evaluate((element) => element.scrollTo(0, element.scrollHeight));
+	const note = viewer.getByRole('gridcell', { name: 'Figures are unaudited and rounded to the cent.' });
+	await expect(note).toBeVisible();
+	expect((await note.boundingBox())?.height).toBeCloseTo(39, 0);
+	await expect(viewer.locator('[data-cell="D34"]')).toBeInViewport();
+});
+
+test('xlsx-viewer resizes columns by dragging, from the keyboard, and fits them on double-click', async ({
+	page
+}) => {
+	const viewer = await openFormattedReport(page);
+	const width = async (ref: string) =>
+		(await viewer.locator(`[data-cell="${ref}"]`).boundingBox())?.width ?? 0;
+
+	// Drag column B's right header edge 60px to the right.
+	const handle = viewer.getByRole('separator', { name: 'Resize column B' });
+	const box = await handle.boundingBox();
+	const x = (box?.x ?? 0) + (box?.width ?? 0) / 2;
+	const y = (box?.y ?? 0) + (box?.height ?? 0) / 2;
+	await page.mouse.move(x, y);
+	await page.mouse.down();
+	await page.mouse.move(x + 30, y);
+	await page.mouse.move(x + 60, y);
+	await page.mouse.up();
+	await expect.poll(() => width('B2')).toBeCloseTo(156, 0);
+	await expect(handle).toHaveAttribute('aria-valuenow', '156');
+
+	// The frozen column A follows the keyboard; column B moves over with it.
+	const before = (await viewer.locator('[data-cell="B2"]').boundingBox())?.x ?? 0;
+	await viewer.getByRole('separator', { name: 'Resize column A' }).focus();
+	await page.keyboard.press('ArrowRight');
+	await expect.poll(() => width('A2')).toBeCloseTo(147, 0);
+	expect((await viewer.locator('[data-cell="B2"]').boundingBox())?.x).toBeCloseTo(before + 16, 0);
+
+	// Double-click fits column K (100px by default) to "Growth" and the percentages.
+	await viewer.getByRole('separator', { name: 'Resize column K' }).dblclick();
+	await expect.poll(() => width('K2')).toBeLessThan(90);
+	expect(await width('K2')).toBeGreaterThan(50);
+	const growth = viewer.locator('[data-cell="K1"] .xlsx-cell-text');
+	expect(await growth.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+});
+
+test('xlsx-viewer previews a sheet when its tab is hovered', async ({ page }) => {
+	await page.goto('/xlsx-viewer');
+	const viewer = page.getByTestId('xlsx-viewer').first();
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+
+	const summaryTab = viewer.getByRole('tab', { name: 'Summary' });
+	await summaryTab.hover();
+	const preview = viewer.getByRole('img', { name: 'Summary preview' });
+	await expect(preview).toBeVisible();
+	await expect(preview).toHaveAttribute('src', /^data:image\/png;base64,/);
+
+	// The picture decodes to a canvas of the sheet: not blank, at most 560x360 CSS px.
+	const picture = await preview.evaluate(async (image: HTMLImageElement) => {
+		await image.decode();
+		const canvas = document.createElement('canvas');
+		canvas.width = image.naturalWidth;
+		canvas.height = image.naturalHeight;
+		const context = canvas.getContext('2d')!;
+		context.drawImage(image, 0, 0);
+		const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+		const colors = new Set<number>();
+		for (let index = 0; index < pixels.length; index += 4 * 97) {
+			colors.add((pixels[index]! << 16) | (pixels[index + 1]! << 8) | pixels[index + 2]!);
+		}
+		return {
+			width: image.naturalWidth / devicePixelRatio,
+			height: image.naturalHeight / devicePixelRatio,
+			colors: colors.size
+		};
+	});
+	expect(picture.width).toBeGreaterThan(100);
+	expect(picture.width).toBeLessThanOrEqual(560);
+	expect(picture.height).toBeLessThanOrEqual(360);
+	expect(picture.colors).toBeGreaterThan(2);
+
+	// The card sits above the hovered tab.
+	const card = viewer.getByTestId('sheet-preview');
+	const cardBox = (await card.boundingBox())!;
+	const tabBox = (await summaryTab.boundingBox())!;
+	expect(cardBox.width).toBeCloseTo(220, 0);
+	expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(tabBox.y - 11);
+
+	// Another tab switches the open preview; leaving the tabs closes it.
+	await viewer.getByRole('tab', { name: 'Notes' }).hover();
+	await expect(viewer.getByRole('img', { name: 'Notes preview' })).toBeVisible();
+	await page.mouse.move(0, 0);
+	await expect(viewer.getByTestId('sheet-preview')).toHaveCount(0);
 });
 
 test('xlsx-viewer zooms the grid with the toolbar', async ({ page }) => {

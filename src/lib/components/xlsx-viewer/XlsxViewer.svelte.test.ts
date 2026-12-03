@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import { utils, write } from 'xlsx';
 import XlsxViewer from './XlsxViewer.svelte';
 import XlsxEditor from '../xlsx-editor/XlsxEditor.svelte';
@@ -49,6 +50,11 @@ function offsetBytes(): Uint8Array {
 	(sheet as Record<string, unknown>)['!ref'] = 'B2:C5';
 	utils.book_append_sheet(workbook, sheet, 'Lanes');
 	return new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+}
+
+/** The inline style of one rendered grid row. */
+function rowStyle(container: HTMLElement, index: number): string {
+	return container.querySelector(`[data-row-index="${index}"]`)?.getAttribute('style') ?? '';
 }
 
 function renderedRowIndexes(container: HTMLElement): number[] {
@@ -191,7 +197,7 @@ describe('XlsxViewer', () => {
 		await fireEvent.keyDown(grid, { key: 'x' });
 		await fireEvent.keyDown(grid, { key: 'F2' });
 		await fireEvent.keyDown(grid, { key: 'Delete' });
-		expect(container.querySelector('input')).toBeNull();
+		expect(container.querySelector('input:not([type="file"])')).toBeNull();
 		expect(screen.getByRole('gridcell', { name: '85' })).toHaveAttribute('aria-selected', 'true');
 	});
 
@@ -293,10 +299,58 @@ describe('XlsxViewer', () => {
 		expect(await screen.findByRole('gridcell', { name: 'row-999' })).toBeVisible();
 	});
 
+	it('windows rows of different heights by their offsets', async () => {
+		// Row 1 keeps the 34px default; rows 2-501 are 75pt (100px); the rest 34px.
+		const data: string[][] = [['id']];
+		for (let i = 0; i < 1000; i += 1) data.push([`row-${i}`]);
+		const sheet = utils.aoa_to_sheet(data);
+		sheet['!rows'] = Array.from({ length: 501 }, (_, row) => (row === 0 ? {} : { hpt: 75 }));
+		const workbook = utils.book_new();
+		utils.book_append_sheet(workbook, sheet, 'Tall');
+		const bytes = new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+		const { container } = render(XlsxViewer, { ...DARK, data: bytes, height: 400 });
+		await screen.findByRole('gridcell', { name: 'id' });
+
+		const body = container.querySelector<HTMLElement>('.xlsx-body');
+		expect(body?.style.height).toBe(`${34 + 500 * 100 + 500 * 34}px`);
+
+		// Scrolled to row 102's top: rows 102-105 fill the 400px body, plus 5 rows of overscan.
+		const viewport = screen.getByTestId('xlsx-viewport');
+		viewport.scrollTop = 34 + 100 * 100;
+		await fireEvent.scroll(viewport);
+		expect(renderedRowIndexes(container)).toEqual(Array.from({ length: 14 }, (_, i) => 96 + i));
+		expect(rowStyle(container, 101)).toContain(`top: ${34 + 100 * 100}px`);
+		expect(rowStyle(container, 101)).toContain('height: 100px');
+
+		const grid = screen.getByRole('grid');
+		grid.focus();
+		await fireEvent.keyDown(grid, { key: 'End', ctrlKey: true });
+		expect(await screen.findByRole('gridcell', { name: 'row-999' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		);
+		// The last row's bottom edge meets the viewport's (400 + the 28px header row).
+		expect(viewport.scrollTop).toBe(28 + 34 + 500 * 100 + 500 * 34 - 428);
+	});
+
+	it('spans a merged cell over rows of different heights', async () => {
+		const sheet = utils.aoa_to_sheet([['Merged', 'b1'], [null, 'b2'], [null, 'b3']]);
+		sheet['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 2, c: 0 } }];
+		sheet['!rows'] = [{ hpt: 24 }, {}, { hpt: 30 }];
+		const workbook = utils.book_new();
+		utils.book_append_sheet(workbook, sheet, 'Merge');
+		const bytes = new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+		render(XlsxViewer, { ...DARK, data: bytes });
+
+		const merged = await screen.findByRole('gridcell', { name: 'Merged' });
+		expect(merged).toHaveAttribute('aria-rowspan', '3');
+		expect(merged.style.height).toBe(`${32 + 34 + 40}px`);
+	});
+
 	it('shows an empty state when neither src nor data is given', async () => {
 		render(XlsxViewer, DARK);
 
-		expect(await screen.findByText('No workbook to preview')).toBeVisible();
+		expect(await screen.findByText('Upload a workbook to preview')).toBeVisible();
 		expect(screen.queryByRole('table')).not.toBeInTheDocument();
 		expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
 	});
@@ -333,16 +387,22 @@ describe('XlsxViewer', () => {
 		expect(darkViewer.classList.contains('dark')).toBe(true);
 	});
 
-	it('notifies the parent when the dark-mode toggle is clicked', async () => {
+	it('notifies the parent from the Dark mode item of the workbook actions menu', async () => {
 		const onIsDarkChange = vi.fn();
 		render(XlsxViewer, { ...DARK, data: inventoryBytes(), isDark: false, onIsDarkChange });
+		await screen.findByRole('gridcell', { name: 'Resistor kit' });
 
-		const toggle = await screen.findByRole('switch', { name: 'Toggle dark mode' });
-		expect(toggle).toHaveAttribute('aria-checked', 'false');
-		await fireEvent.click(toggle);
+		const trigger = screen.getByRole('button', { name: 'Open workbook actions' });
+		await fireEvent.click(trigger);
+		const item = screen.getByRole('menuitemcheckbox', { name: 'Dark mode' });
+		expect(item).toHaveAttribute('aria-checked', 'false');
+		await fireEvent.click(item);
 
 		expect(onIsDarkChange).toHaveBeenCalledTimes(1);
 		expect(onIsDarkChange).toHaveBeenCalledWith(true);
+		// Like upstream's menu, choosing an item closes the menu.
+		expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		expect(trigger).toHaveFocus();
 	});
 });
 
@@ -362,6 +422,149 @@ describe('XlsxViewer formatting, frozen panes, zoom and search', () => {
 		await screen.findByRole('gridcell', { name: 'North' });
 		return result;
 	}
+
+	it("sizes rows from the file's row heights and default row height", async () => {
+		const { container } = await renderFormatted();
+
+		// Row 1 is 24pt (32px); rows without a height use the sheet's 15pt (20px).
+		expect(rowStyle(container, 0)).toContain('height: 32px');
+		expect(rowStyle(container, 0)).toContain('top: 28px');
+		expect(rowStyle(container, 1)).toContain('height: 20px');
+		expect(rowStyle(container, 1)).toContain('top: 0px');
+		expect(rowStyle(container, 2)).toContain('top: 20px');
+		const body = container.querySelector<HTMLElement>('.xlsx-body');
+		expect(body?.style.height).toBe(`${31 * 20 + 40 + 20}px`);
+
+		const viewport = screen.getByTestId('xlsx-viewport');
+		viewport.scrollTop = 2000;
+		await fireEvent.scroll(viewport);
+		// The note row is 30pt (40px).
+		expect(rowStyle(container, 32)).toContain('height: 40px');
+		expect(rowStyle(container, 32)).toContain(`top: ${31 * 20}px`);
+
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Zoom level' }), {
+			target: { value: '50' }
+		});
+		expect(rowStyle(container, 0)).toContain('height: 16px');
+		expect(rowStyle(container, 32)).toContain('height: 20px');
+	});
+
+	it("lets rowHeight replace the default row height but not the file's row heights", async () => {
+		const { container } = render(XlsxViewer, { ...DARK, data: formatted(), rowHeight: 34 });
+		await screen.findByRole('gridcell', { name: 'North' });
+
+		expect(rowStyle(container, 0)).toContain('height: 32px');
+		expect(rowStyle(container, 1)).toContain('height: 34px');
+		expect(rowStyle(container, 2)).toContain('top: 34px');
+	});
+
+	/** The grid's column template without the row-number column. */
+	const columnTemplate = () =>
+		(screen.getAllByRole('row')[0]?.style.getPropertyValue('grid-template-columns') ?? '')
+			.split(' ')
+			.slice(1);
+
+	it('resizes a column by dragging its header edge, at any zoom', async () => {
+		const { container } = await renderFormatted();
+		const handle = screen.getByRole('separator', { name: 'Resize column B' });
+		expect(handle).toHaveAttribute('aria-orientation', 'vertical');
+		expect(handle).toHaveAttribute('aria-valuenow', '96');
+		// The handle's label stays out of the column header's name.
+		expect(screen.getByRole('columnheader', { name: 'B' })).toBeVisible();
+
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 200 });
+		expect(screen.getByRole('columnheader', { name: 'B' })).toHaveClass('resizing');
+		await fireEvent.pointerMove(handle, { pointerId: 1, clientX: 260 });
+		expect(columnTemplate()[1]).toBe('156px');
+		await fireEvent.pointerUp(handle, { pointerId: 1, clientX: 260 });
+		expect(screen.getByRole('columnheader', { name: 'B' })).not.toHaveClass('resizing');
+		// Moves after the drag ends change nothing.
+		await fireEvent.pointerMove(handle, { pointerId: 1, clientX: 400 });
+		expect(columnTemplate()[1]).toBe('156px');
+		expect(prop(container, 'B2', 'left')).toBe('');
+
+		// At 200% the width doubles, and a drag moves it by half the pointer's distance.
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Zoom level' }), {
+			target: { value: '200' }
+		});
+		expect(columnTemplate()[1]).toBe('312px');
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientX: 500 });
+		await fireEvent.pointerMove(handle, { pointerId: 2, clientX: 540 });
+		await fireEvent.pointerUp(handle, { pointerId: 2, clientX: 540 });
+		expect(columnTemplate()[1]).toBe('352px');
+		expect(handle).toHaveAttribute('aria-valuenow', '352');
+	});
+
+	it('resizes a column from the keyboard and moves frozen columns with it', async () => {
+		const { container } = await renderFormatted();
+		const handle = screen.getByRole('separator', { name: 'Resize column A' });
+		expect(handle).toHaveAttribute('tabindex', '0');
+		expect(handle).toHaveAttribute('aria-valuemin', '16');
+		expect(handle).toHaveAttribute('aria-valuemax', '1785');
+
+		await fireEvent.keyDown(handle, { key: 'ArrowRight' });
+		expect(handle).toHaveAttribute('aria-valuenow', '147');
+		await fireEvent.keyDown(handle, { key: 'ArrowLeft', shiftKey: true });
+		expect(handle).toHaveAttribute('aria-valuenow', '83');
+		expect(columnTemplate()[0]).toBe('83px');
+		await fireEvent.keyDown(handle, { key: 'Home' });
+		expect(handle).toHaveAttribute('aria-valuenow', '16');
+		await fireEvent.keyDown(handle, { key: 'End' });
+		expect(handle).toHaveAttribute('aria-valuenow', '1785');
+		// Column A stays frozen at the row numbers' edge whatever its width.
+		expect(prop(container, 'A2', 'left')).toBe('48px');
+		expect(screen.getByRole('columnheader', { name: 'A' })).toHaveClass('frozen');
+		// Other keys do nothing to the width.
+		await fireEvent.keyDown(handle, { key: 'Enter' });
+		expect(handle).toHaveAttribute('aria-valuenow', '1785');
+	});
+
+	it('fits a column to its text on double-click and keeps widths per sheet', async () => {
+		const measured = vi
+			.spyOn(HTMLCanvasElement.prototype, 'getContext')
+			.mockImplementation(
+				() =>
+					({ font: '', measureText: (text: string) => ({ width: text.length * 7 }) }) as never
+			);
+		await renderFormatted();
+		const handle = screen.getByRole('separator', { name: 'Resize column K' });
+
+		await fireEvent.dblClick(handle);
+		// "Growth" (6 characters) is the widest text in K: 42px, 16px of padding, the 1px grid line.
+		expect(handle).toHaveAttribute('aria-valuenow', '59');
+		expect(measured).toHaveBeenCalled();
+
+		// Widths belong to their sheet and come back with it.
+		await fireEvent.click(screen.getByRole('tab', { name: 'Notes' }));
+		await screen.findByRole('gridcell', { name: 'Avery Chen' });
+		await fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize column A' }), {
+			key: 'End'
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Revenue' }));
+		await screen.findByRole('gridcell', { name: 'North' });
+		expect(screen.getByRole('separator', { name: 'Resize column K' })).toHaveAttribute(
+			'aria-valuenow',
+			'59'
+		);
+		expect(screen.getByRole('separator', { name: 'Resize column A' })).toHaveAttribute(
+			'aria-valuenow',
+			'131'
+		);
+		measured.mockRestore();
+	});
+
+	it('forgets resized widths when the parent loads another workbook', async () => {
+		const { rerender } = await renderFormatted();
+		await fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize column A' }), {
+			key: 'Home'
+		});
+		await rerender({ data: formatted() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		expect(screen.getByRole('separator', { name: 'Resize column A' })).toHaveAttribute(
+			'aria-valuenow',
+			'131'
+		);
+	});
 
 	async function openSearch() {
 		await fireEvent.click(screen.getByRole('button', { name: 'Search workbook' }));
@@ -439,8 +642,9 @@ describe('XlsxViewer formatting, frozen panes, zoom and search', () => {
 
 		await fireEvent.keyDown(grid, { key: 'End', ctrlKey: true });
 		expect(cell(container, 'L34')).toHaveAttribute('aria-selected', 'true');
-		// Row 34's bottom edge meets the viewport's (480 + the 28px header row).
-		expect(viewport.scrollTop).toBe(28 + 33 * 34 + 34 - 508);
+		// Row 34's bottom edge meets the viewport's (480 + the 28px header row):
+		// a 32px header row, 31 rows of 20px, the 40px note row, then row 34.
+		expect(viewport.scrollTop).toBe(28 + 32 + 31 * 20 + 40 + 20 - 508);
 
 		await fireEvent.keyDown(grid, { key: 'Home', ctrlKey: true });
 		await fireEvent.keyDown(grid, { key: 'ArrowDown' });
@@ -465,7 +669,7 @@ describe('XlsxViewer formatting, frozen panes, zoom and search', () => {
 			'grid-template-columns: 60px 163.75px 120px'
 		);
 		expect(container.querySelector('[data-row-index="1"]')?.getAttribute('style')).toContain(
-			'height: 42.5px'
+			'height: 25px'
 		);
 
 		await fireEvent.change(select, { target: { value: '10' } });
@@ -559,5 +763,236 @@ describe('XlsxViewer formatting, frozen panes, zoom and search', () => {
 		expect(screen.getByRole('button', { name: 'Search workbook' })).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
 		expect(screen.getByRole('combobox', { name: 'Zoom level' })).toBeDisabled();
+	});
+});
+
+/** Captures downloads: each link's file name with the Blob it points at. */
+function captureDownloads() {
+	const saved: { name: string; blob: Blob }[] = [];
+	const blobs = new Map<string, Blob>();
+	let next = 0;
+	const originalCreate = URL.createObjectURL;
+	const originalRevoke = URL.revokeObjectURL;
+	URL.createObjectURL = vi.fn((blob: Blob) => {
+		const url = `blob:xlsx-${(next += 1)}`;
+		blobs.set(url, blob);
+		return url;
+	});
+	URL.revokeObjectURL = vi.fn();
+	const click = vi
+		.spyOn(HTMLAnchorElement.prototype, 'click')
+		.mockImplementation(function (this: HTMLAnchorElement) {
+			const blob = blobs.get(this.href);
+			if (blob) saved.push({ name: this.download, blob });
+		});
+	return Object.assign(saved, {
+		restore() {
+			click.mockRestore();
+			URL.createObjectURL = originalCreate;
+			URL.revokeObjectURL = originalRevoke;
+		}
+	});
+}
+
+async function blobBytes(blob: Blob): Promise<number[]> {
+	return [...new Uint8Array(await blob.arrayBuffer())];
+}
+
+describe('XlsxViewer workbook actions menu, upload and download', () => {
+	const formattedBytes = () => new Uint8Array(readFileSync('tests/fixtures/formatted.xlsx'));
+	const trigger = () => screen.getByRole('button', { name: 'Open workbook actions' });
+	const fileInput = () => screen.getByTestId('xlsx-file-input') as HTMLInputElement;
+
+	it('lists Dark mode, Download and Upload, and moves through them from the keyboard', async () => {
+		render(XlsxViewer, { ...DARK, data: inventoryBytes() });
+		await screen.findByRole('gridcell', { name: 'Resistor kit' });
+		expect(trigger()).toHaveAttribute('aria-haspopup', 'menu');
+		expect(trigger()).toHaveAttribute('aria-expanded', 'false');
+
+		trigger().focus();
+		await fireEvent.keyDown(trigger(), { key: 'ArrowDown' });
+		const menu = screen.getByRole('menu', { name: 'Workbook actions' });
+		expect(trigger()).toHaveAttribute('aria-expanded', 'true');
+		expect([...menu.querySelectorAll('[role^="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
+			'Dark mode',
+			'Download',
+			'Upload'
+		]);
+		expect(screen.getByRole('menuitemcheckbox', { name: 'Dark mode' })).toHaveFocus();
+		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+		expect(screen.getByRole('menuitem', { name: 'Download' })).toHaveFocus();
+		await fireEvent.keyDown(menu, { key: 'End' });
+		expect(screen.getByRole('menuitem', { name: 'Upload' })).toHaveFocus();
+		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+		expect(screen.getByRole('menuitemcheckbox', { name: 'Dark mode' })).toHaveFocus();
+		await fireEvent.keyDown(menu, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		expect(trigger()).toHaveFocus();
+
+		// ArrowUp opens on the last item; a press outside closes the menu.
+		await fireEvent.keyDown(trigger(), { key: 'ArrowUp' });
+		expect(screen.getByRole('menuitem', { name: 'Upload' })).toHaveFocus();
+		await fireEvent.pointerDown(document.body);
+		expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+	});
+
+	it("downloads the workbook's original bytes under its name with a workbook extension", async () => {
+		const downloads = captureDownloads();
+		try {
+			const bytes = formattedBytes();
+			const { rerender } = render(XlsxViewer, { ...DARK, data: bytes, fileName: 'Q3 report' });
+			await screen.findByRole('gridcell', { name: 'North' });
+			await fireEvent.click(trigger());
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Download' }));
+
+			expect(downloads).toHaveLength(1);
+			expect(downloads[0]?.name).toBe('Q3 report.xlsx');
+			expect(downloads[0]?.blob.type).toBe(
+				'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+			);
+			expect(await blobBytes(downloads[0]!.blob)).toEqual([...bytes]);
+			expect(trigger()).toHaveFocus();
+
+			await rerender({ fileName: 'legacy.xls' });
+			await fireEvent.click(trigger());
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Download' }));
+			expect(downloads[1]?.name).toBe('legacy.xls');
+			expect(downloads[1]?.blob.type).toBe('application/vnd.ms-excel');
+		} finally {
+			downloads.restore();
+		}
+	});
+
+	it('uploads a workbook in place of the source until the source changes, as upstream', async () => {
+		const downloads = captureDownloads();
+		try {
+			const original = inventoryBytes();
+			const { rerender } = render(XlsxViewer, { ...DARK, data: original });
+			await screen.findByRole('gridcell', { name: 'Resistor kit' });
+			expect(fileInput()).toHaveAttribute(
+				'accept',
+				'.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'
+			);
+			const picker = vi.spyOn(fileInput(), 'click').mockImplementation(() => {});
+			await fireEvent.click(trigger());
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Upload' }));
+			expect(picker).toHaveBeenCalledTimes(1);
+
+			const uploaded = formattedBytes();
+			const file = new File([uploaded], 'formatted.xlsx');
+			await fireEvent.change(fileInput(), { target: { files: [file] } });
+			expect(await screen.findByRole('gridcell', { name: 'North' })).toBeVisible();
+			expect(screen.getByTestId('workbook-name')).toHaveTextContent('formatted.xlsx');
+			expect(screen.getByRole('tab', { name: 'Revenue' })).toHaveAttribute('aria-selected', 'true');
+
+			// Download saves the uploaded file.
+			await fireEvent.click(trigger());
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Download' }));
+			expect(downloads[0]?.name).toBe('formatted.xlsx');
+			expect(await blobBytes(downloads[0]!.blob)).toEqual([...uploaded]);
+
+			// New data from the parent replaces the upload.
+			await rerender({ data: offsetBytes() });
+			expect(await screen.findByRole('gridcell', { name: 'Lane' })).toBeVisible();
+			expect(screen.getByTestId('workbook-name')).toHaveTextContent('workbook.xlsx');
+			// Like upstream's remount, the upload is gone even if the old data comes back.
+			await rerender({ data: original });
+			expect(await screen.findByRole('gridcell', { name: 'Resistor kit' })).toBeVisible();
+			expect(screen.queryByRole('gridcell', { name: 'North' })).not.toBeInTheDocument();
+		} finally {
+			downloads.restore();
+		}
+	});
+
+	it('prompts for an upload without a workbook and after a load error, as upstream', async () => {
+		const { unmount } = render(XlsxViewer, { ...DARK });
+		expect(screen.getByText('Upload a workbook to preview')).toBeVisible();
+		expect(screen.getByText(/Pass an XLSX URL with the/)).toHaveTextContent(
+			'Pass an XLSX URL with the src prop or upload a file.'
+		);
+		const picker = vi.spyOn(fileInput(), 'click').mockImplementation(() => {});
+		await fireEvent.click(screen.getByRole('button', { name: 'Upload XLSX' }));
+		expect(picker).toHaveBeenCalledTimes(1);
+		// No workbook, so nothing to download.
+		await fireEvent.click(trigger());
+		expect(screen.queryByRole('menuitem', { name: 'Download' })).not.toBeInTheDocument();
+		expect(screen.getByRole('menuitem', { name: 'Upload' })).toBeVisible();
+		unmount();
+
+		render(XlsxViewer, { ...DARK, data: new Uint8Array() });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Cannot load workbook');
+		expect(screen.getByText('Unable to display workbook')).toBeVisible();
+		await fireEvent.change(fileInput(), {
+			target: { files: [new File([new Uint8Array(inventoryBytes())], 'inventory.xlsx')] }
+		});
+		expect(await screen.findByRole('gridcell', { name: 'Resistor kit' })).toBeVisible();
+	});
+
+	it('hides Download and Upload with showDownload and showUpload', async () => {
+		render(XlsxViewer, { ...DARK, data: inventoryBytes(), showDownload: false, showUpload: false });
+		await screen.findByRole('gridcell', { name: 'Resistor kit' });
+		await fireEvent.click(trigger());
+		const menu = screen.getByRole('menu', { name: 'Workbook actions' });
+		expect([...menu.querySelectorAll('[role^="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
+			'Dark mode'
+		]);
+	});
+
+	it('hides the empty-state upload button with showUpload', () => {
+		render(XlsxViewer, { ...DARK, showUpload: false });
+		expect(screen.getByText('Upload a workbook to preview')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Upload XLSX' })).not.toBeInTheDocument();
+	});
+
+	it('renders toolbarActions in the toolbar, before the actions menu', async () => {
+		const toolbarActions = createRawSnippet(() => ({
+			render: () => '<button type="button">Share</button>'
+		}));
+		render(XlsxViewer, { ...DARK, data: inventoryBytes(), toolbarActions });
+		const share = await screen.findByRole('button', { name: 'Share' });
+		expect(share.compareDocumentPosition(trigger()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+});
+
+describe('XlsxViewer sheet previews', () => {
+	it('previews a hovered sheet tab with a picture of that sheet, as upstream', async () => {
+		const texts: string[] = [];
+		const fills: string[] = [];
+		const context = {
+			fillStyle: '',
+			measureText: (text: string) => ({ width: text.length * 7 }),
+			fillRect: () => fills.push(context.fillStyle),
+			fillText: (text: string) => texts.push(text)
+		};
+		const canvas = new Proxy(context, {
+			get: (target, key) => (key in target ? target[key as keyof typeof target] : () => {})
+		});
+		const getContext = vi
+			.spyOn(HTMLCanvasElement.prototype, 'getContext')
+			.mockImplementation(() => canvas as unknown as CanvasRenderingContext2D);
+		const toDataURL = vi
+			.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+			.mockImplementation(function (this: HTMLCanvasElement) {
+				return `data:image/png;base64,${this.width}x${this.height}`;
+			});
+		try {
+			render(XlsxViewer, { ...DARK, isDark: true, data: inventoryBytes() });
+			await screen.findByRole('gridcell', { name: 'Resistor kit' });
+
+			await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+			const image = await screen.findByRole('img', { name: 'Summary preview' }, { timeout: 2000 });
+			// Summary is A1:B3: three 34px rows under the 24px header, two 100px
+			// columns after the 40px row header, at full size.
+			expect(image).toHaveAttribute('src', 'data:image/png;base64,240x126');
+			expect(texts).toEqual(
+				expect.arrayContaining(['Metric', 'Value', 'Total SKUs', '247', 'A', 'B', '1', '3'])
+			);
+			expect(texts).not.toContain('Resistor kit');
+			// Painted in the viewer's dark theme.
+			expect(fills[0]).toBe('#0a0a0a');
+		} finally {
+			getContext.mockRestore();
+			toDataURL.mockRestore();
+		}
 	});
 });

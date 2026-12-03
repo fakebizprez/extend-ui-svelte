@@ -135,6 +135,8 @@ describe('parseSheetFormatting', () => {
 		expect(sheet.columnWidths[1]).toBe(96);
 		expect(sheet.columnWidths[8]).toBe(96);
 		expect(sheet.columnWidths[10]).toBeUndefined();
+		// defaultRowHeight is in points: 15pt is 20px.
+		expect(sheet.defaultRowHeight).toBe(20);
 		expect(sheet.merges).toEqual([{ startRow: 32, startCol: 0, endRow: 32, endCol: 5 }]);
 		expect(sheet.cellStyles['0:0']).toBe(1);
 		expect(sheet.cellStyles['1:1']).toBe(2);
@@ -153,12 +155,23 @@ describe('parseSheetFormatting', () => {
 		expect(sheet.frozenRows).toBe(0);
 		expect(sheet.frozenColumns).toBe(0);
 		expect(sheet.defaultColumnWidth).toBe(78);
+		expect(sheet.defaultRowHeight).toBeUndefined();
 		// A cell without a reference follows the previous one.
 		expect(sheet.cellStyles).toEqual({ '1:0': 6 });
 		expect(cellStyleIndex(sheet, 1, 0)).toBe(6);
 		expect(cellStyleIndex(sheet, 1, 3)).toBe(5);
 		expect(cellStyleIndex(sheet, 4, 3)).toBe(4);
 		expect(cellStyleIndex(sheet, 4, 0)).toBe(0);
+	});
+});
+
+describe('parseSheetFormatting row heights', () => {
+	it('converts the default row height from points to pixels', () => {
+		const sheet = parseSheetFormatting(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+			<sheetFormatPr defaultRowHeight="14.4" customHeight="1"/>
+			<sheetData/>
+		</worksheet>`);
+		expect(sheet.defaultRowHeight).toBeCloseTo(19.2);
 	});
 });
 
