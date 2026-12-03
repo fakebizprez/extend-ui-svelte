@@ -11,6 +11,7 @@ describe('csv-tsv-viewer docs page', () => {
 		expect(screen.getByRole('heading', { name: 'CSV/TSV Viewer' })).toBeVisible();
 		expect(await screen.findByRole('cell', { name: 'INV-1001' })).toBeVisible();
 		expect(screen.getByRole('cell', { name: 'A-9001' })).toBeVisible();
-		expect(screen.getByText('No data to preview')).toBeVisible();
+		expect(screen.getByText('Upload a CSV to preview')).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Upload CSV' })).toBeVisible();
 	});
 });

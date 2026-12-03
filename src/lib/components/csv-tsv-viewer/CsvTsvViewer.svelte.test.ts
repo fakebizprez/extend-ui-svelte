@@ -10,6 +10,38 @@ INV-1001,Northstar Supply,Approved
 INV-1002,Bluebird Medical,Needs review
 INV-1003,Aster Logistics,Approved`;
 
+/** Captures anchor-click downloads as { name, type, text }; call restore() after. */
+function captureDownloads() {
+	const saved: { name: string; type: string; text: string }[] = [];
+	const blobs = new Map<string, Blob>();
+	let next = 0;
+	const create = vi.fn((blob: Blob) => {
+		const url = `blob:csv-${(next += 1)}`;
+		blobs.set(url, blob);
+		return url;
+	});
+	const originalCreate = URL.createObjectURL;
+	const originalRevoke = URL.revokeObjectURL;
+	URL.createObjectURL = create;
+	URL.revokeObjectURL = vi.fn();
+	const click = vi
+		.spyOn(HTMLAnchorElement.prototype, 'click')
+		.mockImplementation(function (this: HTMLAnchorElement) {
+			const blob = blobs.get(this.href);
+			if (!blob) return;
+			const entry = { name: this.download, type: blob.type, text: '' };
+			saved.push(entry);
+			void blob.text().then((text) => (entry.text = text));
+		});
+	return Object.assign(saved, {
+		restore() {
+			click.mockRestore();
+			URL.createObjectURL = originalCreate;
+			URL.revokeObjectURL = originalRevoke;
+		}
+	});
+}
+
 function dataRows(container: HTMLElement): NodeListOf<HTMLElement> {
 	return container.querySelectorAll('tbody tr[data-row-index]');
 }
@@ -206,14 +238,19 @@ describe('CsvTsvViewer', () => {
 		expect(await screen.findByRole('cell', { name: 'row-999' })).toBeVisible();
 	});
 
-	it('shows an empty state for empty input', async () => {
+	it('shows the upstream empty state with an Upload CSV button', async () => {
 		render(CsvTsvViewer, { data: '' });
 
-		expect(await screen.findByText('No data to preview')).toBeVisible();
+		expect(await screen.findByText('Upload a CSV to preview')).toBeVisible();
 		expect(
-			screen.getByText('Pass delimited text with the data prop.', { exact: false })
-		).toBeVisible();
+			screen.getByText('upload a CSV file.', { exact: false })
+		).toHaveTextContent('Pass delimited text with the data prop or upload a CSV file.');
 		expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+		const input = screen.getByTestId('csv-file-input') as HTMLInputElement;
+		const click = vi.spyOn(input, 'click').mockImplementation(() => {});
+		await fireEvent.click(screen.getByRole('button', { name: 'Upload CSV' }));
+		expect(click).toHaveBeenCalledTimes(1);
 	});
 
 	it('reflects the parent-controlled dark mode', async () => {
@@ -237,5 +274,266 @@ describe('CsvTsvViewer', () => {
 		await screen.findByRole('cell', { name: 'INV-1001' });
 		expect(screen.queryByRole('switch')).not.toBeInTheDocument();
 		expect(onIsDarkChange).not.toHaveBeenCalled();
+	});
+
+	describe('zoom', () => {
+		it('steps through the upstream zoom levels, scaling rows, header, columns and text', async () => {
+			const { container } = render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			const select = screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement;
+			expect(Array.from(select.options, (option) => option.textContent)).toEqual([
+				'75%',
+				'100%',
+				'125%',
+				'150%',
+				'200%'
+			]);
+			expect(select).toHaveValue('1');
+			const viewport = screen.getByTestId('csv-viewport');
+			const row = () => container.querySelector<HTMLElement>('tbody tr[data-row-index="0"]');
+			const columns = () =>
+				Array.from(container.querySelectorAll<HTMLElement>('colgroup col'), (col) => col.style.width);
+			expect(row()).toHaveStyle({ height: '34px' });
+			expect(columns()).toEqual(['32px', '180px', '160px', '160px']);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+			expect(select).toHaveValue('1.25');
+			expect(viewport).toHaveAttribute('data-zoom', '1.25');
+			expect(row()).toHaveStyle({ height: '43px' });
+			expect(columns()).toEqual(['40px', '225px', '200px', '200px']);
+			expect(viewport.style.getPropertyValue('--csv-font-size')).toBe('16px');
+			expect(viewport.style.getPropertyValue('--csv-header-height')).toBe('45px');
+
+			await fireEvent.change(select, { target: { value: '2' } });
+			expect(row()).toHaveStyle({ height: '68px' });
+			expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+
+			await fireEvent.change(select, { target: { value: '0.75' } });
+			expect(columns()).toEqual(['24px', '135px', '120px', '120px']);
+			expect(screen.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+		});
+
+		it('windows rows at the zoomed row height', async () => {
+			const lines = ['id,value'];
+			for (let i = 0; i < 1000; i += 1) lines.push(`row-${i},value-${i}`);
+			render(CsvTsvViewer, { data: lines.join('\n'), search: true, height: 340 });
+			await screen.findByRole('cell', { name: 'row-0' });
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Zoom level' }), {
+				target: { value: '2' }
+			});
+
+			await search('value-900', '1 / 1');
+			const viewport = screen.getByTestId('csv-viewport');
+			expect(viewport.scrollTop).toBe(900 * 68 - (340 - 68) / 2);
+			expect(await screen.findByRole('cell', { name: 'value-900' })).toHaveAttribute(
+				'data-search-active'
+			);
+		});
+	});
+
+	describe('actions menu', () => {
+		async function openMenu(): Promise<HTMLElement> {
+			const trigger = screen.getByRole('button', { name: 'Open CSV actions' });
+			expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+			await fireEvent.click(trigger);
+			expect(trigger).toHaveAttribute('aria-expanded', 'true');
+			return screen.getByRole('menu', { name: 'CSV actions' });
+		}
+
+		it('offers Download and Upload, with keyboard navigation and Escape', async () => {
+			render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+
+			const menu = await openMenu();
+			const items = within(menu).getAllByRole('menuitem');
+			expect(items.map((item) => item.textContent?.trim())).toEqual(['Download', 'Upload']);
+			expect(items[0]).toHaveFocus();
+
+			await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+			expect(items[1]).toHaveFocus();
+			await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+			expect(items[0]).toHaveFocus();
+			await fireEvent.keyDown(menu, { key: 'End' });
+			expect(items[1]).toHaveFocus();
+
+			await fireEvent.keyDown(menu, { key: 'Escape' });
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Open CSV actions' })).toHaveFocus();
+		});
+
+		it('opens from the keyboard and closes on an outside press', async () => {
+			render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			const trigger = screen.getByRole('button', { name: 'Open CSV actions' });
+
+			await fireEvent.keyDown(trigger, { key: 'ArrowUp' });
+			const menu = screen.getByRole('menu', { name: 'CSV actions' });
+			expect(within(menu).getByRole('menuitem', { name: 'Upload' })).toHaveFocus();
+
+			await fireEvent.pointerDown(screen.getByRole('cell', { name: 'INV-1002' }));
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		});
+
+		it('disables Download with nothing to download', async () => {
+			render(CsvTsvViewer, { data: '' });
+			await screen.findByText('Upload a CSV to preview');
+
+			const menu = await openMenu();
+			expect(within(menu).getByRole('menuitem', { name: 'Download' })).toBeDisabled();
+			expect(within(menu).getByRole('menuitem', { name: 'Upload' })).toBeEnabled();
+			expect(within(menu).getByRole('menuitem', { name: 'Upload' })).toHaveFocus();
+		});
+
+		it('downloads the table as data.csv, like upstream', async () => {
+			const saved = captureDownloads();
+			try {
+				render(CsvTsvViewer, { data: 'name,note\nAda,"likes, commas"\nGrace,ok' });
+				await screen.findByRole('cell', { name: 'Ada' });
+
+				const menu = await openMenu();
+				await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Download' }));
+
+				await waitFor(() => expect(saved[0]?.text).toBeTruthy());
+				expect(saved).toHaveLength(1);
+				expect(saved[0]).toMatchObject({ name: 'data.csv', type: 'text/csv;charset=utf-8' });
+				expect(saved[0]?.text.split(/\r?\n/)).toEqual(['name,note', 'Ada,"likes, commas"', 'Grace,ok']);
+				expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+			} finally {
+				saved.restore();
+			}
+		});
+
+		it('uploads a file in place of data, and new data replaces it again', async () => {
+			const { rerender } = render(CsvTsvViewer, { data: SAMPLE_CSV, search: true });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+
+			const menu = await openMenu();
+			const input = screen.getByTestId('csv-file-input') as HTMLInputElement;
+			expect(input).toHaveAttribute('accept', '.csv,.tsv,text/csv,text/tab-separated-values');
+			const click = vi.spyOn(input, 'click').mockImplementation(() => {});
+			await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Upload' }));
+			expect(click).toHaveBeenCalledTimes(1);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+			const file = new File(['Load\tLane\nL-7\tWest'], 'loads.tsv', {
+				type: 'text/tab-separated-values'
+			});
+			await fireEvent.change(input, { target: { files: [file] } });
+
+			expect(await screen.findByRole('cell', { name: 'L-7' })).toBeVisible();
+			expect(screen.getByRole('columnheader', { name: 'Lane' })).toBeVisible();
+			expect(screen.getByTestId('row-count')).toHaveTextContent('1 row');
+			expect(input.value).toBe('');
+
+			// Empty data keeps the upload, as upstream; new data replaces it.
+			await rerender({ data: '' });
+			expect(screen.getByRole('cell', { name: 'L-7' })).toBeVisible();
+			await rerender({ data: 'Code\nZ-1' });
+			expect(await screen.findByRole('cell', { name: 'Z-1' })).toBeVisible();
+			expect(screen.queryByRole('cell', { name: 'L-7' })).not.toBeInTheDocument();
+		});
+
+		it('downloads an uploaded .tsv under its own name, tab-separated', async () => {
+			const saved = captureDownloads();
+			try {
+				render(CsvTsvViewer, { data: '' });
+				await screen.findByText('Upload a CSV to preview');
+				const input = screen.getByTestId('csv-file-input') as HTMLInputElement;
+				await fireEvent.change(input, {
+					target: { files: [new File(['a\tb\n1\t2'], 'pairs.tsv')] }
+				});
+				await screen.findByRole('cell', { name: '2' });
+
+				const menu = await openMenu();
+				await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Download' }));
+
+				await waitFor(() => expect(saved[0]?.text).toBeTruthy());
+				expect(saved).toHaveLength(1);
+				expect(saved[0]).toMatchObject({
+					name: 'pairs.tsv',
+					type: 'text/tab-separated-values;charset=utf-8'
+				});
+				expect(saved[0]?.text.split(/\r?\n/)).toEqual(['a\tb', '1\t2']);
+			} finally {
+				saved.restore();
+			}
+		});
+
+		it('shows the read error when an upload cannot be read', async () => {
+			render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			const file = new File(['x'], 'broken.csv');
+			Object.defineProperty(file, 'text', { value: () => Promise.reject(new Error('disk on fire')) });
+
+			await fireEvent.change(screen.getByTestId('csv-file-input'), { target: { files: [file] } });
+
+			expect(await screen.findByRole('alert')).toHaveTextContent('disk on fire');
+		});
+	});
+
+	describe('column resize', () => {
+		function columnWidth(container: HTMLElement, index: number): string {
+			return container.querySelectorAll<HTMLElement>('colgroup col')[index + 1]?.style.width ?? '';
+		}
+
+		it('resizes a column with the arrow keys and resets it on double-click', async () => {
+			const { container } = render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			const handle = screen.getByRole('separator', { name: 'Resize column Customer' });
+			expect(handle).toHaveAttribute('aria-orientation', 'vertical');
+			expect(handle).toHaveAttribute('aria-valuenow', '160');
+			// The handle's label stays out of the column header's name.
+			expect(screen.getByRole('columnheader', { name: 'Customer' })).toBeVisible();
+
+			await fireEvent.keyDown(handle, { key: 'ArrowRight' });
+			expect(handle).toHaveAttribute('aria-valuenow', '176');
+			expect(columnWidth(container, 1)).toBe('176px');
+			await fireEvent.keyDown(handle, { key: 'ArrowLeft', shiftKey: true });
+			expect(handle).toHaveAttribute('aria-valuenow', '112');
+			await fireEvent.keyDown(handle, { key: 'Home' });
+			expect(handle).toHaveAttribute('aria-valuenow', '48');
+			await fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+			expect(handle).toHaveAttribute('aria-valuenow', '48');
+
+			await fireEvent.dblClick(handle);
+			expect(handle).toHaveAttribute('aria-valuenow', '160');
+			expect(columnWidth(container, 0)).toBe('180px');
+		});
+
+		it('resizes a column by dragging its header edge, and keeps the width across zoom', async () => {
+			const { container } = render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			const handle = screen.getByRole('separator', { name: 'Resize column Invoice' });
+
+			await fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 200 });
+			await fireEvent.pointerMove(handle, { pointerId: 1, clientX: 260 });
+			expect(columnWidth(container, 0)).toBe('240px');
+			expect(container.querySelector('th[data-column-index="0"]')).toHaveClass('resizing');
+			await fireEvent.pointerUp(handle, { pointerId: 1, clientX: 260 });
+			expect(container.querySelector('th[data-column-index="0"]')).not.toHaveClass('resizing');
+			// Moves after the drag ends change nothing.
+			await fireEvent.pointerMove(handle, { pointerId: 1, clientX: 400 });
+			expect(columnWidth(container, 0)).toBe('240px');
+
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Zoom level' }), {
+				target: { value: '1.5' }
+			});
+			expect(columnWidth(container, 0)).toBe('360px');
+			expect(columnWidth(container, 1)).toBe('240px');
+		});
+
+		it('forgets resized widths when the data changes', async () => {
+			const { container, rerender } = render(CsvTsvViewer, { data: SAMPLE_CSV });
+			await screen.findByRole('cell', { name: 'INV-1001' });
+			await fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize column Invoice' }), {
+				key: 'End'
+			});
+			expect(columnWidth(container, 0)).toBe('1200px');
+
+			await rerender({ data: 'Load,Status\nL-1,Approved' });
+			await screen.findByRole('cell', { name: 'L-1' });
+			expect(columnWidth(container, 0)).toBe('180px');
+		});
 	});
 });

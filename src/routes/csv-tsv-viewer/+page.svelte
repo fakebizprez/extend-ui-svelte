@@ -37,7 +37,9 @@ A-9004\tJumper wires\t340\tAustin`;
 <h2>CSV with search</h2>
 <p>
 	Open the search button, type a value, then use next/previous (or Enter / Shift+Enter) to step
-	through matches.
+	through matches. Zoom from 75% to 200% with the toolbar. Drag a column header's right edge to
+	resize it, or focus the edge and use the arrow keys; double-click resets it. The actions menu
+	downloads the table or uploads a CSV or TSV file in its place.
 </p>
 <!-- The theme toggle lives in the parent; the viewer only reflects isDark. -->
 <button type="button" data-testid="page-dark-toggle" onclick={() => (isDark = !isDark)}>
@@ -63,6 +65,7 @@ A-9004\tJumper wires\t340\tAustin`;
 <CsvTsvViewer isDark={docsTheme.isDark} data={LONG_CSV} search height={320} />
 
 <h2>Empty input</h2>
+<p>With no data, the viewer offers an upload, as upstream.</p>
 <CsvTsvViewer isDark={docsTheme.isDark} data="" />
 
 <h2>Differences from upstream</h2>
@@ -79,11 +82,23 @@ A-9004\tJumper wires\t340\tAustin`;
 		scrolls it into view, and closes on an outside click or when the data changes.
 	</li>
 	<li>
-		Added props: <code>delimiter</code>, <code>isDark</code>, <code>onIsDarkChange</code>,
-		<code>rowHeight</code>, <code>height</code>, <code>overscan</code>. The toolbar shows a
-		row count.
+		Zoom, upload and download work as upstream: 75–200% zoom scales rows, headers, column
+		widths and text, and the actions menu downloads <code>data.csv</code> (or the uploaded
+		file's name) and uploads a file in place of <code>data</code> until <code>data</code>
+		changes. The zoom picker is a native select. A <code>.tsv</code> upload downloads
+		tab-separated; upstream writes commas whatever the name.
 	</li>
-	<li>Not ported: zoom, upload, download, cell selection, and column resize.</li>
+	<li>
+		Columns can be resized by dragging a header's edge or with the arrow keys on it, and
+		double-click resets one. Upstream's grid keeps no resized width, because it is given no
+		<code>onColumnResize</code> to store one. Resized widths reset when the data changes.
+	</li>
+	<li>
+		Added props: <code>delimiter</code>, <code>isDark</code>, <code>onIsDarkChange</code>,
+		<code>rowHeight</code> (at 100% zoom), <code>height</code>, <code>overscan</code>. The
+		toolbar shows a row count.
+	</li>
+	<li>Not ported: cell selection beyond the active search match.</li>
 </ul>
 
 <p><a href="/">Back to overview</a></p>

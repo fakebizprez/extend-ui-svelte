@@ -125,3 +125,131 @@ test('csv-tsv-viewer Escape closes search and returns focus to the trigger', asy
 	await expect(csv.getByRole('dialog', { name: 'Search CSV' })).toHaveCount(0);
 	await expect(trigger).toBeFocused();
 });
+
+test('csv-tsv-viewer zoom scales rows, columns and text', async ({ page }) => {
+	const { csv } = await openPage(page);
+	const zoom = csv.getByRole('combobox', { name: 'Zoom level' });
+	const firstRow = csv.locator('tbody tr[data-row-index="0"]');
+	const firstColumn = csv.locator('th[data-column-index="0"]');
+	const height = () => firstRow.evaluate((el) => el.getBoundingClientRect().height);
+	const width = () => firstColumn.evaluate((el) => el.getBoundingClientRect().width);
+
+	await expect(zoom).toHaveValue('1');
+	expect(await height()).toBe(34);
+	expect(await width()).toBe(180);
+
+	await csv.getByRole('button', { name: 'Zoom in' }).click();
+	await expect(zoom).toHaveValue('1.25');
+	await expect.poll(height).toBe(43);
+	expect(await width()).toBe(225);
+	const font = await csv
+		.getByRole('cell', { name: 'INV-1001' })
+		.evaluate((el) => getComputedStyle(el).fontSize);
+	expect(font).toBe('16px');
+
+	await zoom.selectOption('2');
+	await expect.poll(height).toBe(68);
+	await expect(csv.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+
+	await zoom.selectOption('0.75');
+	await expect.poll(width).toBe(135);
+	await expect(csv.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+});
+
+test('csv-tsv-viewer downloads the table from the actions menu', async ({ page }) => {
+	const { csv } = await openPage(page);
+	const trigger = csv.getByRole('button', { name: 'Open CSV actions' });
+	await trigger.click();
+	const menu = csv.getByRole('menu', { name: 'CSV actions' });
+	await expect(menu.getByRole('menuitem', { name: 'Download' })).toBeFocused();
+
+	const [download] = await Promise.all([
+		page.waitForEvent('download'),
+		menu.getByRole('menuitem', { name: 'Download' }).click()
+	]);
+	expect(download.suggestedFilename()).toBe('data.csv');
+	const path = await download.path();
+	const { readFile } = await import('node:fs/promises');
+	const lines = (await readFile(path!, 'utf8')).split(/\r?\n/);
+	expect(lines[0]).toMatch(/^Invoice,Customer,Status/);
+	expect(lines[1]).toMatch(/^INV-1001,Northstar Supply,Approved/);
+	expect(lines.filter(Boolean)).toHaveLength(11);
+	await expect(menu).toHaveCount(0);
+});
+
+test('csv-tsv-viewer uploads a file in place of the data', async ({ page }) => {
+	const { csv } = await openPage(page);
+	await csv.getByRole('button', { name: 'Open CSV actions' }).click();
+	const [chooser] = await Promise.all([
+		page.waitForEvent('filechooser'),
+		csv.getByRole('menuitem', { name: 'Upload' }).click()
+	]);
+	await chooser.setFiles({
+		name: 'pairs.tsv',
+		mimeType: 'text/tab-separated-values',
+		buffer: Buffer.from('Key\tValue\nalpha\t1\nbeta\t2\n')
+	});
+
+	await expect(csv.getByRole('columnheader', { name: 'Key' })).toBeVisible();
+	await expect(csv.getByRole('cell', { name: 'alpha' })).toBeVisible();
+	await expect(csv.getByTestId('row-count')).toHaveText('2 rows');
+
+	// An uploaded .tsv downloads under its own name, tab-separated.
+	await csv.getByRole('button', { name: 'Open CSV actions' }).click();
+	const [download] = await Promise.all([
+		page.waitForEvent('download'),
+		csv.getByRole('menuitem', { name: 'Download' }).click()
+	]);
+	expect(download.suggestedFilename()).toBe('pairs.tsv');
+	const { readFile } = await import('node:fs/promises');
+	expect(await readFile((await download.path())!, 'utf8')).toBe('Key\tValue\r\nalpha\t1\r\nbeta\t2');
+});
+
+test('csv-tsv-viewer empty state offers an upload', async ({ page }) => {
+	await openPage(page);
+	const empty = page.getByTestId('csv-tsv-viewer').nth(3);
+	await expect(empty.getByText('Upload a CSV to preview')).toBeVisible();
+	await expect(empty.getByTestId('row-count')).toHaveText('0 rows');
+
+	const [chooser] = await Promise.all([
+		page.waitForEvent('filechooser'),
+		empty.getByRole('button', { name: 'Upload CSV' }).click()
+	]);
+	await chooser.setFiles({
+		name: 'loads.csv',
+		mimeType: 'text/csv',
+		buffer: Buffer.from('Load,Origin\nL-1,Dallas\nL-2,Austin\nL-3,Waco\n')
+	});
+	await expect(empty.getByRole('cell', { name: 'Austin' })).toBeVisible();
+	await expect(empty.getByTestId('row-count')).toHaveText('3 rows');
+	await expect(empty.getByText('Upload a CSV to preview')).toHaveCount(0);
+});
+
+test('csv-tsv-viewer columns resize by drag and keyboard', async ({ page }) => {
+	const { csv } = await openPage(page);
+	const header = csv.locator('th[data-column-index="1"]');
+	const width = () => header.evaluate((el) => el.getBoundingClientRect().width);
+	const handle = csv.getByRole('separator', { name: 'Resize column Customer' });
+	expect(await width()).toBe(160);
+
+	const box = (await handle.boundingBox())!;
+	const y = box.y + box.height / 2;
+	await page.mouse.move(box.x + box.width / 2, y);
+	await page.mouse.down();
+	await page.mouse.move(box.x + box.width / 2 + 60, y, { steps: 4 });
+	await page.mouse.up();
+	await expect.poll(width).toBe(220);
+	await expect(handle).toHaveAttribute('aria-valuenow', '220');
+
+	await handle.focus();
+	await page.keyboard.press('ArrowLeft');
+	await expect.poll(width).toBe(204);
+	await page.keyboard.press('Shift+ArrowLeft');
+	await expect.poll(width).toBe(140);
+
+	await handle.dblclick();
+	await expect.poll(width).toBe(160);
+	// Other columns keep their widths.
+	const first = csv.locator('th[data-column-index="0"]');
+	expect(await first.evaluate((el) => el.getBoundingClientRect().width)).toBe(180);
+});
