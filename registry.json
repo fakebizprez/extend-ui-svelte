@@ -348,7 +348,7 @@
 			"name": "group",
 			"type": "registry:component",
 			"title": "Group",
-			"description": "Grouping primitive. Svelte 5 port of Extend UI group.",
+			"description": "Grouping primitive (Group, GroupText, GroupSeparator, plus ButtonGroup aliases) with upstream's joined edges, before-pseudo highlights, focus-ring separators and dark tints. Svelte 5 port of Extend UI group.",
 			"files": [
 				{ "path": "src/lib/components/group/Group.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/group/GroupSeparator.svelte", "type": "registry:component" },
