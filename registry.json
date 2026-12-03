@@ -253,7 +253,7 @@
 			"name": "schema-builder",
 			"type": "registry:component",
 			"title": "Schema Builder",
-			"description": "Build extraction schemas. Svelte 5 port of Extend UI schema-builder.",
+			"description": "Build extraction schemas, with pointer and keyboard drag-and-drop between nesting levels. Svelte 5 port of Extend UI schema-builder.",
 			"files": [
 				{
 					"path": "src/lib/components/schema-builder/SchemaBuilder.svelte",
@@ -263,6 +263,7 @@
 					"path": "src/lib/components/schema-builder/SchemaJsonView.svelte",
 					"type": "registry:component"
 				},
+				{ "path": "src/lib/components/schema-builder/schema-tree.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/schema-builder/index.ts", "type": "registry:lib" }
 			]
 		},

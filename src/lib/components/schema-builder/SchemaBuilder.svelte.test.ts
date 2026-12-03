@@ -12,6 +12,78 @@ import { SchemaBuilderPanel } from './index.js';
 
 const EMPTY_SCHEMA: SchemaBuilderSchema = { properties: [] };
 
+// alpha, group { child }, empty_array [ { (unnamed) } ]
+const NESTED_SCHEMA: SchemaBuilderSchema = {
+	properties: [
+		{ id: 'alpha', key: 'alpha', type: 'string', description: '' },
+		{
+			id: 'group',
+			key: 'group',
+			type: 'object',
+			description: '',
+			properties: [{ id: 'child', key: 'child', type: 'string', description: '' }]
+		},
+		{
+			id: 'empty-array',
+			key: 'empty_array',
+			type: 'array',
+			description: '',
+			items: {
+				type: 'object',
+				properties: [{ id: 'item', key: '', type: 'string', description: '' }]
+			}
+		}
+	]
+};
+
+function box(left: number, top: number, width: number, height: number): DOMRect {
+	return {
+		left,
+		top,
+		width,
+		height,
+		right: left + width,
+		bottom: top + height,
+		x: left,
+		y: top,
+		toJSON: () => ({})
+	} as DOMRect;
+}
+
+// jsdom has no layout: give every measured element a rect (400px wide, header rows 20px).
+//   root list 0..300 | alpha 0..20 | group 30..100 (row 30..50, list 60..100; child 65..85)
+//   empty_array 110..180 (row 110..130, list 140..180; item 145..165) | anything else below
+function mockLayout(): void {
+	const layout: Record<string, DOMRect> = {
+		'container:schema-root': box(0, 0, 400, 300),
+		'block:alpha': box(0, 0, 400, 20),
+		'row:alpha': box(0, 0, 400, 20),
+		'block:group': box(0, 30, 400, 70),
+		'row:group': box(0, 30, 400, 20),
+		'container:object:group': box(20, 60, 380, 40),
+		'block:child': box(20, 65, 380, 20),
+		'row:child': box(20, 65, 380, 20),
+		'block:empty-array': box(0, 110, 400, 70),
+		'row:empty-array': box(0, 110, 400, 20),
+		'container:array-object:empty-array': box(20, 140, 380, 40),
+		'block:item': box(20, 145, 380, 20),
+		'row:item': box(20, 145, 380, 20)
+	};
+	const root = screen.getByTestId('schema-builder');
+	const measured = root.querySelectorAll<HTMLElement>(
+		'[data-schema-builder-container-id], [data-schema-builder-property-id], [data-schema-builder-property-row-id]'
+	);
+	for (const element of measured) {
+		const key = element.dataset.schemaBuilderContainerId
+			? `container:${element.dataset.schemaBuilderContainerId}`
+			: element.dataset.schemaBuilderPropertyId
+				? `block:${element.dataset.schemaBuilderPropertyId}`
+				: `row:${element.dataset.schemaBuilderPropertyRowId}`;
+		const rect = layout[key] ?? box(0, 1000, 400, 20);
+		element.getBoundingClientRect = () => rect;
+	}
+}
+
 function getFieldRows() {
 	return screen.getAllByTestId('schema-builder-field');
 }
@@ -121,35 +193,136 @@ describe('SchemaBuilder', () => {
 		expect(emitted.properties[0].key).toBe('beta');
 	});
 
-	it('reorders fields with native drag-and-drop and emits onSchemaChange', async () => {
-		const onSchemaChange = vi.fn();
-		render(SchemaBuilder, {
-			defaultSchema: {
-				properties: [
-					{ id: 'a', key: 'alpha', type: 'string', description: '' },
-					{ id: 'b', key: 'beta', type: 'string', description: '' }
-				]
-			},
-			onSchemaChange
-		});
+	it('gives every field, at every level, a drag handle named like upstream', () => {
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA });
 
-		const rows = getFieldRows();
-		const dataTransfer = {
-			data: {} as Record<string, string>,
-			setData(format: string, value: string) {
-				this.data[format] = value;
-			},
-			getData(format: string) {
-				return this.data[format] ?? '';
-			},
-			effectAllowed: 'move'
-		};
-		await fireEvent.dragStart(rows[0], { dataTransfer });
-		await fireEvent.dragOver(rows[1], { dataTransfer });
-		await fireEvent.drop(rows[1], { dataTransfer });
+		expect(
+			screen
+				.getAllByRole('button', { name: /^Drag / })
+				.map((button) => button.getAttribute('aria-label'))
+		).toEqual(['Drag alpha', 'Drag group', 'Drag child', 'Drag empty_array', 'Drag property']);
+		// Screen-reader instructions, like dnd-kit's defaults upstream.
+		expect(screen.getByRole('button', { name: 'Drag alpha' })).toHaveAccessibleDescription(
+			/press the space bar/i
+		);
+	});
+
+	it('keyboard: Space picks up, ArrowDown moves into a nested object, Space drops', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA, onSchemaChange });
+		const handle = screen.getByRole('button', { name: 'Drag alpha' });
+		const announcer = screen.getByTestId('schema-builder-announcer');
+
+		handle.focus();
+		await fireEvent.keyDown(handle, { key: ' ' });
+		expect(announcer).toHaveTextContent('Picked up draggable item alpha.');
+
+		await fireEvent.keyDown(handle, { key: 'ArrowDown' });
+		expect(announcer).toHaveTextContent(
+			'Draggable item alpha was moved over droppable area position 1 of 2 in group.'
+		);
+		// The drop line shows inside group's nested list.
+		const nested = screen.getByRole('list', { name: 'group fields' });
+		expect(within(nested).getByTestId('schema-builder-drop-indicator')).toBeInTheDocument();
+
+		await fireEvent.keyDown(handle, { key: ' ' });
+		const emitted = onSchemaChange.mock.calls.at(-1)![0] as SchemaBuilderSchema;
+		expect(emitted.properties.map((p) => p.id)).toEqual(['group', 'empty-array']);
+		expect(emitted.properties[0].properties!.map((p) => p.id)).toEqual(['alpha', 'child']);
+		expect(announcer).toHaveTextContent(
+			'Draggable item alpha was dropped over droppable area position 1 of 2 in group.'
+		);
+		expect(screen.queryByTestId('schema-builder-drop-indicator')).not.toBeInTheDocument();
+		// Focus follows the moved field's handle.
+		await tick();
+		expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Drag alpha' }));
+	});
+
+	it('keyboard: a nested field moves out to the top level, and Escape cancels', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA, onSchemaChange });
+		const handle = screen.getByRole('button', { name: 'Drag child' });
+		const announcer = screen.getByTestId('schema-builder-announcer');
+
+		handle.focus();
+		await fireEvent.keyDown(handle, { key: 'Enter' });
+		await fireEvent.keyDown(handle, { key: 'Escape' });
+		expect(onSchemaChange).not.toHaveBeenCalled();
+		expect(announcer).toHaveTextContent(
+			'Dragging was cancelled. Draggable item child was dropped.'
+		);
+
+		await fireEvent.keyDown(handle, { key: ' ' });
+		await fireEvent.keyDown(handle, { key: 'ArrowUp' });
+		expect(announcer).toHaveTextContent('position 2 of 4 at the top level');
+		await fireEvent.keyDown(handle, { key: ' ' });
 
 		const emitted = onSchemaChange.mock.calls.at(-1)![0] as SchemaBuilderSchema;
-		expect(emitted.properties.map((p) => p.key)).toEqual(['beta', 'alpha']);
+		expect(emitted.properties.map((p) => p.id)).toEqual(['alpha', 'child', 'group', 'empty-array']);
+		expect(emitted.properties[2].properties).toEqual([]);
+	});
+
+	it('keyboard: a field never moves into its own descendants', async () => {
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA });
+		const handle = screen.getByRole('button', { name: 'Drag group' });
+		const announcer = screen.getByTestId('schema-builder-announcer');
+
+		handle.focus();
+		await fireEvent.keyDown(handle, { key: ' ' });
+		await fireEvent.keyDown(handle, { key: 'ArrowDown' });
+		// Skips group's own children and goes straight into the array item object.
+		expect(announcer).toHaveTextContent('position 1 of 2 in empty_array');
+	});
+
+	it('pointer: drags a nested field out to the root and a root field into an object', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA, onSchemaChange });
+		mockLayout();
+
+		const handle = screen.getByRole('button', { name: 'Drag child' });
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 30, clientY: 70 });
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 30, clientY: 80 });
+		expect(screen.getByTestId('schema-builder-drag-overlay')).toHaveTextContent('child');
+		// Below every row: the end of the root list.
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 200, clientY: 290 });
+		expect(screen.getAllByTestId('schema-builder-drop-indicator')).toHaveLength(1);
+		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 200, clientY: 290 });
+
+		let emitted = onSchemaChange.mock.calls.at(-1)![0] as SchemaBuilderSchema;
+		expect(emitted.properties.map((p) => p.id)).toEqual(['alpha', 'group', 'empty-array', 'child']);
+		expect(screen.queryByTestId('schema-builder-drag-overlay')).not.toBeInTheDocument();
+
+		mockLayout();
+		const alpha = screen.getByRole('button', { name: 'Drag alpha' });
+		await fireEvent.pointerDown(alpha, { button: 0, pointerId: 2, clientX: 5, clientY: 10 });
+		await fireEvent.pointerMove(window, { pointerId: 2, clientX: 5, clientY: 30 });
+		// Right of 18% of group's header row: into group.
+		await fireEvent.pointerMove(window, { pointerId: 2, clientX: 300, clientY: 40 });
+		await fireEvent.pointerUp(window, { pointerId: 2, clientX: 300, clientY: 40 });
+
+		emitted = onSchemaChange.mock.calls.at(-1)![0] as SchemaBuilderSchema;
+		expect(emitted.properties.map((p) => p.id)).toEqual(['group', 'empty-array', 'child']);
+		expect(emitted.properties[0].properties!.map((p) => p.id)).toEqual(['alpha']);
+	});
+
+	it('pointer: a short press is not a drag, and dropping onto own children changes nothing', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: NESTED_SCHEMA, onSchemaChange });
+		mockLayout();
+
+		const handle = screen.getByRole('button', { name: 'Drag group' });
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 5, clientY: 40 });
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 7, clientY: 42 });
+		expect(screen.queryByTestId('schema-builder-drag-overlay')).not.toBeInTheDocument();
+		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 7, clientY: 42 });
+
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientX: 5, clientY: 40 });
+		await fireEvent.pointerMove(window, { pointerId: 2, clientX: 5, clientY: 60 });
+		// Over group's own nested list.
+		await fireEvent.pointerMove(window, { pointerId: 2, clientX: 200, clientY: 75 });
+		expect(screen.queryByTestId('schema-builder-drop-indicator')).not.toBeInTheDocument();
+		await fireEvent.pointerUp(window, { pointerId: 2, clientX: 200, clientY: 75 });
+		expect(onSchemaChange).not.toHaveBeenCalled();
 	});
 
 	it('enum fields expose editable enum values that serialize to enum + descriptions', async () => {
