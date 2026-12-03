@@ -20,7 +20,7 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "csv-tsv-viewer",
     title: "CSV/TSV Viewer",
-    description: "Virtualized table viewer for CSV and TSV files.",
+    description: "Virtualized CSV and TSV table with search, zoom, column resize, upload and download.",
   },
   {
     slug: "document-viewer-sidebar",
@@ -41,17 +41,17 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "docx-viewer",
     title: "DOCX Viewer",
-    description: "Read-only rendering of Word documents.",
+    description: "Word document viewer with comments, tracked changes and an outline.",
   },
   {
     slug: "xlsx-viewer",
     title: "XLSX Viewer",
-    description: "Spreadsheet viewer with sheet tabs and virtualized rows.",
+    description: "Spreadsheet viewer with formatting, frozen panes, zoom, search and sheet thumbnails.",
   },
   {
     slug: "pptx-viewer",
     title: "PPTX Viewer",
-    description: "Slide viewer with a thumbnail list for PowerPoint decks.",
+    description: "PowerPoint slide viewer with zoom, slide thumbnails and slide navigation.",
   },
   {
     slug: "pdf-editor",
@@ -61,17 +61,17 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "docx-editor",
     title: "DOCX Editor",
-    description: "In-browser editor for Word documents.",
+    description: "Word document editor with tables, images, fonts, tracked changes and undo.",
   },
   {
     slug: "xlsx-editor",
     title: "XLSX Editor",
-    description: "Spreadsheet editor with editable cells and sheet tabs.",
+    description: "Spreadsheet editor with range selection, copy and paste, undo and formatting-safe export.",
   },
   {
     slug: "file-system",
     title: "File System",
-    description: "Folder and file tree with selection and navigation.",
+    description: "File browser with icon, list, column and gallery views, search, filters and a viewer.",
   },
   {
     slug: "document-splits",
@@ -81,18 +81,18 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "schema-builder",
     title: "Schema Builder",
-    description: "Visual editor for extraction schemas and their fields.",
+    description: "Visual editor for extraction schemas, with drag and drop between nesting levels.",
   },
   {
     slug: "layout-blocks",
     title: "Layout Blocks",
     description:
-      "Display parsed layout blocks such as text, tables, and figures.",
+      "Parsed layout blocks such as text, tables and figures, highlighted on the PDF page.",
   },
   {
     slug: "bounding-box-citations",
     title: "Bounding Box Citations",
-    description: "Highlight cited regions on a page with bounding boxes.",
+    description: "Cited regions on a page as bounding boxes, with multi-cell selection and word diffs.",
   },
   {
     slug: "e-signature",
@@ -108,7 +108,7 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "color-picker",
     title: "Color Picker",
-    description: "Color selector with swatches and hex input.",
+    description: "Color picker in a floating popover with swatches, formats and copy buttons.",
   },
   {
     slug: "toggle",
