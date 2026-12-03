@@ -279,6 +279,91 @@ describe('HumanReviewPanel', () => {
 		expect(cell(expected, 1, 'amount')).toHaveAttribute('data-mirrored', 'true');
 	});
 
+	/** Selects description..merchant on both rows: two text, one number, one complex column. */
+	async function selectDescriptionToMerchant(gridElement: HTMLElement): Promise<void> {
+		await fireEvent.click(cell(gridElement, 0, 'description'));
+		await fireEvent.click(cell(gridElement, 1, 'merchant'), { shiftKey: true });
+	}
+
+	it('clears the selected cells with Delete, skipping object and array cells', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await selectDescriptionToMerchant(expected);
+		await fireEvent.keyDown(expected, { key: 'Delete' });
+
+		for (const row of [0, 1]) {
+			expect(cell(expected, row, 'description')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'amount')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'category')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'merchant')).toHaveTextContent('3 fields');
+		}
+		expect(cell(expected, 0, 'date')).not.toHaveTextContent(/^$/);
+		expect(card('transactions')).toHaveAttribute('data-modified', 'true');
+	});
+
+	it('does not clear cells in the read-only actual grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await selectDescriptionToMerchant(actual);
+		await fireEvent.keyDown(actual, { key: 'Delete' });
+		expect(cell(actual, 0, 'category')).toHaveTextContent('Deposit');
+	});
+
+	it('copies the selection as tab-separated text, also from the read-only grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await fireEvent.click(cell(actual, 0, 'amount'));
+		await fireEvent.click(cell(actual, 1, 'category'), { shiftKey: true });
+		const setData = vi.fn();
+		await fireEvent.copy(actual, { clipboardData: { setData } });
+
+		const text = (row: number, column: string) => cell(actual, row, column).textContent?.trim();
+		expect(setData).toHaveBeenCalledWith(
+			'text/plain',
+			`${text(0, 'amount')}\t${text(0, 'category')}\n${text(1, 'amount')}\t${text(1, 'category')}`
+		);
+	});
+
+	it('cut copies the selection and clears it', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await fireEvent.click(cell(expected, 0, 'category'));
+		const setData = vi.fn();
+		await fireEvent.cut(expected, { clipboardData: { setData } });
+
+		expect(setData).toHaveBeenCalledWith('text/plain', 'Deposit');
+		expect(cell(expected, 0, 'category')).toHaveTextContent(/^$/);
+	});
+
+	it('pastes tab-separated text from the anchor cell, parsing numbers', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await fireEvent.click(cell(expected, 0, 'description'));
+		const getData = vi.fn(() => 'Payroll\t1500\nRent\tnope');
+		await fireEvent.paste(expected, { clipboardData: { getData } });
+
+		expect(getData).toHaveBeenCalledWith('text/plain');
+		expect(cell(expected, 0, 'description')).toHaveTextContent('Payroll');
+		expect(cell(expected, 0, 'amount')).toHaveTextContent('1500');
+		expect(cell(expected, 1, 'description')).toHaveTextContent('Rent');
+		// Not a number: the cell keeps its value, like glide's number cell.
+		expect(cell(expected, 1, 'amount')).toHaveTextContent('-68.42');
+	});
+
+	it('ignores paste in the read-only actual grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await fireEvent.click(cell(actual, 0, 'category'));
+		await fireEvent.paste(actual, { clipboardData: { getData: () => 'Other' } });
+		expect(cell(actual, 0, 'category')).toHaveTextContent('Deposit');
+	});
+
 	it('drills into a nested object cell on both grids and edits it', async () => {
 		render(HumanReviewPanel);
 

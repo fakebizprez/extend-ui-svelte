@@ -291,3 +291,39 @@ export function gridSelectionsEqual(left: ArrayGridSelection | null, right: Arra
 		left.columnAnchor === right.columnAnchor
 	);
 }
+
+// Clipboard text in glide's format: tab-separated rows, a value quoted when it
+// holds a tab, newline, or quote (glide's copyToClipboard / unquote).
+const quoteTsv = (text: string) => (/[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
+
+export function gridCellsToTsv(cells: string[][]): string {
+	return cells.map((row) => row.map(quoteTsv).join('\t')).join('\n');
+}
+
+export function parseGridTsv(text: string): string[][] {
+	const rows: string[][] = [];
+	let row: string[] = [];
+	let value = '';
+	let quoted = false;
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index];
+		if (quoted) {
+			if (char === '"' && text[index + 1] === '"') {
+				value += '"';
+				index++;
+			} else if (char === '"') quoted = false;
+			else value += char;
+		} else if (char === '"' && value === '') quoted = true;
+		else if (char === '\t') {
+			row.push(value);
+			value = '';
+		} else if (char === '\n' || char === '\r') {
+			if (char === '\r' && text[index + 1] === '\n') index++;
+			rows.push([...row, value]);
+			row = [];
+			value = '';
+		} else value += char;
+	}
+	if (value !== '' || row.length) rows.push([...row, value]);
+	return rows;
+}

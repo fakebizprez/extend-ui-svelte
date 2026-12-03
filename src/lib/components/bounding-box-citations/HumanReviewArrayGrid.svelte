@@ -8,7 +8,9 @@
 	drag, and shift+arrows span one rectangle from the anchor cell; row numbers
 	and column headers select whole rows and columns (Cmd/Ctrl toggles, shift
 	extends); Cmd/Ctrl+A selects all, shift+Space / ctrl+Space the anchor's row
-	/ column, and Escape clears. Rows are windowed with the shared virtual-list
+	/ column, and Escape clears. Delete (also Backspace on macOS) clears the
+	selected cells, cut copies then clears, copy writes tab-separated text, and
+	paste fills cells from the top-left selected cell. Rows are windowed with the shared virtual-list
 	math, so long arrays stay cheap.
 	Port addition: `onSelectedLocationsChange` reports the citation location of
 	every selected cell, so the PDF block can draw all of their boxes.
@@ -21,6 +23,8 @@
 		EMPTY_GRID_SELECTION,
 		extendGridSelection,
 		getSelectedGridCells,
+		gridCellsToTsv,
+		parseGridTsv,
 		gridSelectionsEqual,
 		growGridSelection,
 		isGridCellInRange,
@@ -236,11 +240,91 @@
 	}
 
 	function writeCell(row: number, column: ArrayColumn, nextValue: JsonValue): void {
-		if (readOnly || !onChange) return;
-		const { rowValue } = cellInfo(row, column);
-		const nextRowValue =
-			itemSchema.type === 'object' ? setObjectValue(rowValue, column.id, nextValue) : nextValue;
-		onChange(setArrayItemValue(value, row, nextRowValue));
+		writeCells([[[columns.indexOf(column), row], nextValue]]);
+	}
+
+	/** Several cell edits in one change, like glide's onCellsEdited. */
+	function writeCells(edits: Array<[GridItem, JsonValue]>): void {
+		if (readOnly || !onChange || !edits.length) return;
+		let next = value;
+		for (const [[col, row], cellValue] of edits) {
+			const rowValue = getArrayValue(next)[row] ?? null;
+			const nextRowValue =
+				itemSchema.type === 'object' ? setObjectValue(rowValue, columns[col].id, cellValue) : cellValue;
+			next = setArrayItemValue(next, row, nextRowValue);
+		}
+		onChange(next);
+	}
+
+	/** Selected cells in reading order, by the rows and columns they span. */
+	function selectedBlock(): { rowIds: number[]; colIds: number[] } {
+		const cells = getSelectedGridCells(selection, bounds);
+		const sorted = (values: number[]) => [...new Set(values)].sort((a, b) => a - b);
+		return { rowIds: sorted(cells.map(([, row]) => row)), colIds: sorted(cells.map(([col]) => col)) };
+	}
+
+	/**
+	 * Delete / Backspace (glide deleteRange): text cells empty, numbers null,
+	 * booleans false; object and array cells are skipped.
+	 */
+	function clearSelectedCells(): void {
+		const edits: Array<[GridItem, JsonValue]> = [];
+		for (const [col, row] of getSelectedGridCells(selection, bounds)) {
+			const { cellSchema, complex } = cellInfo(row, columns[col]);
+			if (complex) continue;
+			const type = cellSchema.type;
+			edits.push([[col, row], type === 'boolean' ? false : type === 'number' || type === 'integer' ? null : '']);
+		}
+		writeCells(edits);
+	}
+
+	/** Copy / cut: the selection as tab-separated text. */
+	function copySelection(event: ClipboardEvent): boolean {
+		if (!isGridTarget(event)) return false;
+		const { rowIds, colIds } = selectedBlock();
+		if (!rowIds.length) return false;
+		event.preventDefault();
+		event.clipboardData?.setData(
+			'text/plain',
+			gridCellsToTsv(rowIds.map((row) => colIds.map((col) => cellText(row, columns[col]))))
+		);
+		return true;
+	}
+
+	/** Paste: tab-separated text written from the top-left selected cell, like glide's paste. */
+	function handlePaste(event: ClipboardEvent): void {
+		if (!isGridTarget(event)) return;
+		const { rowIds, colIds } = selectedBlock();
+		if (!rowIds.length) return;
+		event.preventDefault();
+		const edits: Array<[GridItem, JsonValue]> = [];
+		parseGridTsv(event.clipboardData?.getData('text/plain') ?? '').forEach((line, rowOffset) =>
+			line.forEach((text, colOffset) => {
+				const item: GridItem = [colIds[0] + colOffset, rowIds[0] + rowOffset];
+				const column = columns[item[0]];
+				if (!column || item[1] >= rows.length) return;
+				const { cellSchema, complex } = cellInfo(item[1], column);
+				if (complex) return;
+				if (cellSchema.type === 'boolean') {
+					const flag = text.toLowerCase();
+					if (flag === 'true' || flag === 'false') edits.push([item, flag === 'true']);
+				} else if (cellSchema.type === 'number' || cellSchema.type === 'integer') {
+					const number = Number.parseFloat(text);
+					if (!Number.isNaN(number)) edits.push([item, number]);
+				} else edits.push([item, text]);
+			})
+		);
+		writeCells(edits);
+	}
+
+	/** Events reach the grid from the grid itself or a focused cell, header, or row number. */
+	function isGridTarget(event: Event): boolean {
+		const target = event.target as HTMLElement;
+		return (
+			(target === event.currentTarget || GRID_KEY_ROLES.has(target.getAttribute('role') ?? '')) &&
+			rows.length > 0 &&
+			columns.length > 0
+		);
 	}
 
 	function openNestedCell([col, row]: GridItem): void {
@@ -319,12 +403,8 @@
 	}
 
 	function handleGridKeydown(event: KeyboardEvent): void {
-		// Keys reach the grid from the grid itself or a focused cell, header, or
-		// row number; the editor and checkboxes keep their own keys.
-		const target = event.target as HTMLElement;
-		const role = target.getAttribute('role') ?? '';
-		if (target !== event.currentTarget && !GRID_KEY_ROLES.has(role)) return;
-		if (!rows.length || !columns.length) return;
+		// The editor and checkboxes keep their own keys.
+		if (!isGridTarget(event)) return;
 		const isMac = navigator.platform.toLowerCase().startsWith('mac');
 		const primary = isMac ? event.metaKey : event.ctrlKey;
 		const moves: Record<string, [-1 | 0 | 1, -1 | 0 | 1]> = {
@@ -351,6 +431,12 @@
 		if (event.key === 'Escape') {
 			event.preventDefault();
 			applySelection(EMPTY_GRID_SELECTION);
+			return;
+		}
+		// glide's delete keybinding: Backspace or Delete on macOS, Delete elsewhere.
+		if (event.key === 'Delete' || (isMac && event.key === 'Backspace')) {
+			event.preventDefault();
+			clearSelectedCells();
 			return;
 		}
 		if (primary && event.key.toLowerCase() === 'a') {
@@ -466,6 +552,9 @@
 		data-multi-selection={selectedCellCount > 1 ? 'true' : undefined}
 		bind:this={gridElement}
 		onkeydown={handleGridKeydown}
+		oncopy={copySelection}
+		oncut={(event) => copySelection(event) && clearSelectedCells()}
+		onpaste={handlePaste}
 		onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
 	>
 		<div

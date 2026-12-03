@@ -14,7 +14,11 @@
 	- Array grids are a DOM table instead of glide-data-grid. Selection keeps
 	  glide's defaults (click, shift-click, drag, and shift+arrows span one
 	  rectangle; row numbers and headers pick rows and columns; Cmd/Ctrl+A,
-	  Escape), without glide's search, fill handle, or copy and paste.
+	  Escape), and Delete clears the selected cells like glide. Copy writes the
+	  selection as tab-separated text and paste fills cells from the top-left
+	  selected cell; upstream's grid copies nothing (no getCellsForSelection)
+	  and pastes the whole clipboard into one cell. Glide's search and fill
+	  handle are off upstream too, so neither is ported.
 	- The JSON diff is a built-in line diff instead of @pierre/diffs. Changed
 	  line pairs keep its default "word-alt" word highlights (`data-diff-span`).
 	- Addition: `onSelectedLocationsChange` reports the citation locations of

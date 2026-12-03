@@ -76,6 +76,7 @@
 	<li>Click a row number or a column header to select the whole row or column. Cmd-click (Ctrl-click on Windows and Linux) adds more; shift-click extends from the last one.</li>
 	<li>Cmd/Ctrl+A selects every cell, shift+Space and ctrl+Space select the focused cell's row and column, and Escape clears the selection.</li>
 	<li>The selected range is mirrored onto the paired Actual or Expected grid with a dashed outline.</li>
+	<li>In the Expected grid, Delete (or Backspace on macOS) clears the selected cells. Cmd/Ctrl+C copies them as tab-separated text, Cmd/Ctrl+X cuts, and Cmd/Ctrl+V pastes from the top-left selected cell.</li>
 </ul>
 
 <h2>Word-level JSON diff</h2>
@@ -131,7 +132,8 @@
 <ul>
 	<li><code>theme</code> is replaced by parent-controlled <code>isDark</code> + <code>onIsDarkChange</code>; neither component renders its own theme control.</li>
 	<li><code>class</code> and <code>className</code> are both accepted and merged.</li>
-	<li>Array grids are a Svelte DOM table instead of glide-data-grid: same columns, row numbers, double-click / Enter / typing to edit, drill-in, and glide's default selection (one cell rectangle from click, shift-click, drag, or shift+arrows; rows and columns from the row numbers and headers; Cmd/Ctrl+A; Escape), with the range mirrored onto the paired grid. Glide's search, fill handle, copy and paste, and Delete-to-clear are not ported. No <code>#portal</code> element is needed.</li>
+	<li>Array grids are a Svelte DOM table instead of glide-data-grid: same columns, row numbers, double-click / Enter / typing to edit, drill-in, and glide's default selection (one cell rectangle from click, shift-click, drag, or shift+arrows; rows and columns from the row numbers and headers; Cmd/Ctrl+A; Escape), with the range mirrored onto the paired grid, and Delete (Backspace on macOS) or cut clearing the selected cells. No <code>#portal</code> element is needed.</li>
+	<li>Copy writes the selected cells as tab-separated text, and paste fills cells from the top-left selected cell. Upstream's grid copies nothing (it passes no <code>getCellsForSelection</code>) and pastes the whole clipboard into one cell. Glide's search and fill handle are off upstream as well, so the port has neither.</li>
 	<li>The JSON diff is a built-in line diff instead of <code>@pierre/diffs</code>: split view with collapsed unchanged lines and its default <code>word-alt</code> word highlights (<code>data-diff-span</code>) on changed line pairs. Syntax colors are the port's own.</li>
 	<li>Added <code>onSelectedLocationsChange</code> on the panel and the block: it reports the citation location of every selected array cell, anchor first, with the field key.</li>
 	<li>Block: every selected array cell's box is drawn on the PDF (<code>data-testid="citation-selection"</code>), not only the hovered cell's, and the PDF scrolls to the first selected cell.</li>

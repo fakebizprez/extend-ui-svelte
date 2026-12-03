@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	EMPTY_GRID_SELECTION,
 	extendGridSelection,
+	gridCellsToTsv,
+	parseGridTsv,
 	getSelectedGridCells,
 	gridSelectionsEqual,
 	growGridSelection,
@@ -170,5 +172,23 @@ describe('reading a selection', () => {
 		expect(
 			gridSelectionsEqual(selectGridRow(EMPTY_GRID_SELECTION, 1, {}), selectGridRow(EMPTY_GRID_SELECTION, 2, {}))
 		).toBe(false);
+	});
+});
+
+describe('clipboard text', () => {
+	it('writes cells as tab-separated rows, quoting tabs, newlines, and quotes', () => {
+		expect(gridCellsToTsv([['a', 'b'], ['c', '']])).toBe('a\tb\nc\t');
+		expect(gridCellsToTsv([['x\ty', 'say "hi"', 'two\nlines']])).toBe(
+			'"x\ty"\t"say ""hi"""\t"two\nlines"'
+		);
+	});
+
+	it('reads tab-separated text back into rows, unquoting', () => {
+		expect(parseGridTsv('a\tb\nc\t')).toEqual([['a', 'b'], ['c', '']]);
+		expect(parseGridTsv('"x\ty"\t"say ""hi"""\t"two\nlines"')).toEqual([
+			['x\ty', 'say "hi"', 'two\nlines']
+		]);
+		expect(parseGridTsv('a\r\nb\n')).toEqual([['a'], ['b']]);
+		expect(parseGridTsv('')).toEqual([]);
 	});
 });
