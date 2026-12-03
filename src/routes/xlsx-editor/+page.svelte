@@ -161,7 +161,7 @@
 		Each column header has upstream's <code>WorkbookTableHeaderMenu</code> (Sort ascending, Sort
 		descending). Upstream shows it on the headers of the file's Excel tables; here every column
 		has it and sorts the rows under the frozen rows (or under the first row), moving whole rows
-		with their formulas (as written) and formats, as one undo step. It does not sort over merged
+		with their formulas (relative references follow the row) and formats, as one undo step. It does not sort over merged
 		cells.
 	</li>
 	<li>
@@ -170,7 +170,7 @@
 		moving corner, and formatting applies to the whole range. Ctrl/Cmd+click or drag adds more
 		ranges, and formatting and Delete reach them all (merging needs one range). Dragging near an
 		edge scrolls the grid. The fill handle at the selection's corner repeats it down, up or
-		across (values, formulas as written, and formats) as one undo step. Ctrl/Cmd+A selects the
+		across (values, formulas with relative references moved as in Excel, and formats) as one undo step. Ctrl/Cmd+A selects the
 		sheet (a port addition).
 	</li>
 	<li>

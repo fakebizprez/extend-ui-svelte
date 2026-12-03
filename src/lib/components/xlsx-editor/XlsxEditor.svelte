@@ -58,7 +58,7 @@
 	  ascending, Sort descending), the xlsx-viewer port's component.
 	  Upstream shows it on the headers of the file's Excel tables; here every
 	  column has it and sorts the rows under the frozen rows (or under the
-	  first row), moving whole rows with formulas (as written) and formats, as
+	  first row), moving whole rows with formulas (relative references follow the row) and formats, as
 	  one undo step. It does not sort over merged cells.
 	- Range selection follows upstream react-xlsx (selection.ts): dragging,
 	  Shift+click, row and column header clicks or drags, and the corner select
@@ -140,7 +140,7 @@
 		resolveCellStyle,
 		type NumberFormatter
 	} from './cell-style.js';
-	import { columnIndexToLetter, createSheetEvaluator } from './formulas.js';
+	import { columnIndexToLetter, createSheetEvaluator, shiftFormula } from './formulas.js';
 	import WorkbookTableHeaderMenu from '../xlsx-viewer/WorkbookTableHeaderMenu.svelte';
 	import type { Snippet } from 'svelte';
 	import {
@@ -1088,7 +1088,7 @@
 		fillDrag = { source: selectedRange, target: selectedRange };
 	}
 
-	/** Repeats the source over the target, values, formulas (as written) and formats. One undo step. */
+	/** Repeats the source over the target, values, formulas (references moved, as Excel) and formats. One undo step. */
 	function applyFill(source: CellRange, target: CellRange): void {
 		if (rangeToA1(source) === rangeToA1(target)) return;
 		const sheet = activeSheetName;
@@ -1097,7 +1097,8 @@
 			if (rangeContains(source, row, col)) continue;
 			const from = fillSourceCell(source, row, col);
 			const state = readCell(sheet, from.row, from.col);
-			writes.push({ row, col, state: { ...state, edited: true } });
+			const formula = state.formula && shiftFormula(state.formula, row - from.row, col - from.col);
+			writes.push({ row, col, state: { ...state, formula, edited: true } });
 		}
 		applyWrites(sheet, writes, {
 			selectionAfter: { anchor: target.start, focus: target.end, active: selected ?? target.start }
@@ -1125,7 +1126,9 @@
 			const target = first + offset;
 			if (source === target) return;
 			for (let c = 0; c < columnCount; c += 1) {
-				writes.push({ row: target, col: c, state: { ...readCell(sheet, source, c), edited: true } });
+				const state = readCell(sheet, source, c);
+				const formula = state.formula && shiftFormula(state.formula, target - source, 0);
+				writes.push({ row: target, col: c, state: { ...state, formula, edited: true } });
 			}
 		});
 		applyWrites(sheet, writes);
