@@ -74,7 +74,13 @@ export { ESignature, ESignatureBlock, type ESignatureProps } from './components/
 export { FileSystem } from './components/file-system/index.js';
 export { FileThumbnail } from './components/file-thumbnail/index.js';
 export { FileUpload } from './components/file-upload/index.js';
-export { LayoutBlocks, OcrBlocksPanel } from './components/layout-blocks/index.js';
+export {
+	LayoutBlocks,
+	LayoutBlocksBlock,
+	OcrBlockOverlay,
+	OcrBlocksBlock,
+	OcrBlocksPanel
+} from './components/layout-blocks/index.js';
 export {
 	PDFEditor,
 	PdfEditor,

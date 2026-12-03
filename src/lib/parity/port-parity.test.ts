@@ -104,6 +104,14 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 		upstream: 'OcrBlocksPanel',
 		props: ['activeBlockId', 'blocks', 'className', 'onBlockFocus']
 	},
+	'layout-blocks/LayoutBlocksBlock.svelte': {
+		upstream: 'OcrBlocksBlock',
+		props: ['file', 'output']
+	},
+	'layout-blocks/OcrBlockOverlay.svelte': {
+		upstream: 'OcrBlockOverlay',
+		props: ['block', 'isActive', 'pageHeight', 'pageWidth']
+	},
 	'bounding-box-citations/BoundingBoxCitations.svelte': {
 		upstream: 'HumanReviewPanel',
 		props: [
