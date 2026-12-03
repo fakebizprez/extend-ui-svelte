@@ -374,13 +374,19 @@
 			"name": "e-signature",
 			"type": "registry:component",
 			"title": "E-Signature",
-			"description": "Draw with signature_pad, place with pdf-lib. Svelte 5 port of Extend UI e-signature.",
+			"description": "Signature fields overlaid on the PDF viewer, signed in a signature_pad dialog and stamped with pdf-lib. Svelte 5 port of Extend UI e-signature.",
 			"files": [
 				{ "path": "src/lib/components/e-signature/ESignature.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/e-signature/SignatureDialog.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/e-signature/SignatureFieldsPanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/e-signature/SignatureIcon.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/e-signature/index.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/e-signature/sign-pdf.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/e-signature/fields.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/e-signature/geometry.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/e-signature/sign-pdf.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/e-signature/signers.ts", "type": "registry:lib" }
 			],
-			"registryDependencies": ["engines"],
+			"registryDependencies": ["engines", "pdf-viewer"],
 			"dependencies": ["pdf-lib@^1.17.1", "signature_pad@^5.1.4"]
 		},
 		{

@@ -97,7 +97,8 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "e-signature",
     title: "E-Signature",
-    description: "Signature pad for drawing or typing a signature.",
+    description:
+      "Signature, initials and date fields on a PDF for several signers, with status and signed export.",
   },
   {
     slug: "group",

@@ -1,76 +1,142 @@
 <!--
 	MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-	E-signature: draw with signature_pad, stamp onto a PDF with pdf-lib,
-	preview through the shared PDF.js engine wrapper, download the result.
-	Browser-only libraries load on the client via dynamic import() in onMount.
-	Placement coordinates are PDF points from the bottom-left page corner.
+	E-signature block: the shared PdfViewer beside a "Signature fields" panel
+	in a resizable split. Fields are overlaid on their pages; clicking one (or
+	its Sign button) opens the "Add signature" dialog with signature_pad, and
+	"Export signed PDF" / Download stamps every signed field with pdf-lib.
 	Ported from apps/v4/registry/new-york-v4/blocks/e-signature.tsx (ESignatureBlock).
 
 	Deliberate changes vs the React block:
 	- Also exported as the upstream name ESignatureBlock. The upstream `file`
 	  prop is accepted; `src` is kept as an alias (file wins). `className` is an
 	  alias of `class`.
-	- One signature, placed by numeric position/size/scale controls instead of
-	  the draggable field overlay on the shared PDF viewer, and drawn on an
-	  inline pad instead of the signature dialog. The resizable two-pane shell,
-	  the field list panel, initials/date/checkbox/text fields, recipients,
-	  required-field validation, and signed/pending/declined states are not ported.
+	- Port addition: a `fields` list (bindable) replaces upstream's single
+	  hard-coded field; left unset it is upstream's INITIAL_FIELD. Boxes use
+	  upstream's 612x792 top-left page units. `onFieldsChange` reports edits.
+	- Port addition: field `type` 'initials' (drawn in an "Add initials"
+	  dialog, after upstream's PDF editor) and 'date' (filled with today's
+	  date on click, like upstream's PDF editor date tool, and auto-filled
+	  when a signature is confirmed; `formatDate` sets the text, default
+	  `toLocaleDateString()`). Dates are stamped as Helvetica text; text the
+	  standard font cannot encode falls back to the ISO signing date.
+	- Port addition: signers. Upstream has one implicit signer. `signers` lists
+	  who signs; a field's `signerId` assigns it and colors it (signer `color`
+	  or SIGNER_COLORS by position). The panel's "Signing as" list sets the
+	  bindable `activeSignerId` (`onActiveSignerChange`): the panel then shows
+	  that signer's and unassigned fields, and other signers' overlays are
+	  locked. Signing fills only that signer's empty date fields.
+	- Port addition: `required: false` marks a field optional ("Optional"
+	  chip). Export needs every required field and at least one signed field;
+	  it stamps every signed field, whichever signer is active.
+	- Port addition: status. Fields are signed or pending (upstream's
+	  Signed/Unsigned chips), each signer is signed or pending, and the
+	  document is pending ("Awaiting signatures"), in progress ("Partially
+	  signed") or completed ("Completed", exactly when export opens). The
+	  panel shows the badge, required-field progress and a hint under a
+	  disabled Export; the root carries data-document-status, and
+	  `onStatusChange` reports changes.
+	- Port addition: `editable` (default false, so the block keeps upstream's
+	  fixed fields) brings in upstream's docs-block editing: drag a field to
+	  move it (a press under 3px still signs), and a toolbar Draw toggle to
+	  drag out a new box (min 96x34) for the selected field. Unlike upstream,
+	  the box can be drawn on any page (the field moves there), the arrow keys
+	  nudge a focused field (Shift: 10 units), Escape leaves Draw mode, and
+	  pointers are mapped through the page rotation.
 	- The signed file is named "<name>-signed.pdf" (fileName or the source name)
 	  instead of upstream's fixed "signed-document.pdf".
+	- The viewer's own download and upload controls are hidden, as upstream's
+	  PDFViewer defaults them off; the toolbar Download stamps the signed PDF.
+	- The split stacks vertically below 900px instead of switching to a
+	  vertical resizable layout; the panel width is saved under upstream's
+	  autoSaveId "pdf-block-e-signature".
 	- Dark mode is parent-controlled (isDark). Like upstream there is no theme
 	  switch inside the block, so onIsDarkChange is accepted and never called.
-	- Port additions: fileName, page, position/size/scale bindables, penColor,
-	  backgroundColor, showDownload, and the on* event callbacks.
+	- Removed port-only props of the earlier single-signature port: page,
+	  positionX, positionY, signatureWidth, signatureHeight and scale (the
+	  numeric placement controls), superseded by `fields`.
+	- Port additions: fields, onFieldsChange, editable, formatDate, signers, activeSignerId,
+	  onActiveSignerChange, onStatusChange, defaultViewerZoom (upstream docs
+	  block), height, fileName, penColor, backgroundColor, showDownload, and the
+	  other on* event callbacks.
 -->
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
-	import type { PdfEngine } from '../../engines/pdf/index.js';
+	import { onMount } from 'svelte';
+	import PdfViewer from '../pdf-viewer/PdfViewer.svelte';
+	import type { PdfViewerZoomLevel } from '../pdf-viewer/zoom.js';
 	import {
-		clampPage,
-		dataUrlToBytes,
-		DEFAULT_SCALE,
-		defaultPlacementForPage,
-		embedSignaturePng,
-		getSignedDownloadFileName,
-		MAX_SCALE,
-		MIN_SCALE,
-		resolvePlacement
-	} from './sign-pdf.js';
+		applyFieldDate,
+		applyFieldSignature,
+		bboxToStyle,
+		canExportSignedPdf,
+		clearFieldValue,
+		formatSignedDate,
+		getDocumentStatus,
+		getFieldStatus,
+		getFieldType,
+		getFieldTypeLabel,
+		INITIAL_FIELD,
+		isDrawnField,
+		isFieldComplete,
+		setFieldBounds,
+		type BoundingBox,
+		type DocumentStatus,
+		type SignatureField
+	} from './fields.js';
+	import {
+		clientToPagePoint,
+		moveBoundingBox,
+		normalizeBoundingBox,
+		nudgeBoundingBox,
+		type PagePoint
+	} from './geometry.js';
+	import { getSignedDownloadFileName, stampSignedFields } from './sign-pdf.js';
+	import { canSignField, getSigner, getSignerColor, type Signer } from './signers.js';
+	import SignatureDialog from './SignatureDialog.svelte';
+	import SignatureFieldsPanel from './SignatureFieldsPanel.svelte';
+	import SignatureIcon from './SignatureIcon.svelte';
 
 	export interface ESignatureProps {
 		/** PDF URL to sign, matching the upstream prop. Empty renders the no-document prompt. */
 		file?: string;
 		/** Alias of `file`; `file` wins when both are given. */
 		src?: string;
+		/** Fields to complete, in 612x792 top-left page units. Defaults to upstream's single field. */
+		fields?: SignatureField[];
+		/** Called with the new list whenever a field is signed, cleared, moved or redrawn. */
+		onFieldsChange?: (fields: SignatureField[]) => void;
+		/** Let fields be dragged, nudged with the arrow keys, and redrawn with a toolbar Draw toggle (upstream docs block). */
+		editable?: boolean;
+		/** Text written into date fields; defaults to upstream's `toLocaleDateString()`. */
+		formatDate?: (date: Date) => string;
+		/** Signers fields can be assigned to (`signerId`); none hides the signer list. */
+		signers?: Signer[];
+		/** The signer acted as (bindable); unset lets every field be signed. */
+		activeSignerId?: string;
+		/** Called when a signer is picked in the "Signing as" list. */
+		onActiveSignerChange?: (signerId: string | undefined) => void;
 		/** Download base name; "-signed.pdf" is appended. */
 		fileName?: string;
-		/** Initial 1-based page; the component owns the active page after mount. */
-		page?: number;
-		/** Signature offset from the left page edge in PDF points. Defaults to upstream's field scaled to the page. */
-		positionX?: number;
-		/** Signature offset from the bottom page edge in PDF points. Defaults to upstream's field scaled to the page. */
-		positionY?: number;
-		/** Signature box width in PDF points before scaling. Defaults to upstream's field scaled to the page. */
-		signatureWidth?: number;
-		/** Signature box height in PDF points before scaling. Defaults to upstream's field scaled to the page. */
-		signatureHeight?: number;
-		/** Placement scale multiplier. */
-		scale?: number;
+		/** Initial viewer zoom (upstream docs block prop). */
+		defaultViewerZoom?: PdfViewerZoomLevel;
+		/** PDF viewport height in px. */
+		height?: number;
 		/** Ink color for the signature pad. */
 		penColor?: string;
-		/** Pad background; transparent keeps the stamped PNG clean. */
+		/** Pad background; unset keeps the stamped PNG transparent. */
 		backgroundColor?: string;
-		/** Show the download button once a signature is placed. */
+		/** Show the toolbar Download button. */
 		showDownload?: boolean;
 		/** Parent-controlled dark mode flag. */
 		isDark?: boolean;
 		/** Accepted for contract parity; the block renders no theme switch, so it is never called. */
 		onIsDarkChange?: (isDark: boolean) => void;
-		/** Called when the pad gains or loses a signature. */
+		/** Called when the document gains its first signed field or loses its last one. */
 		onSignatureChange?: (hasSignature: boolean) => void;
+		/** Called when the document status changes: 'pending', 'in-progress' or 'completed'. */
+		onStatusChange?: (status: DocumentStatus) => void;
 		/** Called with the page count once the document loads. */
 		onDocumentLoadSuccess?: (numPages: number) => void;
-		/** Called when the active preview page changes. */
+		/** Called when the active viewer page changes. */
 		onPageChange?: (page: number) => void;
 		/** Called with the file name when the signed PDF downloads. */
 		onSignedDownload?: (fileName: string) => void;
@@ -82,18 +148,23 @@
 	let {
 		file,
 		src,
+		fields = $bindable([INITIAL_FIELD]),
+		onFieldsChange,
+		editable = false,
+		formatDate = formatSignedDate,
+		signers = [],
+		activeSignerId = $bindable(),
+		onActiveSignerChange,
 		fileName,
-		page = 1,
-		positionX = $bindable(),
-		positionY = $bindable(),
-		signatureWidth = $bindable(),
-		signatureHeight = $bindable(),
-		scale = $bindable(DEFAULT_SCALE),
+		defaultViewerZoom = 1,
+		height = 600,
 		penColor = '#000000',
-		backgroundColor = 'rgba(0,0,0,0)',
+		backgroundColor,
 		showDownload = true,
 		isDark = false,
+		onIsDarkChange,
 		onSignatureChange,
+		onStatusChange,
 		onDocumentLoadSuccess,
 		onPageChange,
 		onSignedDownload,
@@ -101,268 +172,230 @@
 		className = ''
 	}: ESignatureProps = $props();
 
+	// Upstream PdfBlockResizableShell settings for this block.
+	const AUTO_SAVE_ID = 'pdf-block-e-signature';
+	const RIGHT_DEFAULT = 34;
+	const RIGHT_MIN = 24;
+	const RIGHT_MAX = 52;
+
 	const pdfUrl = $derived(file ?? src);
 
-	type SignaturePadInstance = {
-		isEmpty(): boolean;
-		clear(): void;
-		toDataURL(type?: string): string;
-		toData(): unknown[];
-		fromData(data: unknown[]): void;
-		off(): void;
-		addEventListener(type: string, listener: () => void): void;
-		removeEventListener(type: string, listener: () => void): void;
+	let rightSize = $state(RIGHT_DEFAULT);
+	let resizing = false;
+	let loadedUrl: string | null = $state(null);
+	let dialogOpen = $state(false);
+	let dialogFieldId: string | null = $state(null);
+	let isDownloading = $state(false);
+	let exportError = $state('');
+
+	const pdfReady = $derived(Boolean(pdfUrl) && loadedUrl === pdfUrl);
+	const canExport = $derived(Boolean(pdfUrl) && canExportSignedPdf(fields));
+	const dialogField = $derived(fields.find((field) => field.id === dialogFieldId));
+	const documentStatus = $derived(getDocumentStatus(fields));
+
+	onMount(() => {
+		try {
+			const saved = Number(localStorage.getItem(AUTO_SAVE_ID));
+			if (saved >= RIGHT_MIN && saved <= RIGHT_MAX) rightSize = saved;
+		} catch {
+			// Storage can be blocked; keep the default split.
+		}
+	});
+
+	function commit(next: SignatureField[]): void {
+		const before = fields.some(isFieldComplete);
+		const statusBefore = documentStatus;
+		fields = next;
+		onFieldsChange?.(next);
+		const after = next.some(isFieldComplete);
+		if (before !== after) onSignatureChange?.(after);
+		const statusAfter = getDocumentStatus(next);
+		if (statusAfter !== statusBefore) onStatusChange?.(statusAfter);
+	}
+
+	function setActiveSigner(signerId: string | undefined): void {
+		activeSignerId = signerId;
+		onActiveSignerChange?.(signerId);
+	}
+
+	// Editing, from upstream's docs block: drag a field to move it, nudge it with
+	// the arrow keys, or toggle Draw and drag out a new box for the selected field.
+	/** Pointer travel in px before a press on a field becomes a drag. */
+	const DRAG_THRESHOLD = 3;
+	const NUDGE_KEYS: Record<string, [number, number]> = {
+		ArrowLeft: [-1, 0],
+		ArrowRight: [1, 0],
+		ArrowUp: [0, -1],
+		ArrowDown: [0, 1]
 	};
 
-	let padCanvas: HTMLCanvasElement | null = $state(null);
-	let previewCanvas: HTMLCanvasElement | null = $state(null);
-	let pad: SignaturePadInstance | null = $state.raw(null);
-	let engine: PdfEngine | null = $state.raw(null);
-	let hasSignature = $state(false);
-	let padReady = $state(false);
-	// svelte-ignore state_referenced_locally: `page` intentionally seeds the initial page only.
-	let activePage = $state(page);
-	// svelte-ignore state_referenced_locally: the source intentionally seeds the initial status only.
-	let status = $state<'empty' | 'loading' | 'ready' | 'error'>(file ?? src ? 'loading' : 'empty');
-	let loadError = $state('');
-	let placeError = $state('');
-	let numPages = $state(0);
-	let placing = $state(false);
-	let originalBytes: Uint8Array | null = $state.raw(null);
-	let signedBytes: Uint8Array | null = $state.raw(null);
-	// Bumped on every source change so an in-flight placement can tell it is stale.
-	let loadGeneration = 0;
+	type FieldPointerEvent = PointerEvent & { currentTarget: HTMLElement };
 
-	// Until the parent or the user sets them, position and size follow upstream's
-	// default field scaled to the active page (Letter until a page renders).
-	let pageSize = $state({ width: 612, height: 792 });
-	const fallback = $derived(defaultPlacementForPage(pageSize.width, pageSize.height));
-	const placeX = $derived(positionX ?? fallback.x);
-	const placeY = $derived(positionY ?? fallback.y);
-	const placeWidth = $derived(signatureWidth ?? fallback.width);
-	const placeHeight = $derived(signatureHeight ?? fallback.height);
-	const shown = (value: number) => Math.round(value * 10) / 10;
-	const typed = (input: HTMLInputElement) =>
-		Number.isNaN(input.valueAsNumber) ? undefined : input.valueAsNumber;
+	let selectedFieldId: string | null = $state(null);
+	let isDrawing = $state(false);
+	/** The dragged field's box, committed when the pointer is released. */
+	let dragBox: { id: string; bbox: BoundingBox } | null = $state(null);
+	/** The box being drawn, on the page it is drawn on. */
+	let draft: { page: number; bbox: BoundingBox } | null = $state(null);
+	let press: {
+		id: string;
+		pointerId: number;
+		clientX: number;
+		clientY: number;
+		offset: PagePoint;
+		moved: boolean;
+	} | null = null;
+	let drawStart: PagePoint | null = null;
+	let suppressClick = false;
 
-	const pdfReady = $derived(status === 'ready' && numPages > 0);
-	const canPlace = $derived(pdfReady && hasSignature && !placing);
-	const canDownload = $derived(pdfReady && signedBytes !== null);
+	/** The field Draw redraws: the last one focused or pressed, else the first open one. */
+	const selectedField = $derived(
+		fields.find((field) => field.id === selectedFieldId && canSignField(field, activeSignerId)) ??
+			fields.find((field) => canSignField(field, activeSignerId))
+	);
 
-	// Match the backing store to the displayed size so ink lands under the pointer.
-	function syncPadSize(canvas: HTMLCanvasElement): void {
-		const ratio = Math.max(window.devicePixelRatio || 1, 1);
-		canvas.width = Math.floor(Math.max(canvas.offsetWidth, 1) * ratio);
-		canvas.height = Math.floor(Math.max(canvas.offsetHeight, 1) * ratio);
-		const context = canvas.getContext('2d');
-		context?.setTransform?.(1, 0, 0, 1, 0, 0);
-		context?.scale?.(ratio, ratio);
+	/** The pointer in page units on the page layer it is over. */
+	function layerPoint(event: FieldPointerEvent, rotation: number): PagePoint | null {
+		const layer = event.currentTarget.closest<HTMLElement>('.es-page-layer');
+		if (!layer) return null;
+		return clientToPagePoint(
+			{ x: event.clientX, y: event.clientY },
+			layer.getBoundingClientRect(),
+			{ width: layer.offsetWidth, height: layer.offsetHeight },
+			rotation
+		);
 	}
 
-	// Browser-only: signature_pad and the PDF engine load on the client.
-	onMount(() => {
-		let cancelled = false;
-		let handleStroke: (() => void) | null = null;
-		let resizeObserver: ResizeObserver | null = null;
+	function releasePointer(event: FieldPointerEvent): void {
+		if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+			event.currentTarget.releasePointerCapture(event.pointerId);
+		}
+	}
 
-		(async () => {
-			const [{ default: SignaturePad }, { createPdfEngine }] = await Promise.all([
-				import('signature_pad'),
-				import('../../engines/pdf/index.js')
-			]);
-			if (cancelled) return;
-			const created = createPdfEngine();
-			engine = created;
-			const canvas = padCanvas;
-			if (canvas && canvas.getContext('2d')) {
-				const instance = new SignaturePad(canvas, { penColor, backgroundColor });
-				syncPadSize(canvas);
-				handleStroke = () => {
-					const drawn = !instance.isEmpty();
-					if (drawn !== hasSignature) {
-						hasSignature = drawn;
-						onSignatureChange?.(drawn);
-					}
-				};
-				instance.addEventListener('endStroke', handleStroke);
-				// signature_pad's resize pattern: resize the backing store, then
-				// replay the stroke data so the drawing survives layout changes.
-				if (typeof ResizeObserver !== 'undefined') {
-					resizeObserver = new ResizeObserver(() => {
-						const strokes = instance.toData();
-						syncPadSize(canvas);
-						instance.fromData(strokes);
-					});
-					resizeObserver.observe(canvas);
-				}
-				pad = instance;
-				padReady = true;
-			}
-		})();
-
-		return () => {
-			cancelled = true;
-			resizeObserver?.disconnect();
-			if (pad && handleStroke) {
-				pad.removeEventListener('endStroke', handleStroke);
-				pad.off();
-			}
-			handleStroke = null;
-			pad = null;
-			padReady = false;
-			const created = engine;
-			engine = null;
-			void created?.destroy();
+	function startMove(event: FieldPointerEvent, field: SignatureField, rotation: number): void {
+		suppressClick = false;
+		if (!editable || isDrawing || event.button !== 0 || !canSignField(field, activeSignerId)) return;
+		selectedFieldId = field.id;
+		const point = layerPoint(event, rotation);
+		if (!point) return;
+		event.currentTarget.setPointerCapture?.(event.pointerId);
+		press = {
+			id: field.id,
+			pointerId: event.pointerId,
+			clientX: event.clientX,
+			clientY: event.clientY,
+			offset: { x: point.x - field.bbox.x, y: point.y - field.bbox.y },
+			moved: false
 		};
-	});
+	}
 
-	// Client-only: $effect never runs on the server.
-	$effect(() => {
-		const source = pdfUrl;
-		const eng = engine;
-		if (!eng) return;
-		loadGeneration += 1;
-		if (!source) {
-			status = 'empty';
-			numPages = 0;
-			originalBytes = null;
-			signedBytes = null;
+	function continueMove(event: FieldPointerEvent, field: SignatureField, rotation: number): void {
+		if (!press || press.pointerId !== event.pointerId || press.id !== field.id) return;
+		const travel = Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY);
+		if (!press.moved && travel < DRAG_THRESHOLD) return;
+		press.moved = true;
+		const point = layerPoint(event, rotation);
+		if (point) dragBox = { id: field.id, bbox: moveBoundingBox(field.bbox, point, press.offset) };
+	}
+
+	function endMove(event: FieldPointerEvent, field: SignatureField, cancelled = false): void {
+		if (!press || press.pointerId !== event.pointerId) return;
+		releasePointer(event);
+		const moved = press.moved;
+		press = null;
+		const box = dragBox;
+		dragBox = null;
+		if (!moved || cancelled) return;
+		// The click that ends a drag must not open the signature dialog.
+		suppressClick = true;
+		if (box?.id === field.id) commit(setFieldBounds(fields, field.id, box.bbox));
+	}
+
+	function handleFieldClick(field: SignatureField): void {
+		if (suppressClick) {
+			suppressClick = false;
 			return;
 		}
-		let cancelled = false;
-		status = 'loading';
-		loadError = '';
-		placeError = '';
-		signedBytes = null;
-		fetch(source)
-			.then(async (response) => {
-				if (!response.ok) {
-					throw new Error(`Unable to load the PDF (status ${response.status}).`);
-				}
-				return new Uint8Array(await response.arrayBuffer());
-			})
-			.then(async (bytes) => {
-				if (cancelled) return;
-				originalBytes = bytes;
-				const count = await eng.load(new Uint8Array(bytes));
-				if (cancelled) return;
-				numPages = count;
-				activePage = clampPage(activePage, count);
-				status = 'ready';
-				onDocumentLoadSuccess?.(count);
-				// Let the preview canvas mount before rendering into it.
-				await tick();
-				if (cancelled) return;
-				await renderPreview();
-			})
-			.catch((failure: unknown) => {
-				if (cancelled) return;
-				numPages = 0;
-				originalBytes = null;
-				status = 'error';
-				loadError =
-					failure instanceof Error ? failure.message : 'Unable to load the PDF preview.';
-			});
-		return () => {
-			cancelled = true;
-		};
-	});
-
-	// Only the latest render may report an error: a newer render on the same
-	// canvas cancels the older one, and PDF.js rejects it with
-	// RenderingCancelledException.
-	let renderGeneration = 0;
-	// load() drops the open document at once, so renders wait for a reload in
-	// progress (the signed PDF after Place signature) instead of failing.
-	let reloading: Promise<unknown> = Promise.resolve();
-
-	async function renderPreview(): Promise<void> {
-		const eng = engine;
-		const canvas = previewCanvas;
-		if (!eng || !canvas || status !== 'ready' || numPages === 0) return;
-		const generation = ++renderGeneration;
-		try {
-			await reloading;
-			if (generation !== renderGeneration || engine !== eng) return;
-			const size = await eng.renderPage(activePage, canvas, { scale: 1 });
-			if (generation === renderGeneration && size) pageSize = { width: size.width, height: size.height };
-		} catch (failure: unknown) {
-			if (generation !== renderGeneration) return;
-			if (failure instanceof Error && failure.name === 'RenderingCancelledException') return;
-			status = 'error';
-			loadError =
-				failure instanceof Error ? failure.message : 'Unable to render the PDF preview.';
-		}
+		openSign(field);
 	}
 
-	function goToPage(next: number): void {
-		if (numPages === 0) return;
-		const clamped = clampPage(next, numPages);
-		if (clamped === 0 || clamped === activePage) return;
-		activePage = clamped;
-		onPageChange?.(clamped);
-		void renderPreview();
+	function nudgeField(event: KeyboardEvent, field: SignatureField): void {
+		const step = NUDGE_KEYS[event.key];
+		if (!editable || isDrawing || !step) return;
+		event.preventDefault();
+		const distance = event.shiftKey ? 10 : 1;
+		commit(
+			setFieldBounds(fields, field.id, nudgeBoundingBox(field.bbox, step[0] * distance, step[1] * distance))
+		);
 	}
 
-	function clearSignature(): void {
-		pad?.clear();
-		if (hasSignature) {
-			hasSignature = false;
-			onSignatureChange?.(false);
-		}
+	function stopDrawing(): void {
+		isDrawing = false;
+		drawStart = null;
+		draft = null;
 	}
 
-	async function placeSignature(): Promise<void> {
-		const instance = pad;
-		const bytes = originalBytes;
-		const eng = engine;
-		if (!instance || !bytes || !eng || placing) return;
-		if (instance.isEmpty()) {
-			hasSignature = false;
-			onSignatureChange?.(false);
+	function startDraw(event: FieldPointerEvent, page: number, rotation: number): void {
+		if (event.button !== 0) return;
+		const point = layerPoint(event, rotation);
+		if (!point) return;
+		event.currentTarget.setPointerCapture?.(event.pointerId);
+		drawStart = point;
+		draft = { page, bbox: normalizeBoundingBox(point, point) };
+	}
+
+	function continueDraw(event: FieldPointerEvent, page: number, rotation: number): void {
+		if (!drawStart || draft?.page !== page) return;
+		const point = layerPoint(event, rotation);
+		if (point) draft = { page, bbox: normalizeBoundingBox(drawStart, point) };
+	}
+
+	// Like upstream, releasing the pointer places the box and leaves Draw mode.
+	function endDraw(event: FieldPointerEvent, page: number, rotation: number): void {
+		if (!drawStart || draft?.page !== page) return;
+		releasePointer(event);
+		const point = layerPoint(event, rotation);
+		const bbox = point ? normalizeBoundingBox(drawStart, point) : draft.bbox;
+		const target = selectedField;
+		stopDrawing();
+		if (target) commit(setFieldBounds(fields, target.id, bbox, page));
+	}
+
+	// Drawn fields open the dialog; a date field fills in today's date at once.
+	// Another signer's field stays locked while acting as a signer.
+	function openSign(field: SignatureField): void {
+		if (!canSignField(field, activeSignerId)) return;
+		if (!isDrawnField(field)) {
+			commit(applyFieldDate(fields, field.id, { formatDate }));
 			return;
 		}
-		placing = true;
-		placeError = '';
-		const generation = loadGeneration;
-		try {
-			const pngBytes = dataUrlToBytes(instance.toDataURL('image/png'));
-			const placement = resolvePlacement({
-				page: activePage,
-				x: placeX,
-				y: placeY,
-				width: placeWidth,
-				height: placeHeight,
-				scale,
-				pageCount: numPages
-			});
-			// Stamp onto the original bytes so re-placing replaces the stamp.
-			const stamped = await embedSignaturePng(bytes, pngBytes, placement);
-			// The document changed mid-placement: drop the stamp for the old file.
-			if (generation !== loadGeneration) return;
-			signedBytes = stamped;
-			const loading = eng.load(new Uint8Array(stamped));
-			reloading = loading.catch(() => undefined);
-			const count = await loading;
-			if (generation !== loadGeneration) return;
-			numPages = count;
-			// Re-render whatever page is current now; paging may have moved it.
-			await renderPreview();
-		} catch (failure: unknown) {
-			if (generation !== loadGeneration) return;
-			placeError =
-				failure instanceof Error ? failure.message : 'Unable to place the signature.';
-		} finally {
-			placing = false;
+		dialogFieldId = field.id;
+		dialogOpen = true;
+	}
+
+	function confirmSignature(imageDataUrl: string): void {
+		if (dialogFieldId) {
+			commit(applyFieldSignature(fields, dialogFieldId, imageDataUrl, { formatDate }));
 		}
 	}
 
-	function downloadSigned(): void {
-		const stamped = signedBytes;
-		if (!stamped) return;
-		const name = getSignedDownloadFileName(fileName, pdfUrl ?? '');
-		const bytes = new Uint8Array(stamped);
-		const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+	/** Accessible name of a field overlay: what clicking it does, or whose it is when locked. */
+	function overlayLabel(field: SignatureField, signed: boolean): string {
+		if (!canSignField(field, activeSignerId)) {
+			return `${field.label}, assigned to ${getSigner(signers, field.signerId)?.name ?? field.signerId}`;
+		}
+		if (!isDrawnField(field)) {
+			return signed ? `Update ${field.label} to today` : `Add today's date to ${field.label}`;
+		}
+		return `${signed ? 'Edit' : 'Sign'} ${field.label}`;
+	}
+
+	function clearField(field: SignatureField): void {
+		commit(clearFieldValue(fields, field.id));
+	}
+
+	function saveBlob(bytes: Uint8Array, name: string): void {
+		const blob = new Blob([new Uint8Array(bytes).buffer as ArrayBuffer], { type: 'application/pdf' });
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
@@ -371,182 +404,259 @@
 		anchor.click();
 		anchor.remove();
 		URL.revokeObjectURL(url);
-		onSignedDownload?.(name);
+	}
+
+	// Like upstream's downloadSignedPdf: fetch the source, stamp, and download.
+	async function handleDownload(): Promise<void> {
+		const source = pdfUrl;
+		if (!source || !canExport || isDownloading) return;
+		isDownloading = true;
+		exportError = '';
+		try {
+			const response = await fetch(source);
+			if (!response.ok) throw new Error(`Unable to load the PDF (status ${response.status}).`);
+			const bytes = new Uint8Array(await response.arrayBuffer());
+			const stamped = await stampSignedFields(bytes, fields);
+			const name = getSignedDownloadFileName(fileName, source);
+			saveBlob(stamped, name);
+			onSignedDownload?.(name);
+		} catch (failure: unknown) {
+			exportError =
+				failure instanceof Error ? failure.message : 'Unable to export the signed PDF.';
+		} finally {
+			isDownloading = false;
+		}
+	}
+
+	function setRightSize(size: number): void {
+		rightSize = Math.round(Math.min(Math.max(size, RIGHT_MIN), RIGHT_MAX) * 10) / 10;
+		try {
+			localStorage.setItem(AUTO_SAVE_ID, String(rightSize));
+		} catch {
+			// Storage can be blocked; the size still applies for this session.
+		}
+	}
+
+	// The handle sits inside the split, so its parent is the shell to measure.
+	function handleResizeMove(event: PointerEvent & { currentTarget: HTMLElement }): void {
+		const shell = event.currentTarget.parentElement;
+		if (!resizing || !shell) return;
+		const rect = shell.getBoundingClientRect();
+		if (rect.width) setRightSize(((rect.right - event.clientX) / rect.width) * 100);
+	}
+
+	function handleResizeKeydown(event: KeyboardEvent): void {
+		const next: Record<string, number> = {
+			ArrowLeft: rightSize + 2,
+			ArrowRight: rightSize - 2,
+			Home: RIGHT_MIN,
+			End: RIGHT_MAX
+		};
+		if (!(event.key in next)) return;
+		event.preventDefault();
+		setRightSize(next[event.key]);
 	}
 </script>
 
+<svelte:window
+	onkeydown={(event) => {
+		if (isDrawing && event.key === 'Escape') stopDrawing();
+	}}
+/>
+
 <div
-	class={['e-signature', isDark && 'dark', classProp, className].filter(Boolean).join(' ')}
+	class={['e-signature', isDark && 'dark', classProp, className]}
 	data-dark={String(isDark)}
 	data-pdf-ready={String(pdfReady)}
-	data-signed={String(signedBytes !== null)}
+	data-document-status={documentStatus}
 	data-testid="e-signature"
 >
-	<div class="es-toolbar">
-		<span class="es-title">E-Signature</span>
-	</div>
-
-	<div class="es-panels">
-		<!-- Groups, not landmarks: upstream's block has no labelled landmarks, and
-			several instances on one page must not repeat them. -->
-		<div role="group" aria-label="Draw your signature" class="es-panel">
-			<canvas
-				bind:this={padCanvas}
-				class="es-pad"
-				data-pad-ready={String(padReady)}
-				data-testid="e-signature-pad"
-			></canvas>
-			<p class="es-status" data-testid="e-signature-status">
-				{hasSignature ? 'Signature ready' : 'Draw your signature above'}
-			</p>
-			<div class="es-row">
-				<button
-					type="button"
-					class="es-button"
-					disabled={!hasSignature}
-					onclick={clearSignature}
+	<div class="es-shell" style={`--es-right: ${rightSize}%;`}>
+		<div class="es-left" data-testid="e-signature-viewer-pane">
+			{#if pdfUrl}
+				<PdfViewer
+					src={pdfUrl}
+					defaultZoom={defaultViewerZoom}
+					showDownload={false}
+					showUpload={false}
+					{height}
+					{isDark}
+					{onIsDarkChange}
+					onDocumentLoadSuccess={(count) => {
+						loadedUrl = pdfUrl ?? null;
+						onDocumentLoadSuccess?.(count);
+					}}
+					onActivePageChange={(page) => onPageChange?.(page)}
 				>
-					Clear signature
-				</button>
-			</div>
-		</div>
-
-		<div role="group" aria-label="Place the signature on the PDF" class="es-panel">
-			{#if status === 'loading'}
-				<div class="es-state" role="status">Loading PDF…</div>
-			{:else if status === 'error'}
-				<div class="es-state es-error" role="alert">
-					{loadError || 'Unable to load the PDF preview.'}
-				</div>
-			{:else if !pdfUrl}
-				<div class="es-state">
-					<p class="es-state-title">Choose a PDF to sign</p>
-					<p class="es-state-hint">
-						Pass a PDF URL with the <code>file</code> prop.
-					</p>
-				</div>
+					{#snippet toolbarActions()}
+						{#if editable}
+							<button
+								type="button"
+								class="es-toolbar-button"
+								aria-pressed={isDrawing}
+								title={selectedField ? `Draw a new box for ${selectedField.label}` : undefined}
+								disabled={!selectedField}
+								onclick={() => (isDrawing ? stopDrawing() : (isDrawing = true))}
+							>
+								<SignatureIcon name="square-dashed" />
+								Draw
+							</button>
+						{/if}
+						{#if showDownload}
+							<button
+								type="button"
+								class="es-toolbar-button"
+								aria-label="Download signed PDF"
+								disabled={!canExport || isDownloading}
+								onclick={() => void handleDownload()}
+							>
+								<SignatureIcon name="download" />
+								Download
+							</button>
+						{/if}
+					{/snippet}
+					{#snippet pageOverlay(overlay)}
+						<div class="es-page-layer" data-layer-page={overlay.pageNumber}>
+						{#each fields.filter((field) => field.page === overlay.pageNumber) as field (field.id)}
+							{@const status = getFieldStatus(field)}
+							{@const type = getFieldType(field)}
+							{@const dragging = dragBox?.id === field.id}
+							<button
+								type="button"
+								class={[
+									'es-field',
+									status === 'signed' && 'es-field-signed',
+									editable && 'es-field-editable',
+									dragging && 'es-field-dragging'
+								]}
+								style={bboxToStyle(dragging && dragBox ? dragBox.bbox : field.bbox)}
+								style:--es-field-color={getSignerColor(signers, field.signerId)}
+								disabled={!canSignField(field, activeSignerId)}
+								data-testid="e-signature-field"
+								data-field-id={field.id}
+								data-field-type={type}
+								data-signer-id={field.signerId}
+								data-status={status}
+								data-selected={editable && selectedField?.id === field.id ? 'true' : undefined}
+								aria-label={overlayLabel(field, status === 'signed')}
+								onpointerdown={(event) => startMove(event, field, overlay.rotation)}
+								onpointermove={(event) => continueMove(event, field, overlay.rotation)}
+								onpointerup={(event) => endMove(event, field)}
+								onpointercancel={(event) => endMove(event, field, true)}
+								onkeydown={(event) => nudgeField(event, field)}
+								onfocus={() => (selectedFieldId = field.id)}
+								onclick={() => handleFieldClick(field)}
+							>
+								{#if type === 'date' && status === 'signed'}
+									<span class="es-field-text">{field.value}</span>
+								{:else if type !== 'date' && field.imageDataUrl}
+									<img src={field.imageDataUrl} alt="" class="es-field-image" draggable="false" />
+								{:else}
+									<span class="es-field-placeholder">
+										<SignatureIcon
+											name={type === 'date' ? 'calendar' : type === 'initials' ? 'type' : 'pen'}
+											size={14}
+										/>
+										{getFieldTypeLabel(type)}
+									</span>
+								{/if}
+							</button>
+						{/each}
+						{#if isDrawing}
+							<!-- Pointer-only, as upstream; the arrow keys move a focused field instead. -->
+							<div
+								class="es-draw-layer"
+								data-testid="e-signature-draw-layer"
+								role="presentation"
+								onpointerdown={(event) => startDraw(event, overlay.pageNumber, overlay.rotation)}
+								onpointermove={(event) => continueDraw(event, overlay.pageNumber, overlay.rotation)}
+								onpointerup={(event) => endDraw(event, overlay.pageNumber, overlay.rotation)}
+								onpointercancel={stopDrawing}
+							></div>
+						{/if}
+						{#if draft?.page === overlay.pageNumber}
+							<div class="es-draft" data-testid="e-signature-draft" style={bboxToStyle(draft.bbox)}></div>
+						{/if}
+						</div>
+					{/snippet}
+				</PdfViewer>
 			{:else}
-				<div class="es-row">
-					<button
-						type="button"
-						class="es-button"
-						aria-label="Previous page"
-						disabled={activePage <= 1}
-						onclick={() => goToPage(activePage - 1)}
-					>
-						&#8249;
-					</button>
-					<span class="es-indicator" data-testid="e-signature-page-indicator">
-						Page {activePage} of {numPages}
-					</span>
-					<button
-						type="button"
-						class="es-button"
-						aria-label="Next page"
-						disabled={activePage >= numPages}
-						onclick={() => goToPage(activePage + 1)}
-					>
-						&#8250;
-					</button>
-				</div>
-				<canvas
-					bind:this={previewCanvas}
-					class="es-preview"
-					data-testid="e-signature-preview"
-				></canvas>
-				<div class="es-grid">
-					<label class="es-field">
-						Position X (pt)
-						<input
-							type="number"
-							min="0"
-							step="1"
-							value={shown(placeX)}
-							oninput={(event) => (positionX = typed(event.currentTarget))}
-						/>
-					</label>
-					<label class="es-field">
-						Position Y (pt)
-						<input
-							type="number"
-							min="0"
-							step="1"
-							value={shown(placeY)}
-							oninput={(event) => (positionY = typed(event.currentTarget))}
-						/>
-					</label>
-					<label class="es-field">
-						Width (pt)
-						<input
-							type="number"
-							min="1"
-							step="1"
-							value={shown(placeWidth)}
-							oninput={(event) => (signatureWidth = typed(event.currentTarget))}
-						/>
-					</label>
-					<label class="es-field">
-						Height (pt)
-						<input
-							type="number"
-							min="1"
-							step="1"
-							value={shown(placeHeight)}
-							oninput={(event) => (signatureHeight = typed(event.currentTarget))}
-						/>
-					</label>
-				</div>
-				<label class="es-field es-scale">
-					Scale
-					<input
-						type="range"
-						min={MIN_SCALE}
-						max={MAX_SCALE}
-						step="0.05"
-						bind:value={scale}
-					/>
-					<span class="es-indicator" data-testid="e-signature-scale-label">
-						{Math.round(scale * 100)}%
-					</span>
-				</label>
-				{#if placeError}
-					<div class="es-state es-error" role="alert">{placeError}</div>
-				{/if}
-				<div class="es-row">
-					<button
-						type="button"
-						class="es-button es-primary"
-						disabled={!canPlace}
-						onclick={() => void placeSignature()}
-					>
-						{placing ? 'Placing…' : 'Place signature'}
-					</button>
-					{#if showDownload}
-						<button
-							type="button"
-							class="es-button"
-							disabled={!canDownload}
-							onclick={downloadSigned}
-						>
-							Download signed PDF
-						</button>
-					{/if}
+				<div class="es-empty">
+					<p class="es-empty-title">Choose a PDF to sign</p>
+					<p class="es-empty-hint">Pass a PDF URL with the <code>file</code> prop.</p>
 				</div>
 			{/if}
 		</div>
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+		<div
+			class="es-handle"
+			role="separator"
+			tabindex="0"
+			aria-label="Resize signature fields panel"
+			aria-orientation="vertical"
+			aria-valuenow={rightSize}
+			aria-valuemin={RIGHT_MIN}
+			aria-valuemax={RIGHT_MAX}
+			onpointerdown={(event) => {
+				resizing = true;
+				event.currentTarget.setPointerCapture?.(event.pointerId);
+			}}
+			onpointermove={handleResizeMove}
+			onpointerup={() => (resizing = false)}
+			onpointercancel={() => (resizing = false)}
+			onkeydown={handleResizeKeydown}
+		>
+			<span class="es-grip" aria-hidden="true"></span>
+		</div>
+		<div class="es-right">
+			<SignatureFieldsPanel
+				class="es-panel"
+				{fields}
+				{signers}
+				{activeSignerId}
+				onActiveSignerChange={setActiveSigner}
+				{canExport}
+				{isDownloading}
+				{exportError}
+				onSign={openSign}
+				onClear={clearField}
+				onDownload={() => void handleDownload()}
+			/>
+		</div>
 	</div>
+
+	<SignatureDialog
+		bind:open={dialogOpen}
+		fieldBbox={dialogField?.bbox ?? INITIAL_FIELD.bbox}
+		initialValue={dialogField?.imageDataUrl}
+		{...dialogField && getFieldType(dialogField) === 'initials'
+			? {
+					title: 'Add initials',
+					description: 'Draw your initials to place them into the selected PDF field.'
+				}
+			: {}}
+		{penColor}
+		{backgroundColor}
+		{isDark}
+		onConfirm={confirmSignature}
+	/>
 </div>
 
 <style>
 	.e-signature {
 		--es-bg: #ffffff;
 		--es-fg: #171717;
-		--es-muted: #525252;
+		--es-muted: #737373;
+		--es-muted-bg: #f5f5f5;
 		--es-border: #e5e5e5;
-		--es-canvas-bg: #f5f5f5;
-		--es-accent: #2563eb;
-		display: flex;
-		flex-direction: column;
+		--es-primary: #171717;
+		--es-primary-fg: #fafafa;
+		--es-field-accent: #2563eb;
+		--es-field-text: #1d4ed8;
+		--es-signed: #059669;
+		--es-progress: #b45309;
+		--es-error: #dc2626;
+		container-type: inline-size;
 		width: 100%;
 		overflow: hidden;
 		background: var(--es-bg);
@@ -565,170 +675,278 @@
 		--es-bg: #0a0a0a;
 		--es-fg: #e5e5e5;
 		--es-muted: #a3a3a3;
-		--es-border: #262626;
-		--es-canvas-bg: #171717;
-		--es-accent: #60a5fa;
+		--es-muted-bg: #262626;
+		--es-border: rgb(255 255 255 / 0.1);
+		--es-primary: #e5e5e5;
+		--es-primary-fg: #171717;
+		--es-field-accent: #93c5fd;
+		--es-field-text: #93c5fd;
+		--es-signed: #6ee7b7;
+		--es-progress: #fcd34d;
+		--es-error: #f87171;
 	}
 
-	.es-toolbar {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-		padding: 0.5rem 0.75rem;
-		border-bottom: 1px solid var(--es-border);
-	}
-
-	.es-title {
-		font-weight: 600;
-	}
-
-	.es-panels {
+	.es-shell {
+		position: relative;
 		display: grid;
-		gap: 1rem;
-		padding: 0.75rem;
-		grid-template-columns: 1fr;
+		grid-template-columns: minmax(0, 1fr) 1px var(--es-right);
+		min-height: 420px;
+		overflow: hidden;
 	}
 
-	@media (min-width: 900px) {
-		.es-panels {
-			grid-template-columns: 1fr 1fr;
+	.es-left {
+		min-width: 0;
+		overflow: hidden;
+	}
+
+	/* The viewer sits inside the block's border. */
+	.es-left :global(.pdf-viewer) {
+		border: 0;
+		border-radius: 0;
+	}
+
+	.es-handle {
+		position: relative;
+		z-index: 10;
+		background: var(--es-border);
+		cursor: col-resize;
+		touch-action: none;
+		outline: none;
+	}
+
+	/* Wider invisible hit area around the 1px line. */
+	.es-handle::before {
+		content: '';
+		position: absolute;
+		inset: 0 -4px;
+	}
+
+	.es-handle:focus-visible {
+		box-shadow: 0 0 0 2px rgb(59 130 246 / 0.5);
+	}
+
+	.es-grip {
+		position: absolute;
+		top: 50%;
+		left: 50%;
+		width: 12px;
+		height: 16px;
+		transform: translate(-50%, -50%);
+		border: 1px solid var(--es-border);
+		border-radius: 3px;
+		background: var(--es-border);
+	}
+
+	.es-right {
+		position: relative;
+		min-width: 0;
+		background: var(--es-bg);
+	}
+
+	.es-right :global(.es-panel) {
+		position: absolute;
+		inset: 0;
+	}
+
+	@container (max-width: 899px) {
+		.es-shell {
+			grid-template-columns: minmax(0, 1fr);
+		}
+
+		.es-handle {
+			display: none;
+		}
+
+		.es-right {
+			border-top: 1px solid var(--es-border);
+		}
+
+		.es-right :global(.es-panel) {
+			position: static;
 		}
 	}
 
-	.es-panel {
-		display: flex;
-		flex-direction: column;
-		gap: 0.5rem;
-		min-width: 0;
-	}
-
-	.es-pad,
-	.es-preview {
-		width: 100%;
-		border: 1px solid var(--es-border);
-		border-radius: 0.5rem;
-		background: var(--es-canvas-bg);
-		touch-action: none;
-	}
-
-	/* Upstream keeps the signature pad white in both themes. */
-	.es-pad {
-		height: 200px;
-		cursor: crosshair;
-		background: #ffffff;
-	}
-
-	.es-status {
-		margin: 0;
-		color: var(--es-muted);
-		font-size: 12px;
-	}
-
-	.es-row {
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-	}
-
-	.es-grid {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 0.5rem;
-	}
-
-	.es-field {
+	.es-empty {
 		display: grid;
 		gap: 0.25rem;
-		min-width: 0;
-		font-size: 12px;
+		place-content: center;
+		min-height: 420px;
+		padding: 2rem 1rem;
+		text-align: center;
 		color: var(--es-muted);
 	}
 
-	.es-field input[type='number'] {
-		box-sizing: border-box;
-		width: 100%;
-		min-width: 0;
-		padding: 0.375rem 0.5rem;
-		border: 1px solid var(--es-border);
-		border-radius: 0.375rem;
-		background: transparent;
-		color: var(--es-fg);
-		font: inherit;
-	}
-
-	.es-scale {
-		grid-template-columns: auto minmax(0, 1fr) auto;
-		align-items: center;
-	}
-
-	.es-scale input[type='range'] {
-		width: 100%;
-		min-width: 0;
+	.es-empty-title {
 		margin: 0;
+		font-weight: 600;
+		color: var(--es-fg);
 	}
 
-	.es-button {
+	.es-empty-hint {
+		margin: 0;
+		font-size: 12px;
+	}
+
+	.es-toolbar-button {
+		display: inline-flex;
 		flex: none;
-		max-width: 100%;
+		align-items: center;
+		gap: 0.375rem;
 		padding: 0.375rem 0.625rem;
 		border: 1px solid var(--es-border);
 		border-radius: 0.375rem;
 		background: transparent;
 		color: var(--es-fg);
 		font: inherit;
-		cursor: pointer;
 		line-height: 1.25;
+		cursor: pointer;
 	}
 
-	.es-button:disabled {
+	.es-toolbar-button:disabled {
 		opacity: 0.45;
 		cursor: default;
 	}
 
-	.es-primary {
-		background: var(--es-accent);
-		border-color: var(--es-accent);
-		color: #ffffff;
+	/* Field overlays: upstream's SignatureFieldOverlay. The overlay layer ignores
+		pointers, so each field opts back in. */
+	.es-toolbar-button[aria-pressed='true'] {
+		border-color: var(--es-primary);
+		background: var(--es-primary);
+		color: var(--es-primary-fg);
 	}
 
-	.e-signature.dark .es-primary {
-		color: #0a0a0a;
+	/* Fills the viewer's overlay layer for one page; only fields take pointers. */
+	.es-page-layer {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
 	}
 
-	.es-indicator {
+	/* --es-field-color is the field's signer color; unassigned fields keep upstream's blue. */
+	.es-field {
+		--es-field-tint: var(--es-field-color, #3b82f6);
+		position: absolute;
+		z-index: 20;
+		box-sizing: border-box;
+		display: block;
+		margin: 0;
+		padding: 0;
+		overflow: hidden;
+		border: 1px solid color-mix(in srgb, var(--es-field-tint) 70%, transparent);
+		border-radius: 3px;
+		background: color-mix(in srgb, var(--es-field-tint) 10%, transparent);
+		color: var(--es-field-color, var(--es-field-text));
+		font: inherit;
+		pointer-events: auto;
+		cursor: pointer;
+		transition: background-color 150ms;
+		container-type: size;
+	}
+
+	.es-field:hover {
+		background: color-mix(in srgb, var(--es-field-tint) 15%, transparent);
+	}
+
+	.es-field-signed {
+		background: transparent;
+	}
+
+	.es-field-signed:hover {
+		background: color-mix(in srgb, var(--es-field-tint) 5%, transparent);
+	}
+
+	/* Another signer's field while acting as a signer. */
+	.es-field:disabled {
+		cursor: not-allowed;
+	}
+
+	.es-field:disabled:not(.es-field-signed) {
+		opacity: 0.5;
+	}
+
+	.es-field:disabled:hover {
+		background: color-mix(in srgb, var(--es-field-tint) 10%, transparent);
+	}
+
+	.es-field-signed:disabled:hover {
+		background: transparent;
+	}
+
+	.es-field-editable {
+		cursor: move;
+		touch-action: none;
+		user-select: none;
+	}
+
+	.es-field-editable[data-selected='true'] {
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--es-field-tint) 35%, transparent);
+	}
+
+	.es-field-dragging {
+		z-index: 30;
+		opacity: 0.85;
+	}
+
+	/* Draw mode: drag anywhere on a page to place the selected field (upstream). */
+	.es-draw-layer {
+		position: absolute;
+		inset: 0;
+		z-index: 40;
+		cursor: crosshair;
+		touch-action: none;
+		pointer-events: auto;
+	}
+
+	.es-draft {
+		position: absolute;
+		z-index: 50;
+		box-sizing: border-box;
+		border: 1px dashed rgb(59 130 246 / 0.7);
+		border-radius: 3px;
+		background: rgb(59 130 246 / 0.1);
+		pointer-events: none;
+	}
+
+	.es-field:focus-visible {
+		outline: 2px solid rgb(59 130 246 / 0.6);
+		outline-offset: 1px;
+	}
+
+	.es-field-image {
+		display: block;
+		width: 100%;
+		height: 100%;
+		object-fit: fill;
+		pointer-events: none;
+	}
+
+	/* A filled date scales with the field, like the stamped text (60% of its height). */
+	.es-field-text {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		height: 100%;
+		box-sizing: border-box;
+		padding: 0 4%;
+		overflow: hidden;
+		color: #000000;
+		font-family: Helvetica, Arial, sans-serif;
+		font-size: 60cqh;
+		line-height: 1;
 		white-space: nowrap;
-		color: var(--es-muted);
-		font-size: 12px;
-		padding: 0 0.25rem;
 	}
 
-	.es-state {
-		display: grid;
-		gap: 0.25rem;
-		place-items: center;
-		text-align: center;
-		padding: 2rem 1rem;
-		color: var(--es-muted);
-	}
-
-	.es-state-title {
-		margin: 0;
-		font-weight: 600;
-		color: var(--es-fg);
-	}
-
-	.es-state-hint {
-		margin: 0;
-		font-size: 12px;
-	}
-
-	.es-error {
-		color: #dc2626;
-	}
-
-	.e-signature.dark .es-error {
-		color: #f87171;
+	.es-field-placeholder {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.375rem;
+		width: 100%;
+		height: 100%;
+		box-sizing: border-box;
+		padding: 0 0.5rem;
+		font-size: 11px;
+		font-weight: 500;
+		white-space: nowrap;
 	}
 </style>

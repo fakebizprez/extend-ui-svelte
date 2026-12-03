@@ -5,7 +5,52 @@
 // measured in PDF points (1/72 inch). pdf-lib is isomorphic, so this module
 // is safe to import during SSR; the canvas-based signature_pad wrapper stays
 // in the component and loads on the client only.
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib';
+import {
+	fieldRectOnPage,
+	isDrawnField,
+	isFieldComplete,
+	type BoundingBox,
+	type SignatureField
+} from './fields.js';
+
+/** Date text height as a share of the field box height. */
+const DATE_TEXT_HEIGHT_RATIO = 0.6;
+
+/** Smallest date text size in points before the text overflows instead. */
+const MIN_DATE_FONT_SIZE = 4;
+
+/** Text the standard font can encode: the value, else the ISO signing date. */
+function encodableDate(font: PDFFont, field: SignatureField): string {
+	const text = (field.value ?? '').trim();
+	try {
+		font.encodeText(text);
+		return text;
+	} catch {
+		const iso = field.signedAt?.slice(0, 10) ?? '';
+		return iso || text.replace(/[^\x20-\x7e]/g, '?');
+	}
+}
+
+/**
+ * Write a date into its field box: Helvetica, black, left-aligned with a
+ * small inset, vertically centred, sized to 60% of the box height and
+ * shrunk to fit the box width.
+ */
+function drawDateText(page: PDFPage, font: PDFFont, rect: BoundingBox, text: string): void {
+	const inset = Math.min(4, rect.width * 0.05);
+	const unitWidth = font.widthOfTextAtSize(text, 1);
+	const fitWidth = unitWidth > 0 ? (rect.width - inset * 2) / unitWidth : Infinity;
+	const size = Math.max(MIN_DATE_FONT_SIZE, Math.min(rect.height * DATE_TEXT_HEIGHT_RATIO, fitWidth));
+	const textHeight = font.heightAtSize(size, { descender: false });
+	page.drawText(text, {
+		x: rect.x + inset,
+		y: rect.y + (rect.height - textHeight) / 2,
+		size,
+		font,
+		color: rgb(0, 0, 0)
+	});
+}
 
 // Defaults match upstream's INITIAL_FIELD bbox { x: 300, y: 504, width: 250,
 // height: 58 }, which is measured from the top-left of a 612x792 page.
@@ -149,6 +194,46 @@ export async function embedSignaturePng(
 		width: placement.width,
 		height: placement.height
 	});
+	return await doc.save();
+}
+
+/**
+ * Stamp every completed field onto its page and return the saved document
+ * bytes, like upstream's downloadSignedPdf but for any number of fields:
+ * each drawn signature or initials image fills its field box, scaled from
+ * the 612x792 reference page to the real page size, and each date is
+ * written as Helvetica text in its box. Incomplete fields are skipped. The
+ * input is never mutated, so stamping again from the original bytes starts
+ * clean.
+ */
+export async function stampSignedFields(
+	pdfBytes: Uint8Array,
+	fields: readonly SignatureField[]
+): Promise<Uint8Array> {
+	const doc = await PDFDocument.load(pdfBytes);
+	const pageCount = doc.getPageCount();
+	let font: PDFFont | null = null;
+	for (const field of fields) {
+		if (!isFieldComplete(field)) continue;
+		if (!Number.isInteger(field.page) || field.page < 1 || field.page > pageCount) {
+			throw new RangeError(
+				`stampSignedFields: field "${field.id}" is on page ${field.page}, outside 1..${pageCount}.`
+			);
+		}
+		const page = doc.getPage(field.page - 1);
+		const { width: pageWidth, height: pageHeight } = page.getSize();
+		const rect = fieldRectOnPage(field.bbox, pageWidth, pageHeight);
+		if (!isDrawnField(field)) {
+			font ??= await doc.embedFont(StandardFonts.Helvetica);
+			drawDateText(page, font, rect, encodableDate(font, field));
+		} else if (field.imageDataUrl) {
+			const bytes = dataUrlToBytes(field.imageDataUrl);
+			const image = /^data:image\/jpe?g/i.test(field.imageDataUrl.trim())
+				? await doc.embedJpg(bytes)
+				: await doc.embedPng(bytes);
+			page.drawImage(image, rect);
+		}
+	}
 	return await doc.save();
 }
 

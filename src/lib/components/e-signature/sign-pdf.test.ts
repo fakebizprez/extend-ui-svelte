@@ -1,7 +1,8 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Unit tests for the framework-free e-signature PDF helpers (node project).
 import { describe, expect, it } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
+import type { SignatureField } from './fields.js';
 import {
 	clampPage,
 	clampScale,
@@ -16,18 +17,108 @@ import {
 	getSignedDownloadFileName,
 	MAX_SCALE,
 	MIN_SCALE,
-	resolvePlacement
+	resolvePlacement,
+	stampSignedFields
 } from './sign-pdf.js';
 
 const ONE_PX_PNG_DATA_URL =
 	'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
-async function blankPdfBytes(pages = 1): Promise<Uint8Array> {
+async function blankPdfBytes(pages = 1, size: [number, number] = [612, 792]): Promise<Uint8Array> {
 	const doc = await PDFDocument.create();
 	for (let i = 0; i < pages; i += 1) {
-		doc.addPage([612, 792]);
+		doc.addPage(size);
 	}
 	return await doc.save();
+}
+
+/** Decoded content-stream text of one page (0-based). */
+function pageContent(doc: PDFDocument, index: number): string {
+	const contents = doc.getPage(index).node.Contents();
+	if (!contents) return '';
+	const streams =
+		contents instanceof PDFArray
+			? contents.asArray().map((ref) => doc.context.lookup(ref))
+			: [contents];
+	return streams
+		.map((stream) =>
+			stream instanceof PDFRawStream
+				? new TextDecoder().decode(decodePDFRawStream(stream).decode())
+				: ''
+		)
+		.join('\n');
+}
+
+/** Image XObject names in one page's resources (0-based). */
+function pageImageNames(doc: PDFDocument, index: number): string[] {
+	const xObjects = doc.getPage(index).node.Resources()?.lookupMaybe(PDFName.of('XObject'), PDFDict);
+	return (xObjects?.keys() ?? []).map(String).filter((name) => name.startsWith('/Image'));
+}
+
+type Matrix = [number, number, number, number, number, number];
+const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
+
+function multiply(m: Matrix, n: Matrix): Matrix {
+	// PDF `cm` pre-multiplies: CTM' = m x CTM.
+	return [
+		m[0] * n[0] + m[1] * n[2],
+		m[0] * n[1] + m[1] * n[3],
+		m[2] * n[0] + m[3] * n[2],
+		m[2] * n[1] + m[3] * n[3],
+		m[4] * n[0] + m[5] * n[2] + n[4],
+		m[4] * n[1] + m[5] * n[3] + n[5]
+	];
+}
+
+/** Every image drawn on a page, as the unit square mapped through the CTM. */
+function drawnImages(content: string): { name: string; x: number; y: number; width: number; height: number }[] {
+	const images = [];
+	const stack: Matrix[] = [];
+	let ctm = IDENTITY;
+	for (const line of content.split('\n')) {
+		const parts = line.trim().split(/\s+/);
+		const op = parts.at(-1);
+		if (op === 'q') stack.push(ctm);
+		else if (op === 'Q') ctm = stack.pop() ?? IDENTITY;
+		else if (op === 'cm') ctm = multiply(parts.slice(0, 6).map(Number) as Matrix, ctm);
+		else if (op === 'Do') {
+			images.push({ name: parts[0], x: ctm[4], y: ctm[5], width: ctm[0], height: ctm[3] });
+		}
+	}
+	return images;
+}
+
+/** Every text run drawn on a page: decoded hex string, font size, and text position. */
+function drawnText(content: string): { text: string; size: number; x: number; y: number }[] {
+	const runs = [];
+	let size = 0;
+	let x = 0;
+	let y = 0;
+	for (const line of content.split('\n')) {
+		const parts = line.trim().split(/\s+/);
+		const op = parts.at(-1);
+		if (op === 'Tf') size = Number(parts[1]);
+		else if (op === 'Tm') {
+			x = Number(parts[4]);
+			y = Number(parts[5]);
+		} else if (op === 'Tj') {
+			const hex = line.trim().match(/^<([0-9A-Fa-f]*)>/)?.[1] ?? '';
+			const text = (hex.match(/../g) ?? []).map((pair) => String.fromCharCode(parseInt(pair, 16))).join('');
+			runs.push({ text, size, x, y });
+		}
+	}
+	return runs;
+}
+
+function signatureField(overrides: Partial<SignatureField> = {}): SignatureField {
+	return {
+		id: 'signature-1',
+		label: 'Signature',
+		page: 1,
+		bbox: { x: 300, y: 504, width: 250, height: 58 },
+		imageDataUrl: ONE_PX_PNG_DATA_URL,
+		...overrides
+	};
 }
 
 describe('defaultPlacementForPage', () => {
@@ -148,6 +239,151 @@ describe('embedSignaturePng', () => {
 		await expect(
 			embedSignaturePng(pdfBytes, pngBytes, { page: 0, x: 72, y: 72, width: 150, height: 50 })
 		).rejects.toThrow(RangeError);
+	});
+});
+
+describe('stampSignedFields', () => {
+	it("stamps a signed field into upstream's bbox on a Letter page", async () => {
+		const pdfBytes = await blankPdfBytes(1);
+
+		const signed = await stampSignedFields(pdfBytes, [signatureField()]);
+
+		const doc = await PDFDocument.load(signed);
+		expect(pageImageNames(doc, 0)).toHaveLength(1);
+		const [image] = drawnImages(pageContent(doc, 0));
+		expect(image).toMatchObject({ x: 300, y: 230, width: 250, height: 58 });
+	});
+
+	it('stamps every signed field onto its own page and skips unsigned ones', async () => {
+		const pdfBytes = await blankPdfBytes(3);
+		const fields = [
+			signatureField({ id: 'a', page: 1, bbox: { x: 72, y: 72, width: 200, height: 50 } }),
+			signatureField({ id: 'b', page: 2, imageDataUrl: undefined }),
+			signatureField({ id: 'c', page: 3, bbox: { x: 100, y: 600, width: 150, height: 40 } }),
+			signatureField({ id: 'd', page: 3, bbox: { x: 350, y: 600, width: 150, height: 40 } })
+		];
+
+		const doc = await PDFDocument.load(await stampSignedFields(pdfBytes, fields));
+
+		expect(doc.getPageCount()).toBe(3);
+		expect(drawnImages(pageContent(doc, 0))).toEqual([
+			expect.objectContaining({ x: 72, y: 792 - 122, width: 200, height: 50 })
+		]);
+		expect(drawnImages(pageContent(doc, 1))).toEqual([]);
+		expect(pageImageNames(doc, 1)).toEqual([]);
+		const third = drawnImages(pageContent(doc, 2));
+		expect(third.map(({ x, y }) => [x, y])).toEqual([
+			[100, 152],
+			[350, 152]
+		]);
+	});
+
+	it('scales the reference bbox to an A4 page, like upstream downloadSignedPdf', async () => {
+		const pdfBytes = await blankPdfBytes(1, [595.28, 841.89]);
+
+		const doc = await PDFDocument.load(await stampSignedFields(pdfBytes, [signatureField()]));
+
+		const [image] = drawnImages(pageContent(doc, 0));
+		expect(image.x).toBeCloseTo(291.8, 1);
+		expect(image.y).toBeCloseTo(244.5, 1);
+		expect(image.width).toBeCloseTo(243.2, 1);
+		expect(image.height).toBeCloseTo(61.65, 1);
+	});
+
+	it('leaves the input bytes untouched and rejects fields outside the document', async () => {
+		const pdfBytes = await blankPdfBytes(1);
+		const copy = pdfBytes.slice();
+
+		await stampSignedFields(pdfBytes, [signatureField()]);
+		expect(pdfBytes).toEqual(copy);
+
+		await expect(stampSignedFields(pdfBytes, [signatureField({ page: 2 })])).rejects.toThrow(
+			RangeError
+		);
+	});
+});
+
+describe('stampSignedFields with initials and dates', () => {
+	it('stamps initials as an image in their box', async () => {
+		const doc = await PDFDocument.load(
+			await stampSignedFields(await blankPdfBytes(1), [
+				signatureField({ id: 'i', type: 'initials', bbox: { x: 500, y: 700, width: 60, height: 40 } })
+			])
+		);
+		expect(drawnImages(pageContent(doc, 0))).toEqual([
+			expect.objectContaining({ x: 500, y: 52, width: 60, height: 40 })
+		]);
+	});
+
+	it('writes a date as Helvetica text, left-aligned and vertically centred in its box', async () => {
+		const doc = await PDFDocument.load(
+			await stampSignedFields(await blankPdfBytes(2), [
+				signatureField({
+					id: 'd',
+					type: 'date',
+					page: 2,
+					imageDataUrl: undefined,
+					value: '12/3/2026',
+					bbox: { x: 100, y: 400, width: 120, height: 20 }
+				})
+			])
+		);
+
+		expect(drawnText(pageContent(doc, 0))).toEqual([]);
+		const runs = drawnText(pageContent(doc, 1));
+		expect(runs).toHaveLength(1);
+		const [run] = runs;
+		expect(run.text).toBe('12/3/2026');
+		// 60% of the box height, inside the box with a small inset.
+		expect(run.size).toBeCloseTo(12, 5);
+		expect(run.x).toBeGreaterThan(100);
+		expect(run.x).toBeLessThan(110);
+		const bottom = 792 - 420;
+		expect(run.y).toBeGreaterThan(bottom);
+		expect(run.y + run.size).toBeLessThan(bottom + 20 + 1);
+		expect(drawnImages(pageContent(doc, 1))).toEqual([]);
+		expect(pageContent(doc, 1)).toMatch(/\/Helvetica-\d+ 12 Tf/);
+	});
+
+	it('shrinks a long date to fit the box width', async () => {
+		const doc = await PDFDocument.load(
+			await stampSignedFields(await blankPdfBytes(1), [
+				signatureField({
+					type: 'date',
+					imageDataUrl: undefined,
+					value: 'Wednesday, December 3, 2026',
+					bbox: { x: 100, y: 400, width: 80, height: 40 }
+				})
+			])
+		);
+		const [run] = drawnText(pageContent(doc, 0));
+		expect(run.text).toBe('Wednesday, December 3, 2026');
+		expect(run.size).toBeLessThan(24);
+		expect(run.size).toBeGreaterThan(3);
+	});
+
+	it('falls back to the ISO signing date when the standard font cannot encode the text', async () => {
+		const doc = await PDFDocument.load(
+			await stampSignedFields(await blankPdfBytes(1), [
+				signatureField({
+					type: 'date',
+					imageDataUrl: undefined,
+					value: '٣/١٢/٢٠٢٦',
+					signedAt: '2026-12-03T10:00:00.000Z',
+					bbox: { x: 100, y: 400, width: 120, height: 20 }
+				})
+			])
+		);
+		expect(drawnText(pageContent(doc, 0)).map((run) => run.text)).toEqual(['2026-12-03']);
+	});
+
+	it('skips an empty date field', async () => {
+		const doc = await PDFDocument.load(
+			await stampSignedFields(await blankPdfBytes(1), [
+				signatureField({ type: 'date', imageDataUrl: undefined })
+			])
+		);
+		expect(drawnText(pageContent(doc, 0))).toEqual([]);
 	});
 });
 
