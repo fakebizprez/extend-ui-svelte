@@ -4,21 +4,91 @@
 	import DocxEditor from '#lib/components/docx-editor/DocxEditor.svelte';
 
 	let isDark = $derived(docsTheme.isDark);
+
+	const EXAMPLES = [
+		{ id: 'rich', label: 'Report with tables, images and edits', src: '/fixtures/rich.docx' },
+		{ id: 'review', label: 'Contract with comments and edits', src: '/fixtures/annotated.docx' },
+		{ id: 'simple', label: 'Simple document', src: '/fixtures/sample.docx' }
+	] as const;
+	let example = $state<(typeof EXAMPLES)[number]>(EXAMPLES[0]);
+	let trackChanges = $state(false);
+	let readOnly = $state(false);
+	let author = $state('Docs reader');
+	let lastExport = $state('');
+
+	function handleExport(bytes: Uint8Array): void {
+		lastExport = `Exported ${bytes.byteLength.toLocaleString('en-US')} bytes at ${new Date().toLocaleTimeString('en-US')}.`;
+	}
 </script>
 
 <h1>DOCX Editor</h1>
 <p>
-	Svelte 5 port of the Extend UI docx-editor: a native contenteditable surface with a
-	word-style toolbar. The source document loads through the docx engine wrapper
-	(docx-preview) and exports back to .docx bytes with jszip.
+	Svelte 5 port of the Extend UI docx-editor. The .docx is parsed from its XML into a document
+	model, edited by pure commands with undo and redo, and exported by patching the original
+	package, so styles, numbering, headers, footers, footnotes, comments and settings come back
+	unchanged.
 </p>
 
+<div class="example-picker" role="group" aria-label="Example document">
+	{#each EXAMPLES as option (option.id)}
+		<button type="button" aria-pressed={example.id === option.id} onclick={() => (example = option)}>
+			{option.label}
+		</button>
+	{/each}
+</div>
+
+<div class="demo-options" role="group" aria-label="Editor options">
+	<label><input type="checkbox" bind:checked={trackChanges} /> Track changes (suggesting)</label>
+	<label><input type="checkbox" bind:checked={readOnly} /> Read-only</label>
+	<label>Author <input type="text" bind:value={author} size="14" /></label>
+</div>
+
 <DocxEditor
-	src="/fixtures/sample.docx"
-	fileName="sample.docx"
-	isDark={isDark}
+	src={example.src}
+	fileName={example.src.split('/').pop()}
+	{isDark}
 	onIsDarkChange={(value) => (isDark = value)}
+	bind:trackChanges
+	{readOnly}
+	{author}
+	onExport={handleExport}
 />
+<p class="demo-status" role="status">{lastExport}</p>
+
+<section aria-labelledby="try-it">
+	<h2 id="try-it">Try it</h2>
+	<ul>
+		<li>
+			Type, press Enter or Backspace, and paste plain text. Undo and Redo, or press
+			<kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>
+			or <kbd>Ctrl</kbd>+<kbd>Y</kbd>.
+		</li>
+		<li>
+			Select text and change the font family, size, text color or highlight, or make it bold
+			(<kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>B</kbd>), italic, underlined, struck through,
+			superscript or subscript. With nothing selected, the choice applies to what you type next.
+		</li>
+		<li>Pick a paragraph style, alignment, line spacing, or a bulleted or numbered list.</li>
+		<li>
+			Insert table adds a 3×3 table. With the caret in any table, the Table bar adds and removes
+			rows and columns; <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> move between cells.
+		</li>
+		<li>
+			Insert image adds a PNG, JPEG, GIF or BMP at the caret. Click an image to select it, then
+			drag its corner handle or type a width.
+		</li>
+		<li>
+			Turn on Track changes and edit: insertions and deletions are recorded with the author and
+			time. Accept or reject them one at a time or all at once in the Tracked changes panel; Show
+			tracked changes hides the markup and the panel.
+		</li>
+		<li>
+			Download DOCX saves the document. Only <code>word/document.xml</code> and the parts an edit
+			needs (images, relationships, content types, numbering, and a heading style the file does
+			not define yet) change; everything else is copied from the original file byte for byte.
+		</li>
+	</ul>
+</section>
 
 <section aria-labelledby="differences-from-upstream">
 	<h2 id="differences-from-upstream">Differences from upstream</h2>
@@ -30,28 +100,94 @@
 			accepted.
 		</li>
 		<li>
-			Editing is a native contenteditable surface instead of the
-			<code>@extend-ai/react-docx</code> editor (React-only). The toolbar is reduced to bold,
-			italic, headings, bulleted and numbered lists, zoom, upload, export, and the theme switch.
-			Undo/redo buttons, fonts, color, highlight, links, alignment, borders, images, tables,
-			tracked changes, comments, the read-only toggle, and the page thumbnail rail are not
-			ported.
+			Editing runs on this port's own document model and a contenteditable surface instead of
+			<code>@extend-ai/react-docx</code>, which is React-only. Every keystroke goes through
+			<code>beforeinput</code> into an editing command, so the browser never rewrites the
+			document on its own.
 		</li>
 		<li>
-			The whole document is one editable surface: pages are not split out or virtualized, and
-			there is no "Page N of M" indicator. Uploads accept <code>.docx</code> only, like
+			The toolbar keeps upstream's labels for Undo, Redo, Paragraph style, Font family, Font size,
+			Line spacing, Bold, Italic, Underline, Strikethrough, Superscript, Subscript, Text color,
+			Highlight color, the alignments, Bulleted list, Numbered list, Insert image, Insert table,
+			zoom, Show tracked changes, Import DOCX and Download DOCX. Text color is the browser's
+			color input and Highlight color a list of Word's highlight colors.
+		</li>
+		<li>
+			Not ported: Link, borders, Section columns, Show comments and Toggle pages (the page
+			thumbnail rail). Existing links, comments, footnotes, fields and content controls are
+			kept in the file and shown read-only.
+		</li>
+		<li>
+			The document is one page-wide surface: it is not split into pages and there is no "Page N of
+			M" indicator. Blocks away from the viewport skip layout and paint
+			(<code>content-visibility: auto</code>) instead of upstream's windowed pages. Headers and
+			footers are kept but not shown.
+		</li>
+		<li>
+			Export patches the original package instead of regenerating it. Untouched paragraphs,
+			tables and unknown elements are written back verbatim, and edited paragraphs keep the
+			properties the editor does not model. Uploads accept <code>.docx</code> only, like
 			upstream.
 		</li>
 		<li>
-			Export is lossy: it rebuilds a minimal .docx from paragraphs, headings, lists, and
-			bold/italic runs. Tables, images, styles, headers, and footers from the source are
-			dropped.
-		</li>
-		<li>
-			Port additions: <code>showToolbar</code>, <code>readOnly</code>, and
-			<code>onExport</code> (called with the exported bytes).
+			Port additions: <code>trackChanges</code> (bindable) and <code>author</code> for
+			suggesting mode, the Tracked changes panel with Accept and Reject, the Table bar (insert
+			and delete rows and columns, delete table), image resizing, <code>showToolbar</code>,
+			<code>readOnly</code>, and <code>onExport</code> (called with the exported bytes).
 		</li>
 	</ul>
 </section>
 
 <p><a href="/">Back to overview</a></p>
+
+<style>
+	.example-picker,
+	.demo-options {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem 1rem;
+		margin-block: 1rem;
+	}
+
+	.example-picker {
+		gap: 0.5rem;
+	}
+
+	.example-picker button {
+		padding: 0.25rem 0.75rem;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.example-picker button[aria-pressed='true'] {
+		background: var(--primary);
+		color: var(--primary-foreground);
+	}
+
+	.demo-options label {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+	}
+
+	.demo-options input[type='text'] {
+		padding: 0.125rem 0.375rem;
+		border: 1px solid var(--border);
+		border-radius: 0.375rem;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		max-width: 10rem;
+	}
+
+	.demo-status {
+		min-height: 1.5em;
+		font-size: 0.875rem;
+		opacity: 0.8;
+	}
+</style>

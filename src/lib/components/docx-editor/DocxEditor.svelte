@@ -3,34 +3,44 @@
 	Ported from apps/v4/components/extend/docx-editor.tsx (DocxEditorPreview).
 
 	Deliberate changes vs the React version (rewrite, not a line port):
-	- No @extend-ai/react-docx dependency (React-only). Editing is a native
-	  contenteditable surface with document.execCommand formatting; the docx
-	  engine wrapper (docx-preview) renders the source document offscreen and
-	  its paragraphs are extracted into the editor.
+	- No @extend-ai/react-docx dependency (React-only). The .docx is parsed
+	  straight from its OOXML into an immutable model (./model.ts), edited by
+	  pure commands (./commands.ts) with snapshot undo/redo (./history.ts), and
+	  drawn into one contenteditable surface (./render.ts). Typing goes through
+	  beforeinput, so the browser never edits the DOM on its own.
+	- Export patches the original package (./export.ts): parts the editor does
+	  not change are copied byte for byte, untouched blocks are written back
+	  verbatim, and edited paragraphs keep the properties the editor does not
+	  model. Headers, footers, footnotes, comments, content controls and fields
+	  are kept but shown read-only (content controls as a dashed box).
+	- Toolbar: upstream's labels for Undo, Redo, Paragraph style, Font family,
+	  Font size, Line spacing, Bold, Italic, Underline, Strikethrough,
+	  Superscript, Subscript, Text color (a native color input), Highlight
+	  color (a native select), Align left/center/right, Justify, Bulleted and
+	  Numbered list, Insert image, Insert table, Zoom, Show tracked changes,
+	  Import DOCX and Download DOCX. Not ported: Link, borders, Section columns,
+	  Show comments and Toggle pages (the page thumbnail rail).
+	- Port additions: a "Track changes" (suggesting) toggle, the `trackChanges`
+	  (bindable) and `author` props, a tracked changes panel with Accept and
+	  Reject per change and for all, table row/column buttons, image resizing
+	  (drag handle or width field), `showToolbar`, `readOnly` and `onExport`.
+	- The document is one page-width surface: no page split or "Page N of M";
+	  blocks off screen skip layout and paint (content-visibility) instead of
+	  page virtualization. Tab moves between table cells; outside tables it
+	  leaves the editor. Images: PNG, JPEG, GIF and BMP.
 	- Also exported as the upstream name DocxEditorPreview; `className` is an
-	  alias of `class`. Port additions: showToolbar, readOnly, onExport.
-	- The toolbar covers the rewrite scope: bold, italic, headings, bulleted
-	  and numbered lists, zoom (upstream steps and defaultZoomScale), plus
-	  import, export, and the theme switch. Undo/redo buttons, fonts, color,
-	  highlight, links, alignment, borders, comments, tracked changes, tables,
-	  images, and page thumbnails are out of scope for this port.
-	- The document is one contenteditable surface: no page split, no page
-	  virtualization, and no "Page N of M" indicator. Uploads accept .docx only.
-	- Export is lossy: it rebuilds a minimal .docx package from the editor
-	  blocks with jszip (see ./export.js) instead of the react-docx controller
-	  API, so source tables, images, styles, headers, and footers are dropped.
-	- Dark mode stays parent-controlled (isDark + onIsDarkChange) per the
-	  repo contract.
+	  alias of `class`. Dark mode stays parent-controlled (isDark +
+	  onIsDarkChange) per the repo contract.
 -->
 <script module lang="ts">
-	import { escapeXml } from './export.js';
-	import type { DocxEditorBlock, DocxEditorBlockType, DocxEditorRun } from './export.js';
-
 	export const DOCX_MIME_TYPE =
 		'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 	/** Upload filter, matching upstream: .docx only (no legacy .doc). */
 	export const DOCX_UPLOAD_ACCEPT = ['.docx', DOCX_MIME_TYPE].join(',');
+
+	/** Image formats Word shows without conversion. */
+	export const IMAGE_UPLOAD_ACCEPT = 'image/png,image/jpeg,image/gif,image/bmp';
 
 	/** Zoom steps offered by the toolbar, in percent, matching upstream. */
 	export const ZOOM_OPTIONS = [50, 75, 90, 100, 110, 125, 150, 175, 200] as const;
@@ -61,125 +71,98 @@
 	export function ensureDocxExtension(fileName: string): string {
 		return fileName.toLowerCase().endsWith('.docx') ? fileName : `${fileName}.docx`;
 	}
-
-	const BLOCK_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,div';
-
-	/** True when the element is marked bold by tag or inline style. */
-	function isBoldElement(element: Element): boolean {
-		const tag = element.tagName.toLowerCase();
-		if (tag === 'strong' || tag === 'b') return true;
-		const weight = (element as HTMLElement).style?.fontWeight ?? '';
-		return weight === 'bold' || (Number(weight) >= 600 && weight !== '');
-	}
-
-	/** True when the element is marked italic by tag or inline style. */
-	function isItalicElement(element: Element): boolean {
-		const tag = element.tagName.toLowerCase();
-		if (tag === 'em' || tag === 'i') return true;
-		const style = (element as HTMLElement).style?.fontStyle ?? '';
-		return style === 'italic' || style === 'oblique';
-	}
-
-	/** Collects the styled runs of one block element in document order. */
-	function collectRuns(block: Element): DocxEditorRun[] {
-		const runs: DocxEditorRun[] = [];
-		const walker = block.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-		let node = walker.nextNode();
-		while (node) {
-			const text = node.textContent ?? '';
-			if (text !== '') {
-				let bold = false;
-				let italic = false;
-				let ancestor = node.parentElement;
-				while (ancestor && ancestor !== block.parentElement) {
-					if (!bold && isBoldElement(ancestor)) bold = true;
-					if (!italic && isItalicElement(ancestor)) italic = true;
-					if (ancestor === block) break;
-					ancestor = ancestor.parentElement;
-				}
-				runs.push({ text, bold, italic });
-			}
-			node = walker.nextNode();
-		}
-		return runs;
-	}
-
-	/** Maps a block element to its editor block kind. */
-	function blockTypeForElement(element: Element): DocxEditorBlockType {
-		const tag = element.tagName.toLowerCase();
-		if (tag === 'h1') return 'heading1';
-		if (tag === 'h2') return 'heading2';
-		if (tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') return 'heading3';
-		if (tag === 'li') return element.closest('ol') ? 'number' : 'bullet';
-		return 'paragraph';
-	}
-
-	/**
-	 * Extracts editor blocks from rendered HTML: either docx-preview output or
-	 * the editor surface itself. Only leaf block elements become blocks, so
-	 * wrapper divs are never duplicated as paragraphs.
-	 */
-	export function elementToBlocks(root: HTMLElement): DocxEditorBlock[] {
-		const blocks: DocxEditorBlock[] = [];
-		const candidates = Array.from(root.querySelectorAll(BLOCK_SELECTOR));
-		for (const candidate of candidates) {
-			// Skip containers: a block element with a block descendant would
-			// duplicate the descendant's text.
-			if (candidate.querySelector(BLOCK_SELECTOR)) continue;
-			blocks.push({ type: blockTypeForElement(candidate), runs: collectRuns(candidate) });
-		}
-		return blocks;
-	}
-
-	/** Serializes one styled run to editor HTML. */
-	function runToEditorHtml(run: DocxEditorRun): string {
-		let html = escapeXml(run.text);
-		if (run.italic) html = `<em>${html}</em>`;
-		if (run.bold) html = `<strong>${html}</strong>`;
-		return html;
-	}
-
-	/** Serializes blocks to editor HTML, grouping consecutive list items. */
-	export function blocksToEditorHtml(blocks: DocxEditorBlock[]): string {
-		let html = '';
-		let openList: 'ul' | 'ol' | null = null;
-		const closeList = (): void => {
-			if (openList) {
-				html += openList === 'ul' ? '</ul>' : '</ol>';
-				openList = null;
-			}
-		};
-		for (const block of blocks) {
-			const inner = block.runs.map(runToEditorHtml).join('');
-			if (block.type === 'bullet' || block.type === 'number') {
-				const list = block.type === 'bullet' ? 'ul' : 'ol';
-				if (openList !== list) {
-					closeList();
-					html += list === 'ul' ? '<ul>' : '<ol>';
-					openList = list;
-				}
-				html += `<li>${inner}</li>`;
-				continue;
-			}
-			closeList();
-			if (block.type === 'heading1') html += `<h1>${inner}</h1>`;
-			else if (block.type === 'heading2') html += `<h2>${inner}</h2>`;
-			else if (block.type === 'heading3') html += `<h3>${inner}</h3>`;
-			else html += `<p>${inner}</p>`;
-		}
-		closeList();
-		return html;
-	}
 </script>
 
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { flushSync, untrack } from 'svelte';
 	import { toggleIsDark } from '../../dark-mode.js';
-	import type { DocxSource } from '../../engines/docx/index.js';
-	import { DOCX_MIME_TYPE as EXPORT_MIME_TYPE, exportDocxBytes } from './export.js';
+	import DocxChangesPanel from './DocxChangesPanel.svelte';
+	import {
+		acceptAllChanges,
+		acceptChange,
+		caretAt,
+		deleteBackward,
+		deleteForward,
+		deleteSelection,
+		deleteTable,
+		deleteTableColumn,
+		deleteTableRow,
+		getSelectionRunStyle,
+		insertImage,
+		insertLineBreak,
+		insertParagraphBreak,
+		insertTable,
+		insertTableColumn,
+		insertTableRow,
+		insertText,
+		isCollapsed,
+		listChanges,
+		pasteText,
+		rangeOf,
+		rejectAllChanges,
+		rejectChange,
+		resizeImage,
+		setAlignment,
+		setLineSpacing,
+		setParagraphStyle,
+		setRunStyle,
+		tableContext,
+		toggleList,
+		toggleRunFlag,
+		toggleVerticalAlign,
+		type CommandOptions,
+		type EditorSelection,
+		type EditorState,
+		type RunFlag,
+		type SelectionRunStyle,
+		type StylePatch,
+		type TrackOptions
+	} from './commands.js';
+	import { exportDocxPackage } from './export.js';
+	import {
+		createBaseStyle,
+		FALLBACK_PARAGRAPH_STYLES,
+		FONT_FAMILIES,
+		FONT_SIZE_OPTIONS,
+		headingLevelOf,
+		headingStyleIds,
+		HIGHLIGHT_COLORS,
+		LINE_SPACING_OPTIONS,
+		paragraphStyleOptions,
+		type ParagraphStyleOption
+	} from './formatting.js';
+	import { canRedo, canUndo, createHistory, pushHistory, redo, undo, type History } from './history.js';
+	import {
+		createId,
+		EMU_PER_PX,
+		findParagraph,
+		inlineLength,
+		listParagraphs,
+		paragraphLength,
+		type Alignment,
+		type ImageData,
+		type ParagraphNode,
+		type RunStyle
+	} from './model.js';
+	import { imageMimeType, openDocxPackage, type DocxPackage } from './package.js';
+	import { DocumentRenderer, readDomSelection, writeDomSelection, type RenderOptions } from './render.js';
 
-	type EngineModule = typeof import('../../engines/docx/index.js');
 	type Status = 'idle' | 'loading' | 'ready' | 'error';
+	type IconName =
+		| 'undo'
+		| 'redo'
+		| 'left'
+		| 'center'
+		| 'right'
+		| 'justify'
+		| 'bullets'
+		| 'numbers'
+		| 'image'
+		| 'table'
+		| 'import'
+		| 'download'
+		| 'changes'
+		| 'track';
 
 	interface Props {
 		/** DOCX URL to load. Matches the upstream `src` prop. */
@@ -194,8 +177,12 @@
 		defaultZoomScale?: number;
 		/** Show the formatting toolbar. */
 		showToolbar?: boolean;
-		/** Read-only mode: editing is disabled; upload and export still work, like upstream's read-only mode. */
+		/** Read-only mode: editing is disabled; import and download still work, like upstream's read-only mode. */
 		readOnly?: boolean;
+		/** Port addition: suggesting mode, where edits become tracked changes. Bindable. */
+		trackChanges?: boolean;
+		/** Port addition: author recorded on new tracked changes. */
+		author?: string;
 		class?: string;
 		/** Alias of `class`, matching the upstream React prop. */
 		className?: string;
@@ -210,20 +197,45 @@
 		onIsDarkChange,
 		showToolbar = true,
 		readOnly = false,
+		trackChanges = $bindable(false),
+		author = 'Author',
 		defaultZoomScale,
 		class: classProp = '',
 		className = '',
 		onExport
 	}: Props = $props();
 
-	let engine = $state<EngineModule | null>(null);
-	let engineError = $state('');
-	let editorEl = $state<HTMLDivElement | null>(null);
-	let hiddenEl = $state<HTMLDivElement | null>(null);
-	let fileInputEl = $state<HTMLInputElement | null>(null);
+	const EMPTY: EditorState = { blocks: [], selection: null };
+	const ALIGN_BUTTONS: [Alignment, string][] = [
+		['left', 'Align left'],
+		['center', 'Align center'],
+		['right', 'Align right'],
+		['justify', 'Justify']
+	];
+	const TWIPS_PER_PX = 15;
+
 	let status = $state<Status>('idle');
 	let errorMessage = $state('');
+	let exportError = $state('');
 	let exporting = $state(false);
+	let pkg = $state.raw<DocxPackage | null>(null);
+	let history = $state.raw<History<EditorState>>(createHistory(EMPTY));
+	let selection = $state.raw<EditorSelection | null>(null);
+	// Formatting picked with a collapsed caret, applied to the next typed text.
+	let storedStyle = $state.raw<StylePatch | null>(null);
+	let showTrackedChanges = $state(true);
+	let contentEl = $state<HTMLDivElement | null>(null);
+	let pageEl = $state<HTMLDivElement | null>(null);
+	let fileInputEl = $state<HTMLInputElement | null>(null);
+	let imageInputEl = $state<HTMLInputElement | null>(null);
+	let imageBox = $state<{ left: number; top: number; width: number; height: number } | null>(null);
+
+	let renderer: DocumentRenderer | null = null;
+	let pendingSelection: EditorSelection | null = null;
+	let changeCounter = 0;
+	let composing = false;
+	let compositionSelection: EditorSelection | null = null;
+
 	// Like upstream's remount on key={src}: an upload applies only while src is
 	// unchanged, and a src change discards it for good.
 	let upload = $state.raw<{ file: File; sourceUrl: string | undefined } | null>(null);
@@ -231,7 +243,6 @@
 	$effect.pre(() => {
 		if (upload && upload.sourceUrl !== src) upload = null;
 	});
-	let blockStyle = $state('p');
 	let zoomScale = $state(untrack(() => normalizeZoomScale(defaultZoomScale)));
 	// Like upstream, zoom returns to defaultZoomScale when it or src changes.
 	$effect.pre(() => {
@@ -239,109 +250,618 @@
 		zoomScale = normalizeZoomScale(defaultZoomScale);
 	});
 	const zoomIndex = $derived((ZOOM_OPTIONS as readonly number[]).indexOf(zoomScale));
-	let generation = 0;
 
 	const displayFileName = $derived(
 		uploadedFile?.name ?? (src ? formatDocumentName(fileName, src) : (fileName ?? 'document.docx'))
 	);
 
-	// Client-only engine load: docx-preview touches canvas and layout, so the
-	// wrapper is loaded with a dynamic import() inside onMount, never at the
-	// top level. Importing this component stays DOM-free.
-	onMount(() => {
-		let cancelled = false;
-		import('../../engines/docx/index.js').then(
-			(loaded) => {
-				if (!cancelled) engine = loaded;
-			},
-			(failure: unknown) => {
-				if (cancelled) return;
-				engineError = failure instanceof Error ? failure.message : String(failure);
-			}
-		);
-		return () => {
-			cancelled = true;
-			generation += 1;
-			const loaded = engine;
-			for (const element of [hiddenEl, editorEl]) {
-				if (loaded && element) {
-					try {
-						loaded.clearDocx(element);
-					} catch {
-						// Clearing is best-effort during teardown.
-					}
-				}
-			}
-		};
+	const blocks = $derived(history.present.blocks);
+	const editorState = $derived<EditorState>({ blocks, selection });
+	const canEdit = $derived(status === 'ready' && !readOnly);
+	const ready = $derived(status === 'ready');
+	const baseStyle = $derived<(paragraph: ParagraphNode) => RunStyle>(
+		pkg ? createBaseStyle(pkg.styles) : () => ({})
+	);
+	const headingIds = $derived(pkg ? headingStyleIds(pkg.styles) : new Set<string>());
+	const renderOptions = $derived<RenderOptions>({
+		baseStyle,
+		showChanges: showTrackedChanges,
+		headingLevel: (styleId) => (pkg ? headingLevelOf(pkg.styles, styleId) : undefined)
 	});
+	const layout = $derived(pkg?.layout);
+	const contentWidthPx = $derived(
+		layout ? Math.max(96, layout.widthPx - layout.margins.left - layout.margins.right) : 624
+	);
 
-	// Loads the document offscreen through the docx engine, then extracts the
-	// rendered paragraphs into the editable surface. Editing never mutates the
-	// engine output, so the editor owns its HTML after the initial load.
+	// Toolbar state.
+	const focusParagraph = $derived(
+		selection ? (findParagraph(blocks, selection.focus.blockId)?.paragraph ?? null) : null
+	);
+	const displayStyle = $derived(effectiveStyle(editorState));
+	const defaultStyleId = $derived(pkg?.styles.defaultStyleId ?? 'Normal');
+	const styleValue = $derived(focusParagraph?.props.styleId ?? defaultStyleId);
+	const styleChoices = $derived.by<ParagraphStyleOption[]>(() => {
+		const options = pkg ? paragraphStyleOptions(pkg.styles) : FALLBACK_PARAGRAPH_STYLES;
+		if (options.some((option) => option.id === styleValue)) return options;
+		return [...options, { id: styleValue, label: pkg?.styles.byId.get(styleValue)?.name ?? styleValue }];
+	});
+	const fontValue = $derived(displayStyle.fontFamily ?? '');
+	const fontChoices = $derived<string[]>(
+		fontValue && !(FONT_FAMILIES as readonly string[]).includes(fontValue)
+			? [...FONT_FAMILIES, fontValue]
+			: [...FONT_FAMILIES]
+	);
+	const sizeValue = $derived(displayStyle.fontSizePt ? String(displayStyle.fontSizePt) : '');
+	const sizeChoices = $derived<number[]>(
+		[...new Set([...FONT_SIZE_OPTIONS, ...(displayStyle.fontSizePt ? [displayStyle.fontSizePt] : [])])].sort(
+			(a, b) => a - b
+		)
+	);
+	const lineValue = $derived(focusParagraph?.props.lineSpacing ? String(focusParagraph.props.lineSpacing) : '');
+	const lineChoices = $derived<number[]>(
+		[...new Set([...LINE_SPACING_OPTIONS, ...(focusParagraph?.props.lineSpacing ? [focusParagraph.props.lineSpacing] : [])])].sort(
+			(a, b) => a - b
+		)
+	);
+	const highlightValue = $derived(displayStyle.highlight ?? '');
+	const alignValue = $derived<Alignment>(focusParagraph?.props.align ?? 'left');
+	const listValue = $derived(focusParagraph?.props.list?.kind);
+	const table = $derived(selection ? tableContext(editorState) : null);
+	const changes = $derived(listChanges(blocks));
+	const selectedImage = $derived(imageInSelection(editorState));
+
+	/** The selection's formatting, with formatting stored for the next typed text on top. */
+	function effectiveStyle(state: EditorState): SelectionRunStyle {
+		const style = { ...getSelectionRunStyle(state, baseStyle) } as Record<string, unknown>;
+		for (const [key, value] of Object.entries(storedStyle ?? {})) {
+			if (value === null || value === undefined) delete style[key];
+			else style[key] = value;
+		}
+		return style as unknown as SelectionRunStyle;
+	}
+
+	// --- Loading -------------------------------------------------------------
+
+	async function readSource(source: string | Blob): Promise<ArrayBuffer> {
+		if (typeof source !== 'string') return await source.arrayBuffer();
+		const response = await fetch(source);
+		if (!response.ok) throw new Error(`Could not load ${source} (HTTP ${response.status}).`);
+		return await response.arrayBuffer();
+	}
+
+	// Client-only: the effect never runs during SSR, and the parsers (DOMParser,
+	// jszip through a dynamic import) are only touched inside it.
 	$effect(() => {
-		const loaded = engine;
-		const loadError = engineError;
-		const hidden = hiddenEl;
-		const editor = editorEl;
-		const source: DocxSource | undefined = uploadedFile ?? src;
+		const source: string | File | undefined = uploadedFile ?? src;
+		pkg = null;
+		history = createHistory(EMPTY);
+		selection = null;
+		storedStyle = null;
+		exportError = '';
 		if (!source) {
-			// Invalidate any load still in flight so it cannot land after the clear.
-			generation += 1;
-			if (loaded) {
-				if (hidden) loaded.clearDocx(hidden);
-				if (editor) editor.innerHTML = '';
-			}
 			status = 'idle';
 			errorMessage = '';
 			return;
 		}
-		if (!loaded || !hidden || !editor) {
-			if (loadError) {
-				status = 'error';
-				errorMessage = loadError;
-			} else {
-				status = 'loading';
-			}
-			return;
-		}
-		const id = (generation += 1);
+		let cancelled = false;
 		status = 'loading';
 		errorMessage = '';
-		// Like upstream, the previous document is gone (not editable) once a new load starts.
-		editor.innerHTML = '';
-		loaded.renderDocx(source, hidden).then(
-			() => {
-				if (id !== generation) return;
-				const blocks = elementToBlocks(hidden);
-				editor.innerHTML = blocksToEditorHtml(blocks);
-				status = 'ready';
-			},
-			(failure: unknown) => {
-				if (id !== generation) return;
-				status = 'error';
-				errorMessage = failure instanceof Error ? failure.message : String(failure);
-			}
-		);
+		readSource(source)
+			.then((bytes) => openDocxPackage(bytes))
+			.then(
+				(opened) => {
+					if (cancelled) return;
+					pkg = opened;
+					changeCounter = opened.maxChangeId;
+					history = createHistory({ blocks: opened.blocks, selection: null });
+					status = 'ready';
+				},
+				(failure: unknown) => {
+					if (cancelled) return;
+					status = 'error';
+					errorMessage = failure instanceof Error ? failure.message : String(failure);
+				}
+			);
+		return () => {
+			cancelled = true;
+		};
 	});
 
-	function applyFormat(command: string, value?: string): void {
-		editorEl?.focus({ preventScroll: true });
-		if (value === undefined) {
-			document.execCommand(command);
-		} else {
-			document.execCommand(command, false, value);
+	// --- Rendering and selection -----------------------------------------------
+
+	$effect(() => {
+		const root = contentEl;
+		const options = renderOptions;
+		const current = blocks;
+		if (!root) return;
+		untrack(() => {
+			if (!renderer || renderer.root !== root) renderer = new DocumentRenderer(root, options);
+			else renderer.setOptions(options);
+			renderer.render(current);
+			restoreSelection();
+		});
+	});
+
+	/** Puts the browser selection where the model says, when the editor has focus. */
+	function restoreSelection(): void {
+		const target = pendingSelection;
+		const root = contentEl;
+		pendingSelection = null;
+		if (!target || !root) return;
+		const active = document.activeElement;
+		if (!active || !root.contains(active)) return;
+		writeDomSelection(root, document.getSelection(), target);
+	}
+
+	function sameSelection(a: EditorSelection | null, b: EditorSelection | null): boolean {
+		if (!a || !b) return a === b;
+		return (
+			a.anchor.blockId === b.anchor.blockId &&
+			a.anchor.offset === b.anchor.offset &&
+			a.focus.blockId === b.focus.blockId &&
+			a.focus.offset === b.focus.offset
+		);
+	}
+
+	function handleSelectionChange(): void {
+		const root = contentEl;
+		if (!root || composing) return;
+		const dom = document.getSelection();
+		if (!dom?.anchorNode || !root.contains(dom.anchorNode)) return;
+		const next = readDomSelection(root, dom);
+		if (!next || sameSelection(next, selection)) return;
+		selection = next;
+		storedStyle = null;
+	}
+
+	/** The model state with the browser's current selection, when it is in the editor. */
+	function liveState(): EditorState {
+		const root = contentEl;
+		const dom = root ? readDomSelection(root, document.getSelection()) : null;
+		return { blocks, selection: dom ?? selection };
+	}
+
+	function focusEditor(): void {
+		contentEl?.focus({ preventScroll: true });
+	}
+
+	/** Applies a new editor state: one undo step (or a merge with `key`), then re-render. */
+	function commit(next: EditorState, options: { key?: string; focus?: boolean } = {}): void {
+		const present = history.present;
+		if (next.blocks !== present.blocks) {
+			// The step undoes back to where the caret was, not where the last edit left it.
+			const base =
+				selection && !sameSelection(selection, present.selection)
+					? pushHistory(history, { ...present, selection }, { replace: true })
+					: history;
+			history = pushHistory(base, next, { key: options.key });
+		}
+		selection = next.selection;
+		pendingSelection = next.selection;
+		if (options.focus) focusEditor();
+		flushSync();
+		restoreSelection();
+	}
+
+	function afterHistoryMove(): void {
+		selection = history.present.selection;
+		pendingSelection = selection;
+		storedStyle = null;
+		focusEditor();
+		flushSync();
+		restoreSelection();
+	}
+
+	function undoEdit(): void {
+		if (!canUndo(history)) return;
+		history = undo(history);
+		afterHistoryMove();
+	}
+
+	function redoEdit(): void {
+		if (!canRedo(history)) return;
+		history = redo(history);
+		afterHistoryMove();
+	}
+
+	function trackOptions(): TrackOptions {
+		return {
+			author: author?.trim() || 'Author',
+			date: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+			nextId: () => String((changeCounter += 1))
+		};
+	}
+
+	function commandOptions(): CommandOptions {
+		return {
+			track: trackChanges ? trackOptions() : null,
+			storedStyle,
+			baseStyle,
+			headingStyleIds: headingIds
+		};
+	}
+
+	/** Runs a toolbar command on the live selection and returns focus to the document. */
+	function run(command: (state: EditorState) => EditorState, options: { needsSelection?: boolean } = {}): void {
+		if (!canEdit) return;
+		let current = liveState();
+		if (!current.selection) {
+			if (options.needsSelection !== false) return;
+			// No caret yet: work at the end of the last top-level paragraph.
+			const refs = listParagraphs(current.blocks);
+			const last = (refs.filter((ref) => ref.path.length === 1).pop() ?? refs.pop())?.paragraph;
+			if (!last) return;
+			current = { ...current, selection: caretAt(last.id, paragraphLength(last)) };
+		}
+		commit(command(current), { focus: true });
+	}
+
+	// --- Input -------------------------------------------------------------------
+
+	function toLineEdge(state: EditorState, edge: 'start' | 'end'): EditorState {
+		const focus = state.selection?.focus;
+		if (!focus) return state;
+		const ref = findParagraph(state.blocks, focus.blockId);
+		if (!ref) return state;
+		const end = edge === 'start' ? 0 : paragraphLength(ref.paragraph);
+		return { ...state, selection: rangeOf(focus.blockId, focus.offset, focus.blockId, end) };
+	}
+
+	function handleBeforeInput(event: InputEvent): void {
+		if (!canEdit) {
+			event.preventDefault();
+			return;
+		}
+		const type = event.inputType;
+		// IME composition is committed on compositionend.
+		if (event.isComposing || type === 'insertCompositionText' || type === 'deleteCompositionText' || type === 'insertFromComposition') {
+			return;
+		}
+		event.preventDefault();
+		const current = liveState();
+		if (!current.selection) return;
+		const options = commandOptions();
+		const blockId = current.selection.focus.blockId;
+		switch (type) {
+			case 'insertText':
+			case 'insertReplacementText': {
+				const text = event.data ?? event.dataTransfer?.getData('text/plain') ?? '';
+				if (text) {
+					commit(insertText(current, text, options), { key: `typing:${blockId}` });
+					storedStyle = null;
+				}
+				break;
+			}
+			case 'insertParagraph':
+				commit(insertParagraphBreak(current, options));
+				break;
+			case 'insertLineBreak':
+				commit(insertLineBreak(current, options));
+				break;
+			case 'insertFromPaste':
+			case 'insertFromDrop':
+			case 'insertFromYank': {
+				const text = event.dataTransfer?.getData('text/plain') ?? '';
+				if (text) commit(pasteText(current, text, options));
+				break;
+			}
+			case 'deleteContentBackward':
+				commit(deleteBackward(current, options), { key: `delete:${blockId}` });
+				break;
+			case 'deleteWordBackward':
+				commit(deleteBackward(current, options, 'word'));
+				break;
+			case 'deleteContentForward':
+				commit(deleteForward(current, options), { key: `delete-forward:${blockId}` });
+				break;
+			case 'deleteWordForward':
+				commit(deleteForward(current, options, 'word'));
+				break;
+			case 'deleteSoftLineBackward':
+			case 'deleteHardLineBackward':
+				commit(deleteSelection(isCollapsed(current.selection) ? toLineEdge(current, 'start') : current, options));
+				break;
+			case 'deleteSoftLineForward':
+			case 'deleteHardLineForward':
+				commit(deleteSelection(isCollapsed(current.selection) ? toLineEdge(current, 'end') : current, options));
+				break;
+			case 'deleteByCut':
+			case 'deleteByDrag':
+			case 'deleteContent':
+				commit(deleteSelection(current, options));
+				break;
+			case 'historyUndo':
+				undoEdit();
+				break;
+			case 'historyRedo':
+				redoEdit();
+				break;
+			case 'formatBold':
+				toggleFlag('bold');
+				break;
+			case 'formatItalic':
+				toggleFlag('italic');
+				break;
+			case 'formatUnderline':
+				toggleFlag('underline');
+				break;
+			case 'formatStrikeThrough':
+				toggleFlag('strike');
+				break;
+			case 'formatSuperscript':
+				toggleScript('superscript');
+				break;
+			case 'formatSubscript':
+				toggleScript('subscript');
+				break;
 		}
 	}
 
-	function handleBlockStyle(event: Event): void {
-		const select = event.currentTarget as HTMLSelectElement;
-		blockStyle = select.value;
-		if (select.value === 'p') {
-			applyFormat('formatBlock', 'p');
+	function handleCompositionStart(): void {
+		composing = true;
+		compositionSelection = liveState().selection;
+	}
+
+	function handleCompositionEnd(event: CompositionEvent): void {
+		composing = false;
+		const target = compositionSelection;
+		compositionSelection = null;
+		if (!target) return;
+		// The browser drew the composition into the DOM itself: rebuild those paragraphs.
+		for (const id of new Set([target.anchor.blockId, target.focus.blockId])) {
+			const ref = findParagraph(blocks, id);
+			if (ref) renderer?.invalidate(ref.paragraph);
+		}
+		if (event.data && canEdit) {
+			commit(insertText({ blocks, selection: target }, event.data, commandOptions()), {
+				key: `typing:${target.focus.blockId}`
+			});
+			storedStyle = null;
 		} else {
-			applyFormat('formatBlock', select.value);
+			pendingSelection = target;
+			renderer?.render(blocks);
+			restoreSelection();
 		}
 	}
+
+	function moveToCell(step: 1 | -1): boolean {
+		const context = tableContext(liveState());
+		if (!context) return false;
+		const cells = context.table.rows.flatMap((row) => row.cells);
+		const current = cells.indexOf(context.table.rows[context.rowIndex].cells[context.cellIndex]);
+		for (let index = current + step; index >= 0 && index < cells.length; index += step) {
+			if (cells[index].vMerge === 'continue') continue;
+			const id = listParagraphs(cells[index].blocks)[0]?.paragraph.id;
+			if (!id) continue;
+			commit({ blocks, selection: caretAt(id, 0) }, { focus: true });
+			return true;
+		}
+		return false;
+	}
+
+	function handleKeydown(event: KeyboardEvent): void {
+		const mod = event.metaKey || event.ctrlKey;
+		const key = event.key.toLowerCase();
+		if (mod && !event.altKey) {
+			if (key === 'z') {
+				event.preventDefault();
+				if (event.shiftKey) redoEdit();
+				else undoEdit();
+				return;
+			}
+			if (key === 'y' && !event.shiftKey) {
+				event.preventDefault();
+				redoEdit();
+				return;
+			}
+			const flags: Record<string, RunFlag> = { b: 'bold', i: 'italic', u: 'underline' };
+			if (flags[key] && !event.shiftKey) {
+				event.preventDefault();
+				toggleFlag(flags[key]);
+				return;
+			}
+		}
+		if (event.key === 'Tab' && !mod && !event.altKey && canEdit && moveToCell(event.shiftKey ? -1 : 1)) {
+			event.preventDefault();
+		}
+	}
+
+	function handlePaste(event: ClipboardEvent): void {
+		event.preventDefault();
+		if (!canEdit) return;
+		const text = event.clipboardData?.getData('text/plain') ?? '';
+		const current = liveState();
+		if (text && current.selection) commit(pasteText(current, text, commandOptions()));
+	}
+
+	function handleCut(event: ClipboardEvent): void {
+		if (!canEdit) return;
+		const current = liveState();
+		if (!current.selection || isCollapsed(current.selection)) return;
+		event.preventDefault();
+		event.clipboardData?.setData('text/plain', document.getSelection()?.toString() ?? '');
+		commit(deleteSelection(current, commandOptions()));
+	}
+
+	function handleContentClick(event: MouseEvent): void {
+		const target = event.target as Element | null;
+		const atom = target?.closest?.('[data-atom="image"]') as HTMLElement | null;
+		const paragraph = atom?.closest('[data-kind="paragraph"]') as HTMLElement | null;
+		if (!atom || !paragraph?.dataset.blockId || !contentEl?.contains(atom)) return;
+		const start = Number(atom.dataset.start) || 0;
+		const id = paragraph.dataset.blockId;
+		commit({ blocks, selection: rangeOf(id, start, id, start + 1) }, { focus: true });
+	}
+
+	// --- Formatting -----------------------------------------------------------------
+
+	/** With a collapsed caret, formatting is stored for the next typed text. */
+	function storeStyle(patch: StylePatch, at: EditorSelection): void {
+		storedStyle = { ...storedStyle, ...patch };
+		selection = at;
+		pendingSelection = at;
+		focusEditor();
+		restoreSelection();
+	}
+
+	function toggleFlag(flag: RunFlag): void {
+		if (!canEdit) return;
+		const current = liveState();
+		if (!current.selection) return;
+		if (isCollapsed(current.selection)) storeStyle({ [flag]: !effectiveStyle(current)[flag] }, current.selection);
+		else commit(toggleRunFlag(current, flag, { baseStyle }), { focus: true });
+	}
+
+	function toggleScript(value: 'superscript' | 'subscript'): void {
+		if (!canEdit) return;
+		const current = liveState();
+		if (!current.selection) return;
+		if (isCollapsed(current.selection)) {
+			const active = effectiveStyle(current).verticalAlign === value;
+			storeStyle({ verticalAlign: active ? null : value }, current.selection);
+		} else {
+			commit(toggleVerticalAlign(current, value), { focus: true });
+		}
+	}
+
+	function patchRun(patch: StylePatch): void {
+		if (!canEdit) return;
+		const current = liveState();
+		if (!current.selection) return;
+		if (isCollapsed(current.selection)) storeStyle(patch, current.selection);
+		else commit(setRunStyle(current, patch), { focus: true });
+	}
+
+	function selectValue(event: Event): string {
+		return (event.currentTarget as HTMLSelectElement | HTMLInputElement).value;
+	}
+
+	// --- Images -------------------------------------------------------------------------
+
+	function imageInSelection(state: EditorState): ImageData | null {
+		const range = state.selection;
+		if (!range || range.anchor.blockId !== range.focus.blockId) return null;
+		const from = Math.min(range.anchor.offset, range.focus.offset);
+		if (Math.max(range.anchor.offset, range.focus.offset) - from !== 1) return null;
+		const ref = findParagraph(state.blocks, range.focus.blockId);
+		let offset = 0;
+		for (const inline of ref?.paragraph.inlines ?? []) {
+			if (offset === from && inline.type === 'image') return inline.image;
+			offset += inlineLength(inline);
+			if (offset > from) break;
+		}
+		return null;
+	}
+
+	function toBase64(bytes: Uint8Array): string {
+		let binary = '';
+		for (let index = 0; index < bytes.length; index += 0x8000) {
+			binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+		}
+		return btoa(binary);
+	}
+
+	function measureImage(url: string): Promise<{ width: number; height: number }> {
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (width: number, height: number) => {
+				if (settled) return;
+				settled = true;
+				resolve(width > 0 && height > 0 ? { width, height } : { width: 320, height: 240 });
+			};
+			const img = new Image();
+			img.onload = () => finish(img.naturalWidth, img.naturalHeight);
+			img.onerror = () => finish(0, 0);
+			setTimeout(() => finish(0, 0), 300);
+			img.src = url;
+		});
+	}
+
+	async function handleImageFile(event: Event): Promise<void> {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		input.value = '';
+		if (!file || !canEdit) return;
+		const at = selection;
+		const contentType = file.type || imageMimeType(file.name) || 'image/png';
+		const extension = contentType === 'image/jpeg' ? 'jpeg' : contentType.split('/')[1] || 'png';
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		const url = `data:${contentType};base64,${toBase64(bytes)}`;
+		const natural = await measureImage(url);
+		const width = Math.min(natural.width, contentWidthPx);
+		const height = natural.height * (width / natural.width);
+		const image: ImageData = {
+			key: createId('img'),
+			bytes,
+			contentType,
+			extension,
+			src: url,
+			widthEmu: Math.round(width * EMU_PER_PX),
+			heightEmu: Math.round(height * EMU_PER_PX),
+			name: file.name
+		};
+		if (at) selection = at;
+		run((state) => insertImage(state, image, commandOptions()), { needsSelection: false });
+	}
+
+	function setImageWidth(widthPx: number): void {
+		const image = selectedImage;
+		if (!image || !canEdit || !Number.isFinite(widthPx) || widthPx <= 0) return;
+		const width = Math.min(Math.max(16, Math.round(widthPx)), 4000);
+		const ratio = image.heightEmu / image.widthEmu;
+		run((state) => resizeImage(state, image.key, width * EMU_PER_PX, width * ratio * EMU_PER_PX));
+	}
+
+	// Selection frame and resize handle over the selected image.
+	$effect(() => {
+		const image = selectedImage;
+		const root = contentEl;
+		const page = pageEl;
+		void blocks;
+		void zoomScale;
+		if (!image || !root || !page || !canEdit) {
+			imageBox = null;
+			return;
+		}
+		const img = root.querySelector(`[data-image-key="${image.key}"] img`);
+		if (!img) {
+			imageBox = null;
+			return;
+		}
+		const outer = page.getBoundingClientRect();
+		const rect = img.getBoundingClientRect();
+		imageBox = { left: rect.left - outer.left, top: rect.top - outer.top, width: rect.width, height: rect.height };
+	});
+
+	function startResize(event: PointerEvent): void {
+		const image = selectedImage;
+		const img = contentEl?.querySelector<HTMLImageElement>(`[data-image-key="${image?.key}"] img`);
+		if (!image || !img || !canEdit) return;
+		event.preventDefault();
+		const scale = zoomScale / 100;
+		const startX = event.clientX;
+		const startWidth = image.widthEmu / EMU_PER_PX;
+		const ratio = image.heightEmu / image.widthEmu;
+		const startBox = imageBox;
+		let width = startWidth;
+		const move = (moveEvent: PointerEvent) => {
+			width = Math.min(Math.max(16, startWidth + (moveEvent.clientX - startX) / scale), 4000);
+			img.style.width = `${width}px`;
+			img.style.height = `${width * ratio}px`;
+			if (startBox) imageBox = { ...startBox, width: width * scale, height: width * ratio * scale };
+		};
+		const end = () => {
+			window.removeEventListener('pointermove', move);
+			window.removeEventListener('pointerup', end);
+			window.removeEventListener('pointercancel', end);
+			if (Math.round(width) !== Math.round(startWidth)) setImageWidth(width);
+		};
+		window.addEventListener('pointermove', move);
+		window.addEventListener('pointerup', end);
+		window.addEventListener('pointercancel', end);
+	}
+
+	// --- Files ---------------------------------------------------------------------------
 
 	function handleUpload(event: Event): void {
 		const input = event.currentTarget as HTMLInputElement;
@@ -354,6 +874,7 @@
 	}
 
 	function downloadBlob(blob: Blob, name: string): void {
+		if (typeof URL.createObjectURL !== 'function') return;
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
@@ -366,17 +887,16 @@
 	}
 
 	async function handleExport(): Promise<void> {
-		const editor = editorEl;
-		if (!editor || exporting) return;
+		const opened = pkg;
+		if (!opened || exporting) return;
 		exporting = true;
+		exportError = '';
 		try {
-			const bytes = await exportDocxBytes(elementToBlocks(editor));
+			const bytes = await exportDocxPackage(opened, blocks);
 			onExport?.(bytes);
-			const blob = new Blob([bytes as BlobPart], { type: EXPORT_MIME_TYPE });
-			downloadBlob(blob, ensureDocxExtension(displayFileName));
+			downloadBlob(new Blob([bytes as BlobPart], { type: DOCX_MIME_TYPE }), ensureDocxExtension(displayFileName));
 		} catch (failure) {
-			errorMessage = failure instanceof Error ? failure.message : String(failure);
-			status = 'error';
+			exportError = failure instanceof Error ? failure.message : String(failure);
 		} finally {
 			exporting = false;
 		}
@@ -385,7 +905,45 @@
 	function handleToggleDark(): void {
 		toggleIsDark(isDark, onIsDarkChange);
 	}
+
+	const keepSelection = (event: MouseEvent) => event.preventDefault();
 </script>
+
+<svelte:document onselectionchange={handleSelectionChange} />
+
+{#snippet icon(name: IconName)}
+	<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" class="docx-icon">
+		{#if name === 'undo'}
+			<path d="M5 3 2 6l3 3M2 6h8a4 4 0 0 1 0 8H7" />
+		{:else if name === 'redo'}
+			<path d="m11 3 3 3-3 3m3-3H6a4 4 0 0 0 0 8h3" />
+		{:else if name === 'left'}
+			<path d="M2 4h12M2 7h8M2 10h12M2 13h8" />
+		{:else if name === 'center'}
+			<path d="M2 4h12M4 7h8M2 10h12M4 13h8" />
+		{:else if name === 'right'}
+			<path d="M2 4h12M6 7h8M2 10h12M6 13h8" />
+		{:else if name === 'justify'}
+			<path d="M2 4h12M2 7h12M2 10h12M2 13h12" />
+		{:else if name === 'bullets'}
+			<path d="M6 4h8M6 8h8M6 12h8M2.5 4h.5M2.5 8h.5M2.5 12h.5" stroke-width="2" />
+		{:else if name === 'numbers'}
+			<path d="M6 4h8M6 8h8M6 12h8M2 2.5h1V6M2 9h2l-2 3h2" />
+		{:else if name === 'image'}
+			<path d="M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3" />
+		{:else if name === 'table'}
+			<path d="M2 3h12v10H2zM2 6.5h12M2 10h12M6 3v10M10 3v10" />
+		{:else if name === 'import'}
+			<path d="M8 11V3M5 6l3-3 3 3M3 13h10" />
+		{:else if name === 'download'}
+			<path d="M8 3v8M5 8l3 3 3-3M3 13h10" />
+		{:else if name === 'changes'}
+			<path d="M3 2h7l3 3v9H3zM6 8h4M8 6v4M6 11.5h4" />
+		{:else if name === 'track'}
+			<path d="M3 13v-2.5L10.5 3 13 5.5 5.5 13zM9 4.5 11.5 7" />
+		{/if}
+	</svg>
+{/snippet}
 
 <div
 	data-testid="docx-editor"
@@ -394,53 +952,312 @@
 >
 	{#if showToolbar}
 		<div class="docx-editor-toolbar" role="toolbar" aria-label="Document formatting">
-			<button type="button" disabled={readOnly || status !== 'ready'} onclick={() => applyFormat('bold')}>
-				Bold
+			<button
+				type="button"
+				role="switch"
+				aria-checked={isDark}
+				disabled={!ready}
+				onclick={handleToggleDark}
+			>
+				Toggle dark mode
 			</button>
 			<button
 				type="button"
-				disabled={readOnly || status !== 'ready'}
-				onclick={() => applyFormat('italic')}
+				class="icon"
+				aria-label="Show tracked changes"
+				title="Show tracked changes"
+				aria-pressed={showTrackedChanges}
+				disabled={!ready}
+				onclick={() => (showTrackedChanges = !showTrackedChanges)}
 			>
-				Italic
+				{@render icon('changes')}
 			</button>
-			<label class="docx-editor-block-style">
-				Block style
-				<select
-					aria-label="Block style"
-					bind:value={blockStyle}
-					disabled={readOnly || status !== 'ready'}
-					onchange={handleBlockStyle}
+			<button
+				type="button"
+				class="icon"
+				aria-label="Track changes"
+				title="Track changes (suggesting mode)"
+				aria-pressed={trackChanges}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => (trackChanges = !trackChanges)}
+			>
+				{@render icon('track')}
+			</button>
+			<!-- Like upstream's Import DOCX: disabled only while a document is importing. -->
+			<button
+				type="button"
+				class="icon"
+				aria-label="Import DOCX"
+				title="Import DOCX"
+				disabled={status === 'loading'}
+				onclick={() => fileInputEl?.click()}
+			>
+				{@render icon('import')}
+			</button>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Download DOCX"
+				title="Download DOCX"
+				aria-busy={exporting}
+				disabled={!ready || exporting}
+				onclick={handleExport}
+			>
+				{@render icon('download')}
+			</button>
+			<span class="docx-separator" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Undo"
+				title="Undo"
+				disabled={!canEdit || !canUndo(history)}
+				onmousedown={keepSelection}
+				onclick={undoEdit}
+			>
+				{@render icon('undo')}
+			</button>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Redo"
+				title="Redo"
+				disabled={!canEdit || !canRedo(history)}
+				onmousedown={keepSelection}
+				onclick={redoEdit}
+			>
+				{@render icon('redo')}
+			</button>
+			<span class="docx-separator" aria-hidden="true"></span>
+			<select
+				aria-label="Paragraph style"
+				title="Paragraph style"
+				value={styleValue}
+				disabled={!canEdit}
+				onchange={(event) => {
+					const value = selectValue(event);
+					run((state) => setParagraphStyle(state, value === defaultStyleId ? undefined : value));
+				}}
+			>
+				{#each styleChoices as option (option.id)}
+					<option value={option.id}>{option.label}</option>
+				{/each}
+			</select>
+			<select
+				aria-label="Font family"
+				title="Font family"
+				value={fontValue}
+				disabled={!canEdit}
+				onchange={(event) => patchRun({ fontFamily: selectValue(event) || null })}
+			>
+				{#if !fontValue}
+					<option value="">Font</option>
+				{/if}
+				{#each fontChoices as family (family)}
+					<option value={family}>{family}</option>
+				{/each}
+			</select>
+			<select
+				aria-label="Font size"
+				title="Font size"
+				value={sizeValue}
+				disabled={!canEdit}
+				onchange={(event) => patchRun({ fontSizePt: Number(selectValue(event)) || null })}
+			>
+				{#if !sizeValue}
+					<option value="">Size</option>
+				{/if}
+				{#each sizeChoices as size (size)}
+					<option value={String(size)}>{size} pt</option>
+				{/each}
+			</select>
+			<select
+				aria-label="Line spacing"
+				title="Line spacing"
+				value={lineValue}
+				disabled={!canEdit}
+				onchange={(event) => {
+					const value = Number(selectValue(event));
+					if (value > 0) run((state) => setLineSpacing(state, value));
+				}}
+			>
+				{#if !lineValue}
+					<option value="">Spacing</option>
+				{/if}
+				{#each lineChoices as spacing (spacing)}
+					<option value={String(spacing)}>{spacing}x</option>
+				{/each}
+			</select>
+			<span class="docx-separator" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Bold"
+				title="Bold"
+				aria-pressed={displayStyle.bold}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleFlag('bold')}><b>B</b></button
+			>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Italic"
+				title="Italic"
+				aria-pressed={displayStyle.italic}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleFlag('italic')}><i>I</i></button
+			>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Underline"
+				title="Underline"
+				aria-pressed={displayStyle.underline}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleFlag('underline')}><u>U</u></button
+			>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Strikethrough"
+				title="Strikethrough"
+				aria-pressed={displayStyle.strike}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleFlag('strike')}><s>S</s></button
+			>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Superscript"
+				title="Superscript"
+				aria-pressed={displayStyle.verticalAlign === 'superscript'}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleScript('superscript')}>x<sup>2</sup></button
+			>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Subscript"
+				title="Subscript"
+				aria-pressed={displayStyle.verticalAlign === 'subscript'}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => toggleScript('subscript')}>x<sub>2</sub></button
+			>
+			<span class="docx-separator" aria-hidden="true"></span>
+			<input
+				type="color"
+				class="docx-color"
+				aria-label="Text color"
+				title="Text color"
+				value={displayStyle.color ?? '#000000'}
+				disabled={!canEdit}
+				onchange={(event) => patchRun({ color: selectValue(event).toLowerCase() })}
+			/>
+			<select
+				aria-label="Highlight color"
+				title="Highlight color"
+				value={highlightValue}
+				disabled={!canEdit}
+				onchange={(event) => patchRun({ highlight: selectValue(event) || null })}
+			>
+				<option value="">No highlight</option>
+				{#each HIGHLIGHT_COLORS as option (option.value)}
+					<option value={option.value}>{option.label}</option>
+				{/each}
+				{#if highlightValue && !HIGHLIGHT_COLORS.some((option) => option.value === highlightValue)}
+					<option value={highlightValue}>{highlightValue}</option>
+				{/if}
+			</select>
+			<span class="docx-separator" aria-hidden="true"></span>
+			{#each ALIGN_BUTTONS as [value, label] (value)}
+				<button
+					type="button"
+					class="icon"
+					aria-label={label}
+					title={label}
+					aria-pressed={alignValue === value}
+					disabled={!canEdit}
+					onmousedown={keepSelection}
+					onclick={() => run((state) => setAlignment(state, value))}
 				>
-					<option value="p">Paragraph</option>
-					<option value="h1">Heading 1</option>
-					<option value="h2">Heading 2</option>
-					<option value="h3">Heading 3</option>
-				</select>
-			</label>
+					{@render icon(value)}
+				</button>
+			{/each}
+			<span class="docx-separator" aria-hidden="true"></span>
 			<button
 				type="button"
-				disabled={readOnly || status !== 'ready'}
-				onclick={() => applyFormat('insertUnorderedList')}
+				class="icon"
+				aria-label="Bulleted list"
+				title="Bulleted list"
+				aria-pressed={listValue === 'bullet'}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() =>
+					run((state) =>
+						toggleList(state, 'bullet', { bulletNumId: pkg?.numbering.bulletNumId })
+					)}
 			>
-				Bulleted list
+				{@render icon('bullets')}
 			</button>
 			<button
 				type="button"
-				disabled={readOnly || status !== 'ready'}
-				onclick={() => applyFormat('insertOrderedList')}
+				class="icon"
+				aria-label="Numbered list"
+				title="Numbered list"
+				aria-pressed={listValue === 'number'}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() =>
+					run((state) =>
+						toggleList(state, 'number', { numberNumId: pkg?.numbering.numberNumId })
+					)}
 			>
-				Numbered list
+				{@render icon('numbers')}
 			</button>
+			<span class="docx-separator" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Insert image"
+				title="Insert image"
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() => imageInputEl?.click()}
+			>
+				{@render icon('image')}
+			</button>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Insert table"
+				title="Insert table"
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={() =>
+					run((state) => insertTable(state, 3, 3, { widthTwips: contentWidthPx * TWIPS_PER_PX }), {
+						needsSelection: false
+					})}
+			>
+				{@render icon('table')}
+			</button>
+			<span class="docx-separator" aria-hidden="true"></span>
 			<button
 				type="button"
 				aria-label="Zoom out"
-				disabled={status !== 'ready' || zoomIndex <= 0}
+				title="Zoom out"
+				disabled={!ready || zoomIndex <= 0}
 				onclick={() => (zoomScale = ZOOM_OPTIONS[zoomIndex - 1])}
 			>
 				−
 			</button>
-			<select aria-label="Zoom level" disabled={status !== 'ready'} bind:value={zoomScale}>
+			<select aria-label="Zoom level" disabled={!ready} bind:value={zoomScale}>
 				{#each ZOOM_OPTIONS as value (value)}
 					<option {value}>{value}%</option>
 				{/each}
@@ -448,28 +1265,53 @@
 			<button
 				type="button"
 				aria-label="Zoom in"
-				disabled={status !== 'ready' || zoomIndex >= ZOOM_OPTIONS.length - 1}
+				title="Zoom in"
+				disabled={!ready || zoomIndex >= ZOOM_OPTIONS.length - 1}
 				onclick={() => (zoomScale = ZOOM_OPTIONS[zoomIndex + 1])}
 			>
 				+
 			</button>
-			<!-- Like upstream's Import DOCX: disabled only while a document is importing. -->
-			<button type="button" disabled={status === 'loading'} onclick={() => fileInputEl?.click()}>
-				Upload
-			</button>
-			<button type="button" disabled={status !== 'ready' || exporting} onclick={handleExport}>
-				{exporting ? 'Exporting…' : 'Export .docx'}
-			</button>
-			<button
-				type="button"
-				role="switch"
-				aria-checked={isDark}
-				disabled={status !== 'ready'}
-				onclick={handleToggleDark}
-			>
-				Toggle dark mode
-			</button>
+			{#if table && canEdit}
+				<div class="docx-context" role="group" aria-label="Table">
+					<span class="docx-context-label">Table</span>
+					<button type="button" onmousedown={keepSelection} onclick={() => run((state) => insertTableRow(state, 'above'))}>
+						Insert row above
+					</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run((state) => insertTableRow(state, 'below'))}>
+						Insert row below
+					</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run((state) => insertTableColumn(state, 'left'))}>
+						Insert column left
+					</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run((state) => insertTableColumn(state, 'right'))}>
+						Insert column right
+					</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run(deleteTableRow)}>Delete row</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run(deleteTableColumn)}>Delete column</button>
+					<button type="button" onmousedown={keepSelection} onclick={() => run(deleteTable)}>Delete table</button>
+				</div>
+			{/if}
+			{#if selectedImage && canEdit}
+				<div class="docx-context" role="group" aria-label="Image">
+					<span class="docx-context-label">Image</span>
+					<label class="docx-field">
+						Width
+						<input
+							type="number"
+							aria-label="Image width"
+							min="16"
+							max="4000"
+							value={Math.round(selectedImage.widthEmu / EMU_PER_PX)}
+							onchange={(event) => setImageWidth(Number(selectValue(event)))}
+						/>
+						px
+					</label>
+				</div>
+			{/if}
 		</div>
+		{#if exportError}
+			<p class="docx-editor-notice" role="alert">Download failed: {exportError}</p>
+		{/if}
 	{/if}
 	<input
 		bind:this={fileInputEl}
@@ -478,6 +1320,14 @@
 		accept={DOCX_UPLOAD_ACCEPT}
 		hidden
 		onchange={handleUpload}
+	/>
+	<input
+		bind:this={imageInputEl}
+		data-testid="docx-editor-image-input"
+		type="file"
+		accept={IMAGE_UPLOAD_ACCEPT}
+		hidden
+		onchange={handleImageFile}
 	/>
 	{#if status === 'idle'}
 		<div class="docx-editor-empty">
@@ -497,21 +1347,56 @@
 			<p class="docx-state-hint">{errorMessage}</p>
 		</div>
 	{/if}
-	{#if status !== 'idle'}
-		<div
-			bind:this={editorEl}
-			data-testid="docx-editor-content"
-			class="docx-editor-content"
-			style={`zoom: ${zoomScale}%;`}
-			hidden={status !== 'ready'}
-			contenteditable={readOnly ? 'false' : 'true'}
-			spellcheck="false"
-			role="textbox"
-			aria-label="Document editor"
-			aria-readonly={readOnly}
-		></div>
-	{/if}
-	<div bind:this={hiddenEl} class="docx-editor-hidden" aria-hidden="true"></div>
+	<div class="docx-editor-body" hidden={!ready}>
+		<div class="docx-editor-scroll">
+			<div class="docx-editor-page" bind:this={pageEl}>
+				<div
+					bind:this={contentEl}
+					data-testid="docx-editor-content"
+					class="docx-editor-content"
+					style={`zoom: ${zoomScale}%;` +
+						(layout
+							? ` width: ${layout.widthPx}px; min-height: ${layout.heightPx}px; padding: ${layout.margins.top}px ${layout.margins.right}px ${layout.margins.bottom}px ${layout.margins.left}px;`
+							: '')}
+					contenteditable={canEdit ? 'true' : 'false'}
+					spellcheck="true"
+					role="textbox"
+					tabindex="0"
+					aria-label="Document editor"
+					aria-multiline="true"
+					aria-readonly={!canEdit}
+					onbeforeinput={handleBeforeInput}
+					oncompositionstart={handleCompositionStart}
+					oncompositionend={handleCompositionEnd}
+					onkeydown={handleKeydown}
+					onpaste={handlePaste}
+					oncut={handleCut}
+					onclick={handleContentClick}
+					ondrop={(event) => event.preventDefault()}
+					ondragstart={(event) => event.preventDefault()}
+				></div>
+				{#if imageBox}
+					<div
+						class="docx-image-frame"
+						style={`left: ${imageBox.left}px; top: ${imageBox.top}px; width: ${imageBox.width}px; height: ${imageBox.height}px;`}
+						aria-hidden="true"
+					>
+						<span class="docx-image-handle" role="presentation" onpointerdown={startResize}></span>
+					</div>
+				{/if}
+			</div>
+		</div>
+		{#if showTrackedChanges}
+			<DocxChangesPanel
+				{changes}
+				disabled={!canEdit}
+				onAccept={(id) => run((state) => acceptChange(state, id), { needsSelection: false })}
+				onReject={(id) => run((state) => rejectChange(state, id), { needsSelection: false })}
+				onAcceptAll={() => run(acceptAllChanges, { needsSelection: false })}
+				onRejectAll={() => run(rejectAllChanges, { needsSelection: false })}
+			/>
+		{/if}
+	</div>
 </div>
 
 <style>
@@ -534,32 +1419,102 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 0.25rem;
 	}
 	.docx-editor-toolbar button,
-	.docx-editor-toolbar select {
+	.docx-editor-toolbar select,
+	.docx-field input {
 		font: inherit;
-		font-size: 0.875rem;
-		padding: 0.25rem 0.625rem;
+		font-size: 0.8125rem;
+		height: 1.875rem;
+		padding: 0 0.5rem;
 		border: 1px solid #d1d5db;
 		border-radius: 0.375rem;
 		background: #f9fafb;
 		color: inherit;
 	}
+	.docx-editor-toolbar button.icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 1.875rem;
+		padding: 0 0.375rem;
+	}
+	.docx-editor-toolbar button[aria-pressed='true'] {
+		background: #dbeafe;
+		border-color: #93c5fd;
+	}
 	.docx-editor.dark .docx-editor-toolbar button,
-	.docx-editor.dark .docx-editor-toolbar select {
+	.docx-editor.dark .docx-editor-toolbar select,
+	.docx-editor.dark .docx-field input {
 		background: #1f2937;
 		border-color: #4b5563;
 	}
+	.docx-editor.dark .docx-editor-toolbar button[aria-pressed='true'] {
+		background: #1e3a8a;
+		border-color: #3b82f6;
+	}
 	.docx-editor-toolbar button:disabled,
-	.docx-editor-toolbar select:disabled {
+	.docx-editor-toolbar select:disabled,
+	.docx-color:disabled {
 		opacity: 0.5;
 	}
-	.docx-editor-block-style {
+	.docx-icon {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.5;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	.docx-separator {
+		width: 1px;
+		height: 1.25rem;
+		margin: 0 0.25rem;
+		background: #d1d5db;
+	}
+	.docx-editor.dark .docx-separator {
+		background: #4b5563;
+	}
+	.docx-color {
+		width: 2rem;
+		height: 1.875rem;
+		padding: 0.125rem;
+		border: 1px solid #d1d5db;
+		border-radius: 0.375rem;
+		background: transparent;
+	}
+	.docx-context {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem;
+		flex-basis: 100%;
+		padding-top: 0.25rem;
+	}
+	.docx-context-label {
+		font-size: 0.75rem;
+		font-weight: 600;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		opacity: 0.7;
+		margin-right: 0.25rem;
+	}
+	.docx-field {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.375rem;
-		font-size: 0.875rem;
+		font-size: 0.8125rem;
+	}
+	.docx-field input {
+		width: 5rem;
+	}
+	.docx-editor-notice {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: #b91c1c;
+	}
+	.docx-editor.dark .docx-editor-notice {
+		color: #f87171;
 	}
 	.docx-editor-empty {
 		padding: 2rem 1rem;
@@ -569,29 +1524,161 @@
 		font-size: 0.875rem;
 		opacity: 0.75;
 	}
+	.docx-editor-body {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: 0.75rem;
+	}
+	.docx-editor-body[hidden] {
+		display: none;
+	}
+	.docx-editor-scroll {
+		flex: 1 1 32rem;
+		min-width: 0;
+		max-height: 80vh;
+		overflow: auto;
+		padding: 1rem;
+		border-radius: 0.375rem;
+		background: #f3f4f6;
+	}
+	.docx-editor.dark .docx-editor-scroll {
+		background: #030712;
+	}
+	.docx-editor-page {
+		position: relative;
+		width: max-content;
+		max-width: none;
+		margin: 0 auto;
+	}
 	.docx-editor-content {
+		box-sizing: border-box;
 		min-height: 16rem;
 		padding: 1rem;
-		border: 1px solid #e5e7eb;
-		border-radius: 0.375rem;
 		background: #ffffff;
 		color: #111827;
+		box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
+		font-family: Calibri, Carlito, sans-serif;
+		font-size: 11pt;
+		line-height: 1.25;
+		overflow-wrap: break-word;
 	}
 	.docx-editor-content:focus {
 		outline: 2px solid #3b82f6;
-		outline-offset: -1px;
+		outline-offset: 2px;
 	}
 	.docx-editor.dark .docx-editor-content {
-		background: #030712;
+		background: #111827;
 		color: #f3f4f6;
-		border-color: #374151;
 	}
-	.docx-editor-hidden {
+	/* Blocks are created by render.ts, outside Svelte's scoping. */
+	.docx-editor-content > :global([data-block-id]) {
+		content-visibility: auto;
+		contain-intrinsic-size: auto 1.5em;
+	}
+	.docx-editor-content :global(p[data-kind='paragraph']) {
+		position: relative;
+		margin: 0 0 0.5em;
+		white-space: pre-wrap;
+		tab-size: 4;
+	}
+	.docx-editor-content :global(p[data-heading]) {
+		margin-top: 0.75em;
+	}
+	.docx-editor-content :global(p[data-marker]::before) {
+		content: attr(data-marker);
+		display: inline-block;
+		width: 1.5em;
+		margin-left: -1.5em;
+	}
+	.docx-editor-content :global(table[data-kind='table']) {
+		border-collapse: collapse;
+		table-layout: fixed;
+		margin: 0 0 0.5em;
+	}
+	.docx-editor-content :global(td) {
+		border: 1px solid #9ca3af;
+		padding: 2px 6px;
+		vertical-align: top;
+	}
+	.docx-editor-content :global(td p[data-kind='paragraph']) {
+		margin: 0;
+	}
+	.docx-editor-content :global(div[data-kind='opaque']) {
+		margin: 0 0 0.5em;
+		padding: 0.25rem 0.5rem;
+		border: 1px dashed #9ca3af;
+		border-radius: 0.25rem;
+		color: #4b5563;
+		background: #f9fafb;
+		cursor: default;
+	}
+	.docx-editor.dark .docx-editor-content :global(div[data-kind='opaque']) {
+		color: #d1d5db;
+		background: #1f2937;
+	}
+	.docx-editor-content :global([data-atom='image'] img) {
+		vertical-align: bottom;
+		max-width: none;
+		cursor: pointer;
+	}
+	.docx-editor-content :global([data-atom='image'][data-placeholder]) {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		border: 1px dashed #9ca3af;
+		font-size: 0.75rem;
+	}
+	.docx-editor-content :global([data-atom='opaque']) {
+		padding: 0 0.125rem;
+		border-radius: 0.125rem;
+		background: rgb(107 114 128 / 0.15);
+		font-size: 0.85em;
+	}
+	.docx-editor-content :global([data-opaque='footnoteReference']),
+	.docx-editor-content :global([data-opaque='endnoteReference']) {
+		vertical-align: super;
+		font-size: 0.7em;
+		background: none;
+	}
+	.docx-editor-content :global([data-opaque='br']) {
+		display: block;
+		margin: 0.5em 0;
+		border-top: 1px dashed #9ca3af;
+		background: none;
+		text-align: center;
+		font-size: 0.7em;
+		opacity: 0.7;
+	}
+	.docx-editor-content :global([data-link]) {
+		color: #0563c1;
+		text-decoration-line: underline;
+	}
+	.docx-editor-content :global([data-change='insertion']) {
+		background-color: rgb(34 197 94 / 0.16);
+		text-decoration-color: #15803d;
+	}
+	.docx-editor-content :global([data-change='deletion']) {
+		background-color: rgb(239 68 68 / 0.14);
+		text-decoration-color: #dc2626;
+	}
+	.docx-image-frame {
 		position: absolute;
-		left: -10000px;
-		top: 0;
-		width: 40rem;
-		visibility: hidden;
+		box-sizing: border-box;
+		border: 2px solid #3b82f6;
 		pointer-events: none;
+	}
+	.docx-image-handle {
+		position: absolute;
+		right: -6px;
+		bottom: -6px;
+		width: 10px;
+		height: 10px;
+		border: 2px solid #ffffff;
+		border-radius: 2px;
+		background: #3b82f6;
+		cursor: nwse-resize;
+		pointer-events: auto;
+		touch-action: none;
 	}
 </style>

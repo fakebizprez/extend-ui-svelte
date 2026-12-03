@@ -1,7 +1,51 @@
 // MIT License — Svelte 5 port of Extend UI docx-editor. Upstream: extend-hq/ui (MIT).
-// Pure .docx export helpers: editor blocks become a minimal Word package built
-// with jszip (MIT). This module is DOM-free; jszip loads through a dynamic
-// import() inside exportDocxBytes so importing this module has no side effects.
+// .docx export.
+//
+// exportDocxPackage (what the editor uses) patches the edited body into the
+// package it was opened from: every part it does not change (styles,
+// numbering, headers, footers, footnotes, comments, settings, theme, custom
+// XML, media) is copied byte for byte, and inside word/document.xml untouched
+// blocks are written back verbatim. Edited paragraphs keep their unknown
+// properties and opaque content (see ./model.ts). It needs DOMParser and
+// XMLSerializer, so it runs in the browser (jsdom in tests).
+//
+// blocksToDocumentXml / buildDocxParts / exportDocxBytes are the earlier
+// DOM-free builder of a minimal package from plain blocks, kept for callers
+// that build documents from scratch. jszip (MIT) loads through a dynamic
+// import() so importing this module has no side effects.
+
+import {
+	A_NS,
+	childElements,
+	firstChild,
+	isPristine,
+	listParagraphs,
+	PIC_NS,
+	R_NS,
+	W_NS,
+	wAttr,
+	WP_NS,
+	XML_NS,
+	type BlockNode,
+	type ChangeMark,
+	type ImageData,
+	type Inline,
+	type ParagraphNode,
+	type ParagraphProps,
+	type RunStyle,
+	type TableCell,
+	type TableNode,
+	type TableRow
+} from './model.js';
+import { DEFAULT_HEADING_PREVIEW_RUN_STYLES, FALLBACK_PARAGRAPH_STYLES } from './formatting.js';
+import {
+	CONTENT_TYPES_NS,
+	REL_TYPE_BASE,
+	RELATIONSHIPS_NS,
+	resolvePartPath,
+	type DocxPackage,
+	type ZipArchive
+} from './package.js';
 
 /** One styled text run inside an editor block. */
 export interface DocxEditorRun {
@@ -180,4 +224,846 @@ export async function exportDocxBytes(blocks: DocxEditorBlock[]): Promise<Uint8A
 		zip.file(path, content);
 	}
 	return await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+// ---------------------------------------------------------------------------
+// Plain blocks <-> HTML, for the minimal builder (the editor itself no longer
+// uses these; kept for callers of the earlier API).
+
+const BLOCK_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,div';
+
+function isBoldElement(element: Element): boolean {
+	const tag = element.tagName.toLowerCase();
+	if (tag === 'strong' || tag === 'b') return true;
+	const weight = (element as HTMLElement).style?.fontWeight ?? '';
+	return weight === 'bold' || (Number(weight) >= 600 && weight !== '');
+}
+
+function isItalicElement(element: Element): boolean {
+	const tag = element.tagName.toLowerCase();
+	if (tag === 'em' || tag === 'i') return true;
+	const style = (element as HTMLElement).style?.fontStyle ?? '';
+	return style === 'italic' || style === 'oblique';
+}
+
+function collectRuns(block: Element): DocxEditorRun[] {
+	const runs: DocxEditorRun[] = [];
+	const walker = block.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+	for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+		const text = node.textContent ?? '';
+		if (text === '') continue;
+		let bold = false;
+		let italic = false;
+		for (let ancestor = node.parentElement; ancestor && ancestor !== block.parentElement; ancestor = ancestor.parentElement) {
+			if (!bold && isBoldElement(ancestor)) bold = true;
+			if (!italic && isItalicElement(ancestor)) italic = true;
+			if (ancestor === block) break;
+		}
+		runs.push({ text, bold, italic });
+	}
+	return runs;
+}
+
+function blockTypeForElement(element: Element): DocxEditorBlockType {
+	const tag = element.tagName.toLowerCase();
+	if (tag === 'h1') return 'heading1';
+	if (tag === 'h2') return 'heading2';
+	if (tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') return 'heading3';
+	if (tag === 'li') return element.closest('ol') ? 'number' : 'bullet';
+	return 'paragraph';
+}
+
+/**
+ * Extracts plain blocks from rendered HTML. Only leaf block elements become
+ * blocks, so wrapper divs are never duplicated as paragraphs.
+ */
+export function elementToBlocks(root: HTMLElement): DocxEditorBlock[] {
+	const blocks: DocxEditorBlock[] = [];
+	for (const candidate of Array.from(root.querySelectorAll(BLOCK_SELECTOR))) {
+		if (candidate.querySelector(BLOCK_SELECTOR)) continue;
+		blocks.push({ type: blockTypeForElement(candidate), runs: collectRuns(candidate) });
+	}
+	return blocks;
+}
+
+function runToEditorHtml(run: DocxEditorRun): string {
+	let html = escapeXml(run.text);
+	if (run.italic) html = `<em>${html}</em>`;
+	if (run.bold) html = `<strong>${html}</strong>`;
+	return html;
+}
+
+/** Serializes plain blocks to HTML, grouping consecutive list items. */
+export function blocksToEditorHtml(blocks: DocxEditorBlock[]): string {
+	let html = '';
+	let openList: 'ul' | 'ol' | null = null;
+	const closeList = (): void => {
+		if (openList) html += openList === 'ul' ? '</ul>' : '</ol>';
+		openList = null;
+	};
+	for (const block of blocks) {
+		const inner = block.runs.map(runToEditorHtml).join('');
+		if (block.type === 'bullet' || block.type === 'number') {
+			const list = block.type === 'bullet' ? 'ul' : 'ol';
+			if (openList !== list) {
+				closeList();
+				html += list === 'ul' ? '<ul>' : '<ol>';
+				openList = list;
+			}
+			html += `<li>${inner}</li>`;
+			continue;
+		}
+		closeList();
+		if (block.type === 'heading1') html += `<h1>${inner}</h1>`;
+		else if (block.type === 'heading2') html += `<h2>${inner}</h2>`;
+		else if (block.type === 'heading3') html += `<h3>${inner}</h3>`;
+		else html += `<p>${inner}</p>`;
+	}
+	closeList();
+	return html;
+}
+
+// ---------------------------------------------------------------------------
+// Patching export
+
+const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
+const IMAGE_REL = `${REL_TYPE_BASE}/image`;
+const NUMBERING_REL = `${REL_TYPE_BASE}/numbering`;
+const NUMBERING_CONTENT_TYPE =
+	'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml';
+const STYLES_REL = `${REL_TYPE_BASE}/styles`;
+const STYLES_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml';
+
+// Child order of w:pPr, w:rPr and w:tcPr (ECMA-376 Part 1, 17.3.1.26, 17.3.2.28,
+// 17.4.70); new properties are inserted where Word expects them.
+const PPR_ORDER = [
+	'pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr',
+	'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap',
+	'overflowPunct', 'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd',
+	'snapToGrid', 'spacing', 'ind', 'contextualSpacing', 'mirrorIndents', 'suppressOverlap', 'jc',
+	'textDirection', 'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId', 'cnfStyle', 'rPr',
+	'sectPr', 'pPrChange'
+];
+const RPR_ORDER = [
+	'ins', 'del', 'moveFrom', 'moveTo', 'rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps',
+	'smallCaps', 'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint', 'noProof',
+	'snapToGrid', 'vanish', 'webHidden', 'color', 'spacing', 'w', 'kern', 'position', 'sz', 'szCs',
+	'highlight', 'u', 'effect', 'bdr', 'shd', 'fitText', 'vertAlign', 'rtl', 'cs', 'em', 'lang',
+	'eastAsianLayout', 'specVanish', 'oMath', 'rPrChange'
+];
+const TCPR_ORDER = [
+	'cnfStyle', 'tcW', 'gridSpan', 'hMerge', 'vMerge', 'tcBorders', 'shd', 'noWrap', 'tcMar',
+	'textDirection', 'tcFitText', 'vAlign', 'hideMark', 'headers', 'cellIns', 'cellDel',
+	'cellMerge', 'tcPrChange'
+];
+
+interface NewImage {
+	relId: string;
+	/** Zip path, e.g. word/media/image2.png. */
+	path: string;
+	/** Relationship target relative to the main document part. */
+	target: string;
+	bytes: Uint8Array;
+	contentType: string;
+	extension: string;
+}
+
+/** State of one export run. */
+interface Writer {
+	pkg: DocxPackage;
+	doc: XMLDocument;
+	/** w:numId for new lists of each kind. */
+	numIds: Partial<Record<'bullet' | 'number', string>>;
+	newImages: Map<string, NewImage>;
+	takenPaths: Set<string>;
+	takenRelIds: Set<string>;
+	nextRelNumber: number;
+	nextDocPrId: number;
+}
+
+// --- XML helpers ------------------------------------------------------------
+
+function wEl(doc: Document, name: string, attrs: Record<string, string> = {}, children: Node[] = []): Element {
+	const element = doc.createElementNS(W_NS, `w:${name}`);
+	for (const [key, value] of Object.entries(attrs)) element.setAttributeNS(W_NS, `w:${key}`, value);
+	for (const child of children) element.appendChild(child);
+	return element;
+}
+
+function setW(element: Element, name: string, value: string): void {
+	element.setAttributeNS(W_NS, `w:${name}`, value);
+}
+
+function removeW(element: Element, name: string): void {
+	element.removeAttributeNS(W_NS, name);
+}
+
+function copyAttributes(from: Element, to: Element): void {
+	for (const attr of Array.from(from.attributes)) {
+		if (attr.namespaceURI) to.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+		else to.setAttribute(attr.name, attr.value);
+	}
+}
+
+/** Inserts a w: child at its schema position (before the first later sibling). */
+function insertOrdered(parent: Element, child: Element, order: readonly string[]): Element {
+	const rank = order.indexOf(child.localName);
+	for (let node = parent.firstElementChild; node; node = node.nextElementSibling) {
+		if (node.namespaceURI === W_NS && order.indexOf(node.localName) > rank) {
+			parent.insertBefore(child, node);
+			return child;
+		}
+	}
+	parent.appendChild(child);
+	return child;
+}
+
+function ensureChild(parent: Element, name: string, order: readonly string[]): Element {
+	return firstChild(parent, name) ?? insertOrdered(parent, wEl(parent.ownerDocument, name), order);
+}
+
+function removeChildren(parent: Element, name: string): void {
+	for (const child of childElements(parent, name)) child.remove();
+}
+
+function parseXmlText(text: string): XMLDocument {
+	return new DOMParser().parseFromString(text, 'application/xml');
+}
+
+/** The XML declaration (and the whitespace after it) a part starts with. */
+function declarationOf(text: string | null): string {
+	return /^\s*<\?xml[^?]*\?>\s*/.exec(text ?? '')?.[0] ?? XML_DECLARATION;
+}
+
+function serializeXml(doc: Document, declaration: string): string {
+	const xml = new XMLSerializer().serializeToString(doc);
+	return xml.startsWith('<?xml') ? xml : declaration + xml;
+}
+
+// --- Paragraph and run properties --------------------------------------------
+
+function sameList(a: ParagraphProps['list'], b: ParagraphProps['list']): boolean {
+	if (!a || !b) return a === b;
+	return a.kind === b.kind && a.numId === b.numId && a.ilvl === b.ilvl;
+}
+
+function patchParagraphProps(writer: Writer, pPr: Element, props: ParagraphProps, base: ParagraphProps): void {
+	if (props.styleId !== base.styleId) {
+		if (props.styleId) setW(ensureChild(pPr, 'pStyle', PPR_ORDER), 'val', props.styleId);
+		else removeChildren(pPr, 'pStyle');
+	}
+	if (props.align !== base.align) {
+		if (props.align) setW(ensureChild(pPr, 'jc', PPR_ORDER), 'val', props.align === 'justify' ? 'both' : props.align);
+		else removeChildren(pPr, 'jc');
+	}
+	if (!sameList(props.list, base.list)) {
+		removeChildren(pPr, 'numPr');
+		const numId = props.list && (props.list.numId ?? writer.numIds[props.list.kind]);
+		if (props.list && numId) {
+			const doc = pPr.ownerDocument;
+			insertOrdered(
+				pPr,
+				wEl(doc, 'numPr', {}, [wEl(doc, 'ilvl', { val: String(props.list.ilvl) }), wEl(doc, 'numId', { val: numId })]),
+				PPR_ORDER
+			);
+		}
+	}
+	if (props.lineSpacing !== base.lineSpacing) {
+		if (props.lineSpacing) {
+			const spacing = ensureChild(pPr, 'spacing', PPR_ORDER);
+			setW(spacing, 'line', String(Math.round(props.lineSpacing * 240)));
+			setW(spacing, 'lineRule', 'auto');
+		} else {
+			const spacing = firstChild(pPr, 'spacing');
+			if (spacing) {
+				removeW(spacing, 'line');
+				removeW(spacing, 'lineRule');
+				if (spacing.attributes.length === 0) spacing.remove();
+			}
+		}
+	}
+}
+
+function setFlag(rPr: Element, name: string, value: boolean | undefined): void {
+	if (value === undefined) {
+		removeChildren(rPr, name);
+		return;
+	}
+	const element = ensureChild(rPr, name, RPR_ORDER);
+	if (value) removeW(element, 'val');
+	else setW(element, 'val', '0');
+}
+
+function setValue(rPr: Element, name: string, value: string | undefined): Element | undefined {
+	if (value === undefined) {
+		removeChildren(rPr, name);
+		return undefined;
+	}
+	const element = ensureChild(rPr, name, RPR_ORDER);
+	setW(element, 'val', value);
+	return element;
+}
+
+/** Rewrites only the run properties whose value differs from `base`. */
+function patchRunStyle(rPr: Element, style: RunStyle, base: RunStyle): void {
+	if (style.bold !== base.bold) setFlag(rPr, 'b', style.bold);
+	if (style.italic !== base.italic) setFlag(rPr, 'i', style.italic);
+	if (style.strike !== base.strike) setFlag(rPr, 'strike', style.strike);
+	if (style.underline !== base.underline) {
+		if (style.underline === undefined) removeChildren(rPr, 'u');
+		else {
+			const u = ensureChild(rPr, 'u', RPR_ORDER);
+			const current = wAttr(u, 'val');
+			if (!style.underline) setW(u, 'val', 'none');
+			else if (!current || current === 'none') setW(u, 'val', 'single');
+		}
+	}
+	if (style.verticalAlign !== base.verticalAlign) setValue(rPr, 'vertAlign', style.verticalAlign);
+	if (style.fontFamily !== base.fontFamily) {
+		const fonts = firstChild(rPr, 'rFonts');
+		for (const name of ['asciiTheme', 'hAnsiTheme', 'cstheme']) if (fonts) removeW(fonts, name);
+		if (style.fontFamily) {
+			const element = fonts ?? ensureChild(rPr, 'rFonts', RPR_ORDER);
+			for (const name of ['ascii', 'hAnsi', 'cs']) setW(element, name, style.fontFamily);
+		} else if (fonts) {
+			for (const name of ['ascii', 'hAnsi', 'cs']) removeW(fonts, name);
+			if (fonts.attributes.length === 0) fonts.remove();
+		}
+	}
+	if (style.fontSizePt !== base.fontSizePt) {
+		const halfPoints = style.fontSizePt === undefined ? undefined : String(Math.round(style.fontSizePt * 2));
+		setValue(rPr, 'sz', halfPoints);
+		setValue(rPr, 'szCs', halfPoints);
+	}
+	if (style.color !== base.color) {
+		const color = setValue(rPr, 'color', style.color?.replace('#', '').toUpperCase());
+		for (const name of ['themeColor', 'themeTint', 'themeShade']) if (color) removeW(color, name);
+	}
+	if (style.highlight !== base.highlight) setValue(rPr, 'highlight', style.highlight);
+}
+
+function runProperties(writer: Writer, inline: Inline): Element | null {
+	const rPr = inline.rPr
+		? (writer.doc.importNode(inline.rPr, true) as Element)
+		: wEl(writer.doc, 'rPr');
+	patchRunStyle(rPr, inline.style, inline.baseStyle ?? {});
+	return rPr.firstElementChild || rPr.attributes.length > 0 ? rPr : null;
+}
+
+// --- Inline content ----------------------------------------------------------
+
+const SPECIAL_CHARS: Record<string, string> = {
+	'\t': 'tab',
+	'\n': 'br',
+	'‑': 'noBreakHyphen',
+	'­': 'softHyphen'
+};
+
+function appendText(doc: Document, run: Element, text: string, deleted: boolean): void {
+	for (const piece of text.split(/([\t\n‑­])/)) {
+		if (!piece) continue;
+		const special = SPECIAL_CHARS[piece];
+		if (special) {
+			run.appendChild(wEl(doc, special));
+			continue;
+		}
+		const t = wEl(doc, deleted ? 'delText' : 't');
+		if (/^\s|\s$/.test(piece)) t.setAttributeNS(XML_NS, 'xml:space', 'preserve');
+		t.textContent = piece;
+		run.appendChild(t);
+	}
+}
+
+function patchExtent(drawing: Element, image: ImageData): void {
+	const cx = String(image.widthEmu);
+	const cy = String(image.heightEmu);
+	const extent = drawing.getElementsByTagNameNS(WP_NS, 'extent')[0];
+	if (!extent || (extent.getAttribute('cx') === cx && extent.getAttribute('cy') === cy)) return;
+	extent.setAttribute('cx', cx);
+	extent.setAttribute('cy', cy);
+	for (const ext of Array.from(drawing.getElementsByTagNameNS(A_NS, 'ext'))) {
+		if (ext.parentElement?.localName === 'xfrm') {
+			ext.setAttribute('cx', cx);
+			ext.setAttribute('cy', cy);
+			break;
+		}
+	}
+}
+
+function allocateRelId(writer: Writer): string {
+	let id: string;
+	do id = `rId${writer.nextRelNumber++}`;
+	while (writer.takenRelIds.has(id));
+	writer.takenRelIds.add(id);
+	return id;
+}
+
+function documentFolder(pkg: DocxPackage): string {
+	return pkg.documentPath.slice(0, pkg.documentPath.lastIndexOf('/') + 1);
+}
+
+/** Relationship and media part for an image inserted in the editor (one per image). */
+function registerImage(writer: Writer, image: ImageData): NewImage | null {
+	const existing = writer.newImages.get(image.key);
+	if (existing) return existing;
+	if (!image.bytes) return null;
+	const extension = (image.extension ?? image.contentType?.split('/')[1] ?? 'png').toLowerCase().replace('+xml', '');
+	const folder = documentFolder(writer.pkg);
+	let index = 1;
+	while (writer.takenPaths.has(`${folder}media/image${index}.${extension}`)) index += 1;
+	const target = `media/image${index}.${extension}`;
+	const entry: NewImage = {
+		relId: allocateRelId(writer),
+		path: `${folder}${target}`,
+		target,
+		bytes: image.bytes,
+		contentType: image.contentType ?? `image/${extension}`,
+		extension
+	};
+	writer.takenPaths.add(entry.path);
+	writer.newImages.set(image.key, entry);
+	return entry;
+}
+
+function newDrawing(writer: Writer, image: ImageData, relId: string): Element {
+	const id = writer.nextDocPrId++;
+	const name = escapeXml(image.name || `Picture ${id}`);
+	const description = image.description ? ` descr="${escapeXml(image.description)}"` : '';
+	const cx = Math.round(image.widthEmu);
+	const cy = Math.round(image.heightEmu);
+	const xml =
+		`<w:drawing xmlns:w="${W_NS}" xmlns:wp="${WP_NS}" xmlns:a="${A_NS}" xmlns:pic="${PIC_NS}" xmlns:r="${R_NS}">` +
+		`<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/>` +
+		`<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${id}" name="${name}"${description}/>` +
+		`<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+		`<a:graphic><a:graphicData uri="${PIC_NS}"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="${name}"/>` +
+		`<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${relId}"/><a:stretch><a:fillRect/>` +
+		`</a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/>` +
+		`</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData>` +
+		`</a:graphic></wp:inline></w:drawing>`;
+	return writer.doc.importNode(parseXmlText(xml).documentElement, true) as Element;
+}
+
+function writeRun(writer: Writer, inline: Exclude<Inline, { type: 'opaque'; level: 'paragraph' }>): Element | null {
+	const { doc } = writer;
+	const run = wEl(doc, 'r');
+	const rPr = runProperties(writer, inline);
+	if (rPr) run.appendChild(rPr);
+	if (inline.type === 'text') {
+		appendText(doc, run, inline.text, inline.change?.kind === 'deletion');
+	} else if (inline.type === 'image') {
+		const { image } = inline;
+		if (image.drawing) {
+			const drawing = doc.importNode(image.drawing, true) as Element;
+			patchExtent(drawing, image);
+			run.appendChild(drawing);
+		} else {
+			const entry = registerImage(writer, image);
+			if (!entry) return null;
+			run.appendChild(newDrawing(writer, image, entry.relId));
+		}
+	} else {
+		run.appendChild(doc.importNode(inline.element, true));
+	}
+	return run;
+}
+
+function changeElement(doc: Document, change: ChangeMark): Element {
+	return wEl(doc, change.kind === 'insertion' ? 'ins' : 'del', {
+		id: change.id,
+		author: change.author,
+		...(change.date ? { date: change.date } : {})
+	});
+}
+
+/** Writes inlines, regrouping runs into w:hyperlink > w:ins|w:del > w:r. */
+function writeInlines(writer: Writer, paragraph: Element, inlines: readonly Inline[]): void {
+	const { doc } = writer;
+	let linkKey: string | undefined;
+	let link: Element | null = null;
+	let changeKey: string | undefined;
+	let change: Element | null = null;
+	for (const inline of inlines) {
+		if (inline.link?.key !== linkKey) {
+			linkKey = inline.link?.key;
+			changeKey = undefined;
+			change = null;
+			link = inline.link ? (doc.importNode(inline.link.element, false) as Element) : null;
+			if (link) paragraph.appendChild(link);
+		}
+		const key = inline.change ? `${inline.change.kind}:${inline.change.id}:${inline.change.author}` : undefined;
+		if (key !== changeKey) {
+			changeKey = key;
+			change = inline.change ? changeElement(doc, inline.change) : null;
+			if (change) (link ?? paragraph).appendChild(change);
+		}
+		const container = change ?? link ?? paragraph;
+		if (inline.type === 'opaque' && inline.level === 'paragraph') {
+			container.appendChild(doc.importNode(inline.element, true));
+		} else {
+			const run = writeRun(writer, inline as Exclude<Inline, { type: 'opaque'; level: 'paragraph' }>);
+			if (run) container.appendChild(run);
+		}
+	}
+}
+
+// --- Blocks ------------------------------------------------------------------
+
+function writeParagraph(writer: Writer, paragraph: ParagraphNode): Element {
+	const { doc } = writer;
+	const p = wEl(doc, 'p');
+	if (paragraph.source) copyAttributes(paragraph.source, p);
+	const pPr = paragraph.pPr ? (doc.importNode(paragraph.pPr, true) as Element) : wEl(doc, 'pPr');
+	patchParagraphProps(writer, pPr, paragraph.props, paragraph.baseProps ?? {});
+	if (pPr.firstElementChild || pPr.attributes.length > 0) p.appendChild(pPr);
+	writeInlines(writer, p, paragraph.inlines);
+	return p;
+}
+
+function defaultTableProperties(doc: Document): Element {
+	const border = (side: string) => wEl(doc, side, { val: 'single', sz: '4', space: '0', color: 'auto' });
+	return wEl(doc, 'tblPr', {}, [
+		wEl(doc, 'tblW', { w: '0', type: 'auto' }),
+		wEl(doc, 'tblBorders', {}, ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(border)),
+		wEl(doc, 'tblLook', {
+			val: '04A0',
+			firstRow: '1',
+			lastRow: '0',
+			firstColumn: '1',
+			lastColumn: '0',
+			noHBand: '0',
+			noVBand: '1'
+		})
+	]);
+}
+
+function writeCell(writer: Writer, grid: readonly number[], cell: TableCell, column: number): Element {
+	const { doc } = writer;
+	const tc = wEl(doc, 'tc');
+	if (cell.source) copyAttributes(cell.source, tc);
+	const tcPr = cell.tcPr ? (doc.importNode(cell.tcPr, true) as Element) : wEl(doc, 'tcPr');
+	const width = grid.slice(column, column + cell.gridSpan).reduce((sum, value) => sum + value, 0);
+	const tcW = firstChild(tcPr, 'tcW');
+	if (width > 0 && (!tcW || (wAttr(tcW, 'type') ?? 'dxa') === 'dxa')) {
+		const element = tcW ?? ensureChild(tcPr, 'tcW', TCPR_ORDER);
+		setW(element, 'w', String(width));
+		setW(element, 'type', 'dxa');
+	}
+	if (cell.gridSpan > 1) setW(ensureChild(tcPr, 'gridSpan', TCPR_ORDER), 'val', String(cell.gridSpan));
+	else removeChildren(tcPr, 'gridSpan');
+	removeChildren(tcPr, 'vMerge');
+	if (cell.vMerge) {
+		const merge = insertOrdered(tcPr, wEl(doc, 'vMerge'), TCPR_ORDER);
+		if (cell.vMerge === 'restart') setW(merge, 'val', 'restart');
+	}
+	tc.appendChild(tcPr);
+	for (const block of cell.blocks) tc.appendChild(writeBlock(writer, block));
+	// A cell must end with a paragraph.
+	if (cell.blocks[cell.blocks.length - 1]?.type !== 'paragraph') tc.appendChild(wEl(doc, 'p'));
+	return tc;
+}
+
+function writeRow(writer: Writer, grid: readonly number[], row: TableRow): Element {
+	const { doc } = writer;
+	const tr = wEl(doc, 'tr');
+	if (row.source) copyAttributes(row.source, tr);
+	if (row.tblPrEx) tr.appendChild(doc.importNode(row.tblPrEx, true));
+	if (row.trPr) tr.appendChild(doc.importNode(row.trPr, true));
+	let column = Number(wAttr(firstChild(row.trPr, 'gridBefore'), 'val')) || 0;
+	for (const cell of row.cells) {
+		tr.appendChild(
+			isPristine(cell) && cell.source
+				? doc.importNode(cell.source, true)
+				: writeCell(writer, grid, cell, column)
+		);
+		column += cell.gridSpan;
+	}
+	return tr;
+}
+
+function writeTable(writer: Writer, table: TableNode): Element {
+	const { doc } = writer;
+	const tbl = wEl(doc, 'tbl');
+	if (table.source) copyAttributes(table.source, tbl);
+	tbl.appendChild(table.tblPr ? doc.importNode(table.tblPr, true) : defaultTableProperties(doc));
+	const originalGrid = table.source ? firstChild(table.source, 'tblGrid') : undefined;
+	const originalWidths = originalGrid ? childElements(originalGrid, 'gridCol').map((col) => Number(wAttr(col, 'w')) || 0) : [];
+	if (originalGrid && originalWidths.join() === table.grid.join()) {
+		tbl.appendChild(doc.importNode(originalGrid, true));
+	} else {
+		tbl.appendChild(wEl(doc, 'tblGrid', {}, table.grid.map((width) => wEl(doc, 'gridCol', { w: String(width) }))));
+	}
+	for (const row of table.rows) {
+		tbl.appendChild(isPristine(row) && row.source ? doc.importNode(row.source, true) : writeRow(writer, table.grid, row));
+	}
+	return tbl;
+}
+
+function writeBlock(writer: Writer, block: BlockNode): Node {
+	const { doc } = writer;
+	if (block.type === 'opaque') return doc.importNode(block.element, true);
+	if (isPristine(block) && block.source) return doc.importNode(block.source, true);
+	return block.type === 'paragraph' ? writeParagraph(writer, block) : writeTable(writer, block);
+}
+
+// --- Package parts -------------------------------------------------------------
+
+async function readPart(zip: ZipArchive, path: string): Promise<string | null> {
+	return (await zip.file(path)?.async('string')) ?? null;
+}
+
+function maxNumericAttr(elements: Element[], name: string): number {
+	let max = 0;
+	for (const element of elements) {
+		const value = Number(wAttr(element, name));
+		if (Number.isFinite(value) && value > max) max = value;
+	}
+	return max;
+}
+
+function numberingLevel(doc: Document, kind: 'bullet' | 'number', level: number): Element {
+	const bullets = ['•', '◦', '▪'];
+	const formats = ['decimal', 'lowerLetter', 'lowerRoman'];
+	return wEl(doc, 'lvl', { ilvl: String(level) }, [
+		wEl(doc, 'start', { val: '1' }),
+		wEl(doc, 'numFmt', { val: kind === 'bullet' ? 'bullet' : formats[level % 3] }),
+		wEl(doc, 'lvlText', { val: kind === 'bullet' ? bullets[level % 3] : `%${level + 1}.` }),
+		wEl(doc, 'lvlJc', { val: 'left' }),
+		wEl(doc, 'pPr', {}, [wEl(doc, 'ind', { left: String(720 * (level + 1)), hanging: '360' })])
+	]);
+}
+
+/** Adds an abstractNum + num for a list kind; returns the new w:numId. */
+function addNumberingDefinition(numbering: XMLDocument, kind: 'bullet' | 'number'): string {
+	const root = numbering.documentElement;
+	const nums = childElements(root, 'num');
+	const abstractId = String(maxNumericAttr(childElements(root, 'abstractNum'), 'abstractNumId') + 1);
+	const numId = String(maxNumericAttr(nums, 'numId') + 1);
+	const abstract = wEl(numbering, 'abstractNum', { abstractNumId: abstractId }, [
+		wEl(numbering, 'multiLevelType', { val: 'hybridMultilevel' }),
+		...Array.from({ length: 9 }, (_, level) => numberingLevel(numbering, kind, level))
+	]);
+	const before = nums[0] ?? firstChild(root, 'numIdMacAtCleanup');
+	root.insertBefore(abstract, before ?? null);
+	const num = wEl(numbering, 'num', { numId }, [wEl(numbering, 'abstractNumId', { val: abstractId })]);
+	root.insertBefore(num, firstChild(root, 'numIdMacAtCleanup') ?? null);
+	return numId;
+}
+
+interface PartEdits {
+	parts: Map<string, string | Uint8Array>;
+	relationships: { id: string; type: string; target: string }[];
+	overrides: { partName: string; contentType: string }[];
+	defaults: { extension: string; contentType: string }[];
+}
+
+/** Creates numbering definitions for lists that do not have a w:numId yet. */
+async function prepareNumbering(writer: Writer, blocks: readonly BlockNode[], edits: PartEdits): Promise<void> {
+	const kinds = new Set<'bullet' | 'number'>();
+	for (const ref of listParagraphs(blocks)) {
+		const list = ref.paragraph.props.list;
+		if (list && !list.numId) kinds.add(list.kind);
+	}
+	if (kinds.size === 0) return;
+	const { pkg } = writer;
+	const rel = [...pkg.rels.values()].find((entry) => entry.type === NUMBERING_REL && !entry.external);
+	// An unreferenced numbering.xml is not the document's: add a new part instead.
+	const path = rel ? resolvePartPath(pkg.documentPath, rel.target) : freePartPath(writer, 'numbering', 'xml');
+	const text = rel ? await readPart(pkg.zip, path) : null;
+	const numbering = parseXmlText(text ?? `<w:numbering xmlns:w="${W_NS}"/>`);
+	for (const kind of kinds) writer.numIds[kind] = addNumberingDefinition(numbering, kind);
+	edits.parts.set(path, serializeXml(numbering, declarationOf(text)));
+	if (!rel) {
+		const target = path.slice(documentFolder(pkg).length);
+		edits.relationships.push({ id: allocateRelId(writer), type: NUMBERING_REL, target });
+	}
+	if (text === null) edits.overrides.push({ partName: `/${path}`, contentType: NUMBERING_CONTENT_TYPE });
+}
+
+/** Word's built-in look for a heading style the document does not define. */
+function headingStyle(doc: Document, level: number, baseId: string): Element {
+	const rPr = wEl(doc, 'rPr');
+	patchRunStyle(rPr, DEFAULT_HEADING_PREVIEW_RUN_STYLES[level] ?? DEFAULT_HEADING_PREVIEW_RUN_STYLES[1], {});
+	return wEl(doc, 'style', { type: 'paragraph', styleId: `Heading${level}` }, [
+		wEl(doc, 'name', { val: `heading ${level}` }),
+		wEl(doc, 'basedOn', { val: baseId }),
+		wEl(doc, 'next', { val: baseId }),
+		wEl(doc, 'uiPriority', { val: '9' }),
+		wEl(doc, 'qFormat'),
+		wEl(doc, 'pPr', {}, [
+			wEl(doc, 'keepNext'),
+			wEl(doc, 'spacing', { before: level === 1 ? '240' : '40', after: '0' }),
+			wEl(doc, 'outlineLvl', { val: String(level - 1) })
+		]),
+		rPr
+	]);
+}
+
+/**
+ * Defines the toolbar's fallback headings (Heading 1-3) in styles.xml when a
+ * paragraph uses one the document lacks; otherwise Word would show it as body
+ * text. The document's own styles are never changed.
+ */
+async function prepareStyles(writer: Writer, blocks: readonly BlockNode[], edits: PartEdits): Promise<void> {
+	const { pkg } = writer;
+	const missing = new Set<number>();
+	for (const ref of listParagraphs(blocks)) {
+		const id = ref.paragraph.props.styleId;
+		if (!id || pkg.styles.byId.has(id)) continue;
+		const level = FALLBACK_PARAGRAPH_STYLES.find((option) => option.id === id)?.headingLevel;
+		if (level) missing.add(level);
+	}
+	if (missing.size === 0) return;
+	const rel = [...pkg.rels.values()].find((entry) => entry.type === STYLES_REL && !entry.external);
+	// Without a relationship, a word/styles.xml in the zip is not the document's
+	// (Word ignores it): leave it alone and add a new part next to it.
+	const path = rel ? resolvePartPath(pkg.documentPath, rel.target) : freePartPath(writer, 'styles', 'xml');
+	const text = rel ? await readPart(pkg.zip, path) : null;
+	const styles = parseXmlText(text ?? `<w:styles xmlns:w="${W_NS}"/>`);
+	const root = styles.documentElement;
+	const baseId = pkg.styles.defaultStyleId ?? 'Normal';
+	if (!pkg.styles.byId.has(baseId)) {
+		root.appendChild(
+			wEl(styles, 'style', { type: 'paragraph', default: '1', styleId: baseId }, [
+				wEl(styles, 'name', { val: 'Normal' }),
+				wEl(styles, 'qFormat')
+			])
+		);
+	}
+	for (const level of [...missing].sort()) root.appendChild(headingStyle(styles, level, baseId));
+	edits.parts.set(path, serializeXml(styles, declarationOf(text)));
+	if (!rel) {
+		const target = path.slice(documentFolder(pkg).length);
+		edits.relationships.push({ id: allocateRelId(writer), type: STYLES_REL, target });
+	}
+	if (text === null) edits.overrides.push({ partName: `/${path}`, contentType: STYLES_CONTENT_TYPE });
+}
+
+/** word/<name>.<ext>, or word/<name>N.<ext> when that path is taken. */
+function freePartPath(writer: Writer, name: string, extension: string): string {
+	const folder = documentFolder(writer.pkg);
+	let path = `${folder}${name}.${extension}`;
+	for (let n = 1; writer.takenPaths.has(path); n += 1) path = `${folder}${name}${n}.${extension}`;
+	writer.takenPaths.add(path);
+	return path;
+}
+
+async function writeRelationships(writer: Writer, edits: PartEdits): Promise<void> {
+	if (edits.relationships.length === 0) return;
+	const { pkg } = writer;
+	const text = await readPart(pkg.zip, pkg.relsPath);
+	const rels = parseXmlText(text ?? `<Relationships xmlns="${RELATIONSHIPS_NS}"/>`);
+	for (const rel of edits.relationships) {
+		const element = rels.createElementNS(RELATIONSHIPS_NS, 'Relationship');
+		element.setAttribute('Id', rel.id);
+		element.setAttribute('Type', rel.type);
+		element.setAttribute('Target', rel.target);
+		rels.documentElement.appendChild(element);
+	}
+	edits.parts.set(pkg.relsPath, serializeXml(rels, declarationOf(text)));
+}
+
+async function writeContentTypes(writer: Writer, edits: PartEdits): Promise<void> {
+	if (edits.defaults.length === 0 && edits.overrides.length === 0) return;
+	const path = '[Content_Types].xml';
+	const text = await readPart(writer.pkg.zip, path);
+	const types = parseXmlText(text ?? `<Types xmlns="${CONTENT_TYPES_NS}"/>`);
+	const root = types.documentElement;
+	const children = Array.from(root.children);
+	const known = new Set(
+		children
+			.filter((child) => child.localName === 'Default')
+			.map((child) => child.getAttribute('Extension')?.toLowerCase())
+	);
+	const lastDefault = children.filter((child) => child.localName === 'Default').pop();
+	let anchor: Element | null = lastDefault ? lastDefault.nextElementSibling : root.firstElementChild;
+	for (const entry of edits.defaults) {
+		if (known.has(entry.extension)) continue;
+		known.add(entry.extension);
+		const element = types.createElementNS(CONTENT_TYPES_NS, 'Default');
+		element.setAttribute('Extension', entry.extension);
+		element.setAttribute('ContentType', entry.contentType);
+		root.insertBefore(element, anchor);
+		anchor = element.nextElementSibling;
+	}
+	for (const entry of edits.overrides) {
+		const element = types.createElementNS(CONTENT_TYPES_NS, 'Override');
+		element.setAttribute('PartName', entry.partName);
+		element.setAttribute('ContentType', entry.contentType);
+		root.appendChild(element);
+	}
+	edits.parts.set(path, serializeXml(types, declarationOf(text)));
+}
+
+function unchanged(pkg: DocxPackage, blocks: readonly BlockNode[]): boolean {
+	return blocks.length === pkg.blocks.length && blocks.every((block, index) => block === pkg.blocks[index]);
+}
+
+/**
+ * The parts an export rewrites (zip path -> content): word/document.xml when
+ * the body changed, plus relationships, content types, media, numbering and
+ * styles when new images, lists or fallback headings need them. Every other
+ * part stays as it was.
+ */
+export async function patchDocxParts(
+	pkg: DocxPackage,
+	blocks: readonly BlockNode[]
+): Promise<Map<string, string | Uint8Array>> {
+	const edits: PartEdits = { parts: new Map(), relationships: [], overrides: [], defaults: [] };
+	if (unchanged(pkg, blocks)) return edits.parts;
+
+	const relNumbers = [...pkg.rels.keys()].map((id) => Number(/^rId(\d+)$/.exec(id)?.[1] ?? 0));
+	const docPrIds = Array.from(pkg.xml.getElementsByTagNameNS(WP_NS, 'docPr')).map((element) =>
+		Number(element.getAttribute('id')) || 0
+	);
+	const doc = pkg.xml.cloneNode(true) as XMLDocument;
+	const writer: Writer = {
+		pkg,
+		doc,
+		numIds: {},
+		newImages: new Map(),
+		takenPaths: new Set(Object.keys(pkg.zip.files)),
+		takenRelIds: new Set(pkg.rels.keys()),
+		nextRelNumber: Math.max(0, ...relNumbers) + 1,
+		nextDocPrId: Math.max(0, ...docPrIds) + 1
+	};
+	await prepareNumbering(writer, blocks, edits);
+	await prepareStyles(writer, blocks, edits);
+
+	const body = firstChild(doc.documentElement, 'body');
+	if (!body) throw new Error('The main document has no body.');
+	const sectPr = childElements(body, 'sectPr').pop();
+	while (body.firstChild) body.removeChild(body.firstChild);
+	for (const block of blocks) body.appendChild(writeBlock(writer, block));
+	if (sectPr) body.appendChild(sectPr);
+	edits.parts.set(pkg.documentPath, serializeXml(doc, declarationOf(pkg.documentXml)));
+
+	for (const image of writer.newImages.values()) {
+		edits.parts.set(image.path, image.bytes);
+		edits.relationships.push({ id: image.relId, type: IMAGE_REL, target: image.target });
+		edits.defaults.push({ extension: image.extension, contentType: image.contentType });
+	}
+	await writeRelationships(writer, edits);
+	await writeContentTypes(writer, edits);
+	return edits.parts;
+}
+
+/**
+ * Exports the edited document as .docx bytes: the original package with only
+ * the parts that changed rewritten (see patchDocxParts). Browser-only.
+ */
+export async function exportDocxPackage(pkg: DocxPackage, blocks: readonly BlockNode[]): Promise<Uint8Array> {
+	const parts = await patchDocxParts(pkg, blocks);
+	const { default: JSZip } = await import('jszip');
+	const out = new JSZip();
+	for (const [name, entry] of Object.entries(pkg.zip.files)) {
+		if (entry.dir) continue;
+		const data = parts.get(name) ?? (await pkg.zip.file(name)?.async('uint8array'));
+		if (data === undefined) continue;
+		out.file(name, data, { createFolders: false, ...(entry.date ? { date: entry.date } : {}) });
+	}
+	for (const [name, data] of parts) {
+		if (!(name in pkg.zip.files)) out.file(name, data, { createFolders: false });
+	}
+	return await out.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }

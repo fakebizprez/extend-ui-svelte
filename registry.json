@@ -198,11 +198,18 @@
 			"name": "docx-editor",
 			"type": "registry:component",
 			"title": "DOCX Editor",
-			"description": "Document editing. Svelte 5 port of Extend UI docx-editor.",
+			"description": "Edits .docx files in place: fonts, colors, lists, tables, images, tracked changes with accept and reject, undo and redo, and export that patches the original package. Svelte 5 port of Extend UI docx-editor.",
 			"files": [
 				{ "path": "src/lib/components/docx-editor/DocxEditor.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/docx-editor/index.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/docx-editor/export.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/docx-editor/export.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/model.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/package.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/history.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/commands.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/formatting.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/render.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/docx-editor/DocxChangesPanel.svelte", "type": "registry:component" }
 			],
 			"registryDependencies": ["dark-mode", "engines"],
 			"dependencies": ["jszip@^3.10.2"]

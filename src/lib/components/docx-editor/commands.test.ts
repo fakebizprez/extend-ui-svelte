@@ -1,0 +1,429 @@
+// @vitest-environment jsdom
+// MIT License — Svelte 5 port of Extend UI docx-editor. Upstream: extend-hq/ui (MIT).
+// Editing commands are pure functions of the editor state.
+import { readFileSync } from 'node:fs';
+import { beforeAll, describe, expect, it } from 'vitest';
+import {
+	acceptAllChanges,
+	acceptChange,
+	caretAt,
+	createParagraph,
+	deleteBackward,
+	deleteForward,
+	deleteTable,
+	deleteTableColumn,
+	deleteTableRow,
+	getSelectionRunStyle,
+	insertImage,
+	insertLineBreak,
+	insertParagraphBreak,
+	insertTable,
+	insertTableColumn,
+	insertTableRow,
+	insertText,
+	listChanges,
+	rangeOf,
+	rejectAllChanges,
+	rejectChange,
+	resizeImage,
+	setAlignment,
+	setLineSpacing,
+	setParagraphStyle,
+	setRunStyle,
+	tableContext,
+	textRun,
+	toggleList,
+	toggleRunFlag,
+	toggleVerticalAlign,
+	type EditorState,
+	type TrackOptions
+} from './commands.js';
+import {
+	listParagraphs,
+	paragraphText,
+	type ImageData,
+	type ImageInline,
+	type ParagraphNode,
+	type TableNode,
+	type TextInline
+} from './model.js';
+import { openDocxPackage, type DocxPackage } from './package.js';
+
+const p = (state: EditorState, index: number) => state.blocks[index] as ParagraphNode;
+const text = (state: EditorState, index: number) => paragraphText(p(state, index));
+const runs = (paragraph: ParagraphNode) =>
+	paragraph.inlines.filter((inline): inline is TextInline => inline.type === 'text');
+
+function doc(...paragraphs: ParagraphNode[]): EditorState {
+	return { blocks: paragraphs, selection: null };
+}
+
+function track(author = 'Avery'): TrackOptions {
+	let next = 100;
+	return { author, date: '2026-02-01T10:00:00Z', nextId: () => String((next += 1)) };
+}
+
+describe('typing and deleting', () => {
+	it('inserts text at the caret and moves the caret after it', () => {
+		const first = createParagraph('Hello world');
+		let state: EditorState = { ...doc(first), selection: caretAt(first.id, 5) };
+		state = insertText(state, ',');
+		expect(text(state, 0)).toBe('Hello, world');
+		expect(state.selection).toEqual(caretAt(first.id, 6));
+	});
+
+	it('typed text takes the formatting of the text before the caret', () => {
+		const first = createParagraph([textRun('Bold', { bold: true }), textRun(' plain')]);
+		const state = insertText({ ...doc(first), selection: caretAt(first.id, 4) }, '!');
+		expect(runs(p(state, 0)).map((run) => [run.text, run.style.bold])).toEqual([
+			['Bold!', true],
+			[' plain', undefined]
+		]);
+	});
+
+	it('replaces a selected range, also across paragraphs', () => {
+		const a = createParagraph('One two');
+		const b = createParagraph('three four');
+		const state = insertText({ ...doc(a, b), selection: rangeOf(a.id, 4, b.id, 6) }, 'X');
+		expect(state.blocks).toHaveLength(1);
+		expect(text(state, 0)).toBe('One Xfour');
+		expect(state.selection).toEqual(caretAt(a.id, 5));
+	});
+
+	it('splits paragraphs on Enter and merges them on Backspace', () => {
+		const a = createParagraph('Hello world', { styleId: 'Quote' });
+		let state = insertParagraphBreak({ ...doc(a), selection: caretAt(a.id, 5) });
+		expect(state.blocks).toHaveLength(2);
+		expect([text(state, 0), text(state, 1)]).toEqual(['Hello', ' world']);
+		expect(p(state, 1).props.styleId).toBe('Quote');
+		expect(state.selection).toEqual(caretAt(p(state, 1).id, 0));
+		state = deleteBackward(state);
+		expect(state.blocks).toHaveLength(1);
+		expect(text(state, 0)).toBe('Hello world');
+		expect(state.selection).toEqual(caretAt(a.id, 5));
+	});
+
+	it('starts a body paragraph after a heading, like Word', () => {
+		const a = createParagraph('Title', { styleId: 'Heading1' });
+		const state = insertParagraphBreak(
+			{ ...doc(a), selection: caretAt(a.id, 5) },
+			{ headingStyleIds: new Set(['Heading1']) }
+		);
+		expect(p(state, 1).props.styleId).toBeUndefined();
+	});
+
+	it('deletes one character either side, and words with the word unit', () => {
+		const a = createParagraph('Hello big world');
+		let state = deleteForward({ ...doc(a), selection: caretAt(a.id, 0) });
+		expect(text(state, 0)).toBe('ello big world');
+		state = deleteBackward({ ...state, selection: caretAt(a.id, 14) }, {}, 'word');
+		expect(text(state, 0)).toBe('ello big ');
+	});
+
+	it('inserts line breaks inside the paragraph', () => {
+		const a = createParagraph('ab');
+		const state = insertLineBreak({ ...doc(a), selection: caretAt(a.id, 1) });
+		expect(text(state, 0)).toBe('a\nb');
+	});
+
+	it('leaves the other blocks as the same objects', () => {
+		const a = createParagraph('One');
+		const b = createParagraph('Two');
+		const state = insertText({ ...doc(a, b), selection: caretAt(b.id, 3) }, '!');
+		expect(state.blocks[0]).toBe(a);
+		expect(state.blocks[1]).not.toBe(b);
+	});
+});
+
+describe('run formatting', () => {
+	it('toggles bold over a range, splitting runs at its ends', () => {
+		const a = createParagraph('Hello world');
+		let state = toggleRunFlag({ ...doc(a), selection: rangeOf(a.id, 0, a.id, 5) }, 'bold');
+		expect(runs(p(state, 0)).map((run) => [run.text, run.style.bold])).toEqual([
+			['Hello', true],
+			[' world', undefined]
+		]);
+		state = toggleRunFlag(state, 'bold');
+		expect(runs(p(state, 0))).toHaveLength(1);
+		expect(runs(p(state, 0))[0].style.bold).toBeUndefined();
+	});
+
+	it('turns off bold inherited from the paragraph style with an explicit false', () => {
+		const a = createParagraph('Heading', { styleId: 'Heading1' });
+		const base = () => ({ bold: true });
+		const state = toggleRunFlag({ ...doc(a), selection: rangeOf(a.id, 0, a.id, 7) }, 'bold', { baseStyle: base });
+		expect(runs(p(state, 0))[0].style.bold).toBe(false);
+		expect(getSelectionRunStyle(state, base).bold).toBe(false);
+	});
+
+	it('sets font family, size, color and highlight, and reads them back', () => {
+		const a = createParagraph('Hello world');
+		let state: EditorState = { ...doc(a), selection: rangeOf(a.id, 6, a.id, 11) };
+		state = setRunStyle(state, { fontFamily: 'Georgia', fontSizePt: 18 });
+		state = setRunStyle(state, { color: '#ff0000', highlight: 'yellow' });
+		expect(runs(p(state, 0))[1].style).toEqual({
+			fontFamily: 'Georgia',
+			fontSizePt: 18,
+			color: '#ff0000',
+			highlight: 'yellow'
+		});
+		expect(getSelectionRunStyle(state)).toMatchObject({ fontFamily: 'Georgia', fontSizePt: 18 });
+		state = setRunStyle(state, { highlight: null });
+		expect(runs(p(state, 0))[1].style.highlight).toBeUndefined();
+		// A mixed range reports no single font.
+		expect(
+			getSelectionRunStyle({ ...state, selection: rangeOf(a.id, 0, a.id, 11) }).fontFamily
+		).toBeUndefined();
+	});
+
+	it('toggles superscript and subscript exclusively', () => {
+		const a = createParagraph('x2');
+		let state: EditorState = { ...doc(a), selection: rangeOf(a.id, 1, a.id, 2) };
+		state = toggleVerticalAlign(state, 'superscript');
+		expect(runs(p(state, 0))[1].style.verticalAlign).toBe('superscript');
+		state = toggleVerticalAlign(state, 'subscript');
+		expect(runs(p(state, 0))[1].style.verticalAlign).toBe('subscript');
+		state = toggleVerticalAlign(state, 'subscript');
+		expect(runs(p(state, 0))).toHaveLength(1);
+	});
+
+	it('with a collapsed caret, formatting applies to the next typed text', () => {
+		const a = createParagraph('ab');
+		const state = { ...doc(a), selection: caretAt(a.id, 1) };
+		const typed = insertText(state, 'X', { storedStyle: { bold: true, fontSizePt: 20 } });
+		expect(runs(p(typed, 0)).map((run) => [run.text, run.style])).toEqual([
+			['a', {}],
+			['X', { bold: true, fontSizePt: 20 }],
+			['b', {}]
+		]);
+	});
+});
+
+describe('paragraph formatting', () => {
+	it('sets the style, alignment and line spacing of every selected paragraph', () => {
+		const a = createParagraph('One');
+		const b = createParagraph('Two');
+		let state: EditorState = { ...doc(a, b), selection: rangeOf(a.id, 1, b.id, 1) };
+		state = setParagraphStyle(state, 'Heading2');
+		state = setAlignment(state, 'center');
+		state = setLineSpacing(state, 1.5);
+		for (const index of [0, 1]) {
+			expect(p(state, index).props).toEqual({ styleId: 'Heading2', align: 'center', lineSpacing: 1.5 });
+		}
+		state = setParagraphStyle(state, undefined);
+		state = setAlignment(state, 'left');
+		expect(p(state, 0).props).toEqual({ lineSpacing: 1.5 });
+	});
+
+	it('toggles bulleted and numbered lists', () => {
+		const a = createParagraph('Item');
+		const numbering = { bulletNumId: '7' };
+		let state = toggleList({ ...doc(a), selection: caretAt(a.id, 0) }, 'bullet', numbering);
+		expect(p(state, 0).props.list).toEqual({ kind: 'bullet', numId: '7', ilvl: 0 });
+		state = toggleList(state, 'number', numbering);
+		expect(p(state, 0).props.list).toEqual({ kind: 'number', ilvl: 0 });
+		state = toggleList(state, 'number', numbering);
+		expect(p(state, 0).props.list).toBeUndefined();
+	});
+
+	it('Enter on an empty list item ends the list', () => {
+		const a = createParagraph('', { list: { kind: 'bullet', numId: '1', ilvl: 0 } });
+		const state = insertParagraphBreak({ ...doc(a), selection: caretAt(a.id, 0) });
+		expect(state.blocks).toHaveLength(1);
+		expect(p(state, 0).props.list).toBeUndefined();
+	});
+});
+
+describe('tables', () => {
+	function withTable(rows = 2, cols = 3) {
+		const a = createParagraph('Before');
+		return insertTable({ ...doc(a), selection: caretAt(a.id, 6) }, rows, cols, { widthTwips: 9000 });
+	}
+	const table = (state: EditorState) => state.blocks.find((block) => block.type === 'table') as TableNode;
+	const cellText = (state: EditorState) =>
+		table(state).rows.map((row) => row.cells.map((cell) => paragraphText(cell.blocks[0] as ParagraphNode)));
+
+	it('inserts a table after the caret paragraph, followed by a paragraph, caret in the first cell', () => {
+		const state = withTable();
+		expect(state.blocks.map((block) => block.type)).toEqual(['paragraph', 'table', 'paragraph']);
+		expect(table(state).grid).toEqual([3000, 3000, 3000]);
+		expect(cellText(state)).toEqual([
+			['', '', ''],
+			['', '', '']
+		]);
+		expect(state.selection?.focus.blockId).toBe(table(state).rows[0].cells[0].blocks[0].id);
+	});
+
+	it('edits cells like any paragraph', () => {
+		let state = withTable();
+		state = insertText(state, 'Name');
+		expect(cellText(state)[0][0]).toBe('Name');
+		expect(tableContext(state)).toMatchObject({ rowIndex: 0, cellIndex: 0, column: 0 });
+	});
+
+	it('adds and removes rows above and below', () => {
+		let state = insertText(withTable(), 'A');
+		state = insertTableRow(state, 'below');
+		state = insertTableRow(state, 'above');
+		expect(table(state).rows).toHaveLength(4);
+		expect(cellText(state).map((row) => row[0])).toEqual(['', 'A', '', '']);
+		expect(tableContext(state)?.rowIndex).toBe(1);
+		state = deleteTableRow(state);
+		expect(table(state).rows).toHaveLength(3);
+		expect(cellText(state).map((row) => row[0])).toEqual(['', '', '']);
+	});
+
+	it('adds and removes columns left and right, keeping the grid in step', () => {
+		let state = insertText(withTable(), 'A');
+		state = insertTableColumn(state, 'right');
+		state = insertTableColumn(state, 'left');
+		expect(table(state).grid).toHaveLength(5);
+		expect(cellText(state)[0]).toEqual(['', 'A', '', '', '']);
+		state = deleteTableColumn(state);
+		expect(table(state).grid).toHaveLength(4);
+		expect(cellText(state)[0]).toEqual(['', '', '', '']);
+	});
+
+	it('widens a merged cell instead of splitting it', async () => {
+		const rich = await openDocxPackage(readFileSync('tests/fixtures/rich.docx'));
+		const merged = (rich.blocks[6] as TableNode).rows[1].cells[0].blocks[0];
+		let state: EditorState = { blocks: rich.blocks, selection: caretAt(merged.id, 0) };
+		state = insertTableColumn(state, 'right');
+		const t = state.blocks[6] as TableNode;
+		expect(t.grid).toHaveLength(4);
+		// "Total" spans columns 0-1, so inserting after column 0 widens it.
+		expect(t.rows[2].cells.map((cell) => cell.gridSpan)).toEqual([3, 1]);
+		expect(t.rows[1].cells).toHaveLength(4);
+	});
+
+	it('deletes the whole table and puts the caret after it', () => {
+		const state = deleteTable(withTable());
+		expect(state.blocks.map((block) => block.type)).toEqual(['paragraph', 'paragraph']);
+		expect(state.selection?.focus.blockId).toBe(state.blocks[1].id);
+	});
+});
+
+describe('images', () => {
+	const image: ImageData = {
+		key: 'new-image',
+		bytes: new Uint8Array([1, 2, 3]),
+		contentType: 'image/png',
+		extension: 'png',
+		src: 'data:image/png;base64,AQID',
+		widthEmu: 100 * 9525,
+		heightEmu: 50 * 9525
+	};
+
+	it('inserts an image at the caret as one atomic character', () => {
+		const a = createParagraph('ab');
+		const state = insertImage({ ...doc(a), selection: caretAt(a.id, 1) }, image);
+		expect(p(state, 0).inlines.map((inline) => inline.type)).toEqual(['text', 'image', 'text']);
+		expect(state.selection).toEqual(caretAt(a.id, 2));
+	});
+
+	it('resizes an image by key', () => {
+		const a = createParagraph('');
+		let state = insertImage({ ...doc(a), selection: caretAt(a.id, 0) }, image);
+		state = resizeImage(state, 'new-image', 200 * 9525, 100 * 9525);
+		const inline = p(state, 0).inlines[0] as ImageInline;
+		expect([inline.image.widthEmu, inline.image.heightEmu]).toEqual([200 * 9525, 100 * 9525]);
+	});
+});
+
+describe('tracked changes', () => {
+	it('records typed text as an insertion with author and date, merging a typing burst', () => {
+		const a = createParagraph('Hello');
+		const options = { track: track() };
+		let state = insertText({ ...doc(a), selection: caretAt(a.id, 5) }, ' wor', options);
+		state = insertText(state, 'ld', options);
+		const inserted = runs(p(state, 0))[1];
+		expect(inserted.text).toBe(' world');
+		expect(inserted.change).toEqual({
+			kind: 'insertion',
+			id: '101',
+			author: 'Avery',
+			date: '2026-02-01T10:00:00Z'
+		});
+	});
+
+	it('marks deleted text instead of removing it, and removes own insertions', () => {
+		const a = createParagraph('Hello world');
+		const options = { track: track() };
+		let state = deleteBackward({ ...doc(a), selection: rangeOf(a.id, 0, a.id, 6) }, options);
+		expect(text(state, 0)).toBe('Hello world');
+		expect(runs(p(state, 0))[0]).toMatchObject({ text: 'Hello ', change: { kind: 'deletion', author: 'Avery' } });
+		expect(state.selection).toEqual(caretAt(a.id, 0));
+		// Backspace skips over text that is already deleted.
+		state = insertText({ ...state, selection: caretAt(a.id, 11) }, '!', options);
+		state = deleteBackward(state, options);
+		expect(text(state, 0)).toBe('Hello world');
+		state = deleteBackward(state, options);
+		expect(runs(p(state, 0)).at(-1)).toMatchObject({ text: 'd', change: { kind: 'deletion' } });
+	});
+
+	it('does not merge paragraphs while tracking', () => {
+		const a = createParagraph('One');
+		const b = createParagraph('Two');
+		const state = deleteBackward({ ...doc(a, b), selection: caretAt(b.id, 0) }, { track: track() });
+		expect(state.blocks).toHaveLength(2);
+		expect(state.selection).toEqual(caretAt(a.id, 3));
+	});
+
+	it('lists changes in document order and accepts or rejects them one at a time', async () => {
+		const rich = await openDocxPackage(readFileSync('tests/fixtures/rich.docx'));
+		let state: EditorState = { blocks: rich.blocks, selection: null };
+		const changes = listChanges(state.blocks);
+		expect(changes.map((change) => [change.kind, change.id, change.author, change.text])).toEqual([
+			['deletion', '10', 'Jordan Lee', 'promptly'],
+			['insertion', '11', 'Jordan Lee', 'within 30 days']
+		]);
+		state = acceptChange(state, '10');
+		expect(text(state, 3)).toMatch(/^Fees are due within 30 days per/);
+		state = rejectChange(state, '11');
+		expect(text(state, 3)).toMatch(/^Fees are due {2}per/);
+		expect(listChanges(state.blocks)).toEqual([]);
+	});
+
+	it('accepts or rejects every change at once', async () => {
+		const rich = await openDocxPackage(readFileSync('tests/fixtures/rich.docx'));
+		const state: EditorState = { blocks: rich.blocks, selection: null };
+		expect(paragraphText(acceptAllChanges(state).blocks[3] as ParagraphNode)).toMatch(
+			/^Fees are due within 30 days/
+		);
+		expect(paragraphText(rejectAllChanges(state).blocks[3] as ParagraphNode)).toMatch(
+			/^Fees are due promptly per/
+		);
+		// Paragraphs without changes stay the same objects.
+		expect(acceptAllChanges(state).blocks[0]).toBe(state.blocks[0]);
+	});
+
+	it('records an inserted image as an insertion', () => {
+		const a = createParagraph('');
+		const state = insertImage(
+			{ ...doc(a), selection: caretAt(a.id, 0) },
+			{ key: 'k', src: '', widthEmu: 1, heightEmu: 1 },
+			{ track: track() }
+		);
+		expect(p(state, 0).inlines[0].change?.kind).toBe('insertion');
+		expect(listParagraphs(state.blocks)).toHaveLength(1);
+	});
+});
+
+describe('selection mapping over a parsed document', () => {
+	let rich: DocxPackage;
+	beforeAll(async () => {
+		rich = await openDocxPackage(readFileSync('tests/fixtures/rich.docx'));
+	});
+
+	it('reads the style under the caret, including fonts set in the file', () => {
+		const paragraph = rich.blocks[2] as ParagraphNode;
+		const state: EditorState = { blocks: rich.blocks, selection: rangeOf(paragraph.id, 13, paragraph.id, 27) };
+		expect(getSelectionRunStyle(state)).toMatchObject({
+			fontFamily: 'Arial',
+			fontSizePt: 14,
+			bold: true,
+			color: '#c00000',
+			highlight: 'yellow'
+		});
+	});
+});

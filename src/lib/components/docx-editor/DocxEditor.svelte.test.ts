@@ -1,502 +1,556 @@
 // MIT License — Svelte 5 port of Extend UI docx-editor. Upstream: extend-hq/ui (MIT).
-// Component tests: run in the Vitest client (jsdom) project.
-import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte';
-import DocxEditor, {
-	blocksToEditorHtml,
-	elementToBlocks,
-	ensureDocxExtension,
-	formatDocumentName
-} from './DocxEditor.svelte';
+// Component tests: run in the Vitest client (jsdom) project against the real
+// fixtures (tests/fixtures/rich.docx and sample.docx), served by a fetch stub.
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import DocxEditor, { ensureDocxExtension, formatDocumentName } from './DocxEditor.svelte';
+import { rangeOf } from './commands.js';
+import { blocksToEditorHtml, elementToBlocks } from './export.js';
 import { DocxEditorPreview } from './index.js';
-
-vi.mock('../../engines/docx/index.js', () => ({
-	renderDocx: vi.fn(),
-	clearDocx: vi.fn()
-}));
-
-// The mocked engine module: the component loads it through a dynamic import()
-// inside onMount, which resolves to this same mock.
-import { clearDocx, renderDocx } from '../../engines/docx/index.js';
-
-const mockedRenderDocx = vi.mocked(renderDocx);
-const mockedClearDocx = vi.mocked(clearDocx);
+import { paragraphText, type ParagraphNode } from './model.js';
+import { openDocxPackage } from './package.js';
+import { writeDomSelection } from './render.js';
 
 /** Required upstream props: dark mode is parent-controlled. */
 const DARK = { isDark: false, onIsDarkChange: () => {} };
 
-const FIXTURE_TEXT = 'Hello from the DOCX fixture';
-const SECOND_TEXT = 'Second paragraph for the thumbnail sidebar.';
+const RICH = new Uint8Array(readFileSync('tests/fixtures/rich.docx'));
+const SAMPLE = new Uint8Array(readFileSync('tests/fixtures/sample.docx'));
+const SAMPLE_TEXT = 'Hello from the DOCX fixture';
 
-/** Default mock: renders docx-preview-like HTML with fixture-like text. */
-function mockRenderedDocx(): void {
-	mockedRenderDocx.mockImplementation(async (_source, container, options) => {
-		container.innerHTML =
-			'<div class="docx-wrapper"><section class="docx"><article>' +
-			`<p>${FIXTURE_TEXT}</p>` +
-			`<p><strong>Bold</strong> and <em>${SECOND_TEXT}</em></p>` +
-			'</article></section></div>';
-		return { container, showThumbnails: options?.showThumbnails ?? false };
-	});
+const FILES: Record<string, Uint8Array> = {
+	'https://example.com/rich.docx': RICH,
+	'https://example.com/a.docx': SAMPLE,
+	'https://example.com/b.docx': SAMPLE,
+	'https://example.com/garbage.docx': new TextEncoder().encode('not a zip')
+};
+
+function respond(bytes: Uint8Array | undefined) {
+	return {
+		ok: Boolean(bytes),
+		status: bytes ? 200 : 404,
+		arrayBuffer: async () => (bytes ?? new Uint8Array()).slice().buffer
+	};
 }
 
-function execCommandMock(): ReturnType<typeof vi.fn> {
-	const stub = vi.fn().mockReturnValue(true);
-	Object.defineProperty(document, 'execCommand', {
-		value: stub,
-		configurable: true,
-		writable: true
-	});
-	return stub;
-}
+const fetchMock = vi.fn(async (url: string) => respond(FILES[url]));
 
 beforeEach(() => {
-	vi.clearAllMocks();
-	mockRenderedDocx();
-	execCommandMock();
+	fetchMock.mockClear();
+	fetchMock.mockImplementation(async (url: string) => respond(FILES[url]));
+	vi.stubGlobal('fetch', fetchMock);
 });
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
+
+const content = () => screen.getByTestId('docx-editor-content');
+const paragraphs = () => [...content().querySelectorAll<HTMLElement>('[data-kind="paragraph"]')];
+const paragraphWith = (text: string) => paragraphs().find((p) => p.textContent?.startsWith(text))!;
+const changeCount = () =>
+	within(screen.getByRole('complementary', { name: 'Tracked changes' })).getAllByRole('listitem')
+		.length;
+
+async function renderRich(props: Record<string, unknown> = {}) {
+	const result = render(DocxEditor, { ...DARK, src: 'https://example.com/rich.docx', ...props });
+	await vi.waitFor(() => expect(content()).toHaveTextContent('Quarterly Report'));
+	return result;
+}
+
+/** Puts the browser selection on model offsets of a paragraph (focus first, like a click). */
+function place(paragraph: HTMLElement, from: number, to = from): void {
+	content().focus();
+	const id = paragraph.dataset.blockId!;
+	writeDomSelection(content(), document.getSelection(), rangeOf(id, from, id, to));
+}
+
+function input(inputType: string, data?: string): InputEvent {
+	const event = new InputEvent('beforeinput', { inputType, data, bubbles: true, cancelable: true });
+	content().dispatchEvent(event);
+	return event;
+}
+
+function type(text: string): void {
+	for (const char of text) input('insertText', char);
+}
 
 describe('DocxEditor', () => {
-	it('renders the upstream empty state with an Upload DOCX button when no src is given', async () => {
-		render(DocxEditor, { ...DARK });
+	describe('states', () => {
+		it('shows the upstream empty state with an Upload DOCX button when no src is given', async () => {
+			render(DocxEditor, { ...DARK });
+			expect(screen.getByText('Upload a DOCX to edit')).toBeVisible();
+			expect(fetchMock).not.toHaveBeenCalled();
+			const upload = screen.getByTestId('docx-editor-upload-input') as HTMLInputElement;
+			const click = vi.spyOn(upload, 'click').mockImplementation(() => {});
+			await fireEvent.click(screen.getByRole('button', { name: 'Upload DOCX' }));
+			expect(click).toHaveBeenCalledTimes(1);
+			expect(upload).toHaveAttribute(
+				'accept',
+				'.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+			);
+			// Like upstream: without a document only Import stays available.
+			expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Download DOCX' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Import DOCX' })).toBeEnabled();
+		});
 
-		expect(await screen.findByText('Upload a DOCX to edit')).toBeVisible();
-		expect(mockedRenderDocx).not.toHaveBeenCalled();
-		const input = screen.getByTestId('docx-editor-upload-input') as HTMLInputElement;
-		const click = vi.spyOn(input, 'click').mockImplementation(() => {});
-		await fireEvent.click(screen.getByRole('button', { name: 'Upload DOCX' }));
-		expect(click).toHaveBeenCalledTimes(1);
-	});
-
-	it('clearing src while a load is in flight leaves the empty state, not the stale doc', async () => {
-		let release!: () => void;
-		const gate = new Promise<void>((resolve) => (release = resolve));
-		let settled!: Promise<unknown>;
-		mockedRenderDocx.mockImplementationOnce((_source, container) => {
-			settled = gate.then(() => {
-				container.innerHTML = '<div class="docx-wrapper"><section class="docx"><article><p>STALE EDITOR DOC</p></article></section></div>';
-				return { container, showThumbnails: false };
+		it('shows loading, then the document text with its runs, tables and images', async () => {
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => (release = resolve));
+			fetchMock.mockImplementationOnce(async (url: string) => {
+				await gate;
+				return respond(FILES[url]);
 			});
-			return settled as ReturnType<typeof renderDocx>;
+			render(DocxEditor, { ...DARK, src: 'https://example.com/rich.docx' });
+			expect(await screen.findByTestId('docx-editor-loading')).toBeVisible();
+			expect(screen.getByRole('button', { name: 'Import DOCX' })).toBeDisabled();
+			expect(content()).not.toBeVisible();
+			release();
+
+			await vi.waitFor(() => expect(content()).toHaveTextContent('Quarterly Report'));
+			expect(content()).toBeVisible();
+			expect(content()).toHaveAttribute('contenteditable', 'true');
+			expect(paragraphWith('Revenue grew').textContent).toContain('twelve percent');
+			expect(content().querySelectorAll('table')).toHaveLength(1);
+			expect(content().querySelectorAll('img')).toHaveLength(1);
+			expect(screen.queryByTestId('docx-editor-loading')).not.toBeInTheDocument();
 		});
-		const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/slow.docx' });
-		await vi.waitFor(() => expect(mockedRenderDocx).toHaveBeenCalledTimes(1));
 
-		await rerender({ ...DARK, src: undefined });
-		// The stale load must not even flash the editor surface back in.
-		let flashed = false;
-		const observer = new MutationObserver(() => {
-			if (screen.queryByTestId('docx-editor-content')) flashed = true;
+		it('reports a failed load and leaves the surface empty', async () => {
+			render(DocxEditor, { ...DARK, src: 'https://example.com/missing.docx' });
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent('Unable to edit DOCX');
+			expect(alert).toHaveTextContent('HTTP 404');
+			expect(content()).toBeEmptyDOMElement();
+			expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeDisabled();
 		});
-		observer.observe(screen.getByTestId('docx-editor'), { childList: true, subtree: true });
-		release();
-		await settled;
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		observer.disconnect();
 
-		expect(flashed).toBe(false);
-		expect(screen.getByText('Upload a DOCX to edit')).toBeVisible();
-		expect(screen.queryByTestId('docx-editor-content')).not.toBeInTheDocument();
-	});
-
-	it('resets zoom to defaultZoomScale after an upload, like upstream', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		await screen.findAllByText(FIXTURE_TEXT);
-		const select = screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement;
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
-		expect(select.value).toBe('110');
-
-		const input = screen.getByTestId('docx-editor-upload-input');
-		await fireEvent.change(input, { target: { files: [new File(['x'], 'up.docx')] } });
-
-		await vi.waitFor(() =>
-			expect((screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement).value).toBe(
-				'100'
-			)
-		);
-	});
-
-	it('hides the old document while an upload loads and after it fails, like upstream', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		await screen.findAllByText(FIXTURE_TEXT);
-		let fail!: (error: Error) => void;
-		mockedRenderDocx.mockImplementationOnce(
-			() => new Promise((_resolve, reject) => (fail = reject))
-		);
-
-		const input = screen.getByTestId('docx-editor-upload-input');
-		await fireEvent.change(input, { target: { files: [new File(['x'], 'broken.docx')] } });
-
-		expect(await screen.findByTestId('docx-editor-loading')).toBeVisible();
-		expect(screen.queryByRole('textbox', { name: 'Document editor' })).not.toBeInTheDocument();
-		expect(screen.getByTestId('docx-editor-content')).not.toBeVisible();
-
-		await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
-		fail(new Error('not a zip'));
-
-		const alert = await screen.findByRole('alert');
-		expect(alert).toHaveTextContent('Unable to edit DOCX');
-		expect(alert).toHaveTextContent('not a zip');
-		expect(screen.queryByRole('textbox', { name: 'Document editor' })).not.toBeInTheDocument();
-		expect(screen.getByTestId('docx-editor-content')).toBeEmptyDOMElement();
-	});
-
-	it('disables the dark switch when there is no document, like upstream', () => {
-		render(DocxEditor, { ...DARK });
-		expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeDisabled();
-	});
-
-	it('disables the dark switch while loading and on error, like upstream', async () => {
-		let fail!: (error: Error) => void;
-		mockedRenderDocx.mockImplementationOnce(
-			() => new Promise((_resolve, reject) => (fail = reject))
-		);
-		render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		await screen.findByTestId('docx-editor-loading');
-		expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeDisabled();
-		await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
-		fail(new Error('boom'));
-		await screen.findByRole('alert');
-		expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeDisabled();
-	});
-
-	const zoomControls = () => [
-		screen.getByRole('button', { name: 'Zoom out' }),
-		screen.getByRole('combobox', { name: 'Zoom level' }),
-		screen.getByRole('button', { name: 'Zoom in' })
-	];
-
-	it('disables the zoom controls when there is no document, like upstream', () => {
-		render(DocxEditor, { ...DARK });
-
-		for (const control of zoomControls()) expect(control).toBeDisabled();
-		// Like upstream's Import DOCX, Upload stays available.
-		expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
-	});
-
-	it('disables the zoom controls and Upload while loading, and the zoom controls on error', async () => {
-		let fail!: (error: Error) => void;
-		mockedRenderDocx.mockImplementationOnce(
-			() => new Promise((_resolve, reject) => (fail = reject))
-		);
-		render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		await screen.findByTestId('docx-editor-loading');
-		await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
-		for (const control of zoomControls()) expect(control).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
-
-		fail(new Error('boom'));
-		await screen.findByRole('alert');
-		for (const control of zoomControls()) expect(control).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
-	});
-
-	it('keeps Upload available in read-only mode, like upstream Import DOCX', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx', readOnly: true });
-		await screen.findAllByText(FIXTURE_TEXT);
-
-		expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
-		expect(screen.getByRole('button', { name: 'Bold' })).toBeDisabled();
-		expect(screen.getByRole('combobox', { name: 'Zoom level' })).toBeEnabled();
-	});
-
-	it('accepts .docx only in the upload input, like upstream', () => {
-		render(DocxEditor, { ...DARK });
-
-		expect(screen.getByTestId('docx-editor-upload-input')).toHaveAttribute(
-			'accept',
-			'.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-		);
-	});
-
-	it('a new src replaces an uploaded document, like upstream remounting on src', async () => {
-		mockedRenderDocx.mockImplementation(async (source, container) => {
-			const text = source instanceof File ? 'UPLOADED TEXT' : `TEXT OF ${String(source)}`;
-			container.innerHTML = `<div class="docx-wrapper"><section class="docx"><article><p>${text}</p></article></section></div>`;
-			return { container, showThumbnails: false };
+		it('reports a file that is not a .docx package', async () => {
+			render(DocxEditor, { ...DARK, src: 'https://example.com/garbage.docx' });
+			expect(await screen.findByRole('alert')).toHaveTextContent('Unable to edit DOCX');
 		});
-		const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		const content = () => screen.getByTestId('docx-editor-content');
-		await vi.waitFor(() => expect(content()).toHaveTextContent('TEXT OF https://example.com/a.docx'));
-		const input = screen.getByTestId('docx-editor-upload-input');
-		await fireEvent.change(input, { target: { files: [new File(['x'], 'up.docx')] } });
-		await vi.waitFor(() => expect(content()).toHaveTextContent('UPLOADED TEXT'));
 
-		await rerender({ ...DARK, src: 'https://example.com/b.docx' });
-
-		await vi.waitFor(() => expect(content()).toHaveTextContent('TEXT OF https://example.com/b.docx'));
-		expect(content()).not.toHaveTextContent('UPLOADED TEXT');
-
-		// Upstream remounts on src, so returning to the first src does not bring the upload back.
-		await rerender({ ...DARK, src: 'https://example.com/a.docx' });
-		await vi.waitFor(() => expect(content()).toHaveTextContent('TEXT OF https://example.com/a.docx'));
-		expect(content()).not.toHaveTextContent('UPLOADED TEXT');
-	});
-
-	it('resets zoom when defaultZoomScale or src changes, like upstream', async () => {
-		const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
-		await screen.findByText(FIXTURE_TEXT);
-		const select = screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement;
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
-		expect(select.value).toBe('110');
-
-		await rerender({ ...DARK, src: 'https://example.com/a.docx', defaultZoomScale: 150 });
-		expect(select.value).toBe('150');
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
-		expect(select.value).toBe('175');
-		await rerender({ ...DARK, src: 'https://example.com/b.docx', defaultZoomScale: 150 });
-		expect((screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement).value).toBe(
-			'150'
-		);
-	});
-
-	it('loads docx text through the docx engine', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-
-		await screen.findByText(FIXTURE_TEXT);
-		const editor = screen.getByTestId('docx-editor-content');
-		expect(editor.textContent).toContain(FIXTURE_TEXT);
-		expect(editor.textContent).toContain(SECOND_TEXT);
-		expect(mockedRenderDocx).toHaveBeenCalledTimes(1);
-	});
-
-	it('applies bold and italic through the toolbar', async () => {
-		const execCommand = execCommandMock();
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-		await screen.findByTestId('docx-editor-content');
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Italic' }));
-
-		expect(execCommand).toHaveBeenCalledWith('bold');
-		expect(execCommand).toHaveBeenCalledWith('italic');
-	});
-
-	it('applies headings and lists through the toolbar', async () => {
-		const execCommand = execCommandMock();
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-		await screen.findByTestId('docx-editor-content');
-
-		await fireEvent.change(screen.getByLabelText('Block style'), { target: { value: 'h2' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Bulleted list' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Numbered list' }));
-
-		expect(execCommand).toHaveBeenCalledWith('formatBlock', false, 'h2');
-		expect(execCommand).toHaveBeenCalledWith('insertUnorderedList');
-		expect(execCommand).toHaveBeenCalledWith('insertOrderedList');
-	});
-
-	it('exports edited content as .docx bytes on download', async () => {
-		const createObjectURL = vi.fn().mockReturnValue('blob:mock-docx');
-		const revokeObjectURL = vi.fn();
-		Object.defineProperty(URL, 'createObjectURL', {
-			value: createObjectURL,
-			configurable: true,
-			writable: true
-		});
-		Object.defineProperty(URL, 'revokeObjectURL', {
-			value: revokeObjectURL,
-			configurable: true,
-			writable: true
-		});
-		const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-		const onExport = vi.fn();
-		try {
-			render(DocxEditor, {
-				...DARK,
-				src: 'https://example.com/doc.docx',
-				fileName: 'report.docx',
-				onExport
+		it('clearing src while a load is in flight returns to the empty state', async () => {
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => (release = resolve));
+			fetchMock.mockImplementationOnce(async (url: string) => {
+				await gate;
+				return respond(FILES[url]);
 			});
-			await screen.findByText(FIXTURE_TEXT);
+			const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/rich.docx' });
+			await screen.findByTestId('docx-editor-loading');
+			await rerender({ ...DARK, src: undefined });
+			release();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(screen.getByText('Upload a DOCX to edit')).toBeVisible();
+			expect(content()).toBeEmptyDOMElement();
+		});
+	});
 
-			await fireEvent.click(screen.getByRole('button', { name: 'Export .docx' }));
+	describe('typing and undo', () => {
+		it('types through beforeinput, merging a burst of typing into one undo step', async () => {
+			await renderRich();
+			const closing = paragraphWith('Closing remarks');
+			place(closing, 7);
+			const event = input('insertText', 'X');
+			expect(event.defaultPrevented).toBe(true);
+			type('YZ');
+			expect(paragraphWith('Closing').textContent).toBe('ClosingXYZ remarks2');
+			// The caret follows the typed text.
+			const selection = document.getSelection()!;
+			expect(selection.anchorNode?.textContent).toContain('XYZ');
 
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+			expect(paragraphWith('Closing').textContent).toBe('Closing remarks2');
+			await fireEvent.click(screen.getByRole('button', { name: 'Redo' }));
+			expect(paragraphWith('Closing').textContent).toBe('ClosingXYZ remarks2');
+		});
+
+		it('undoes and redoes with Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z and Ctrl+Y', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			type('A');
+			await fireEvent.keyDown(content(), { key: 'z', ctrlKey: true });
+			expect(paragraphWith('Closing').textContent).toBe('Closing remarks2');
+			await fireEvent.keyDown(content(), { key: 'Z', metaKey: true, shiftKey: true });
+			expect(paragraphWith('AClosing').textContent).toBe('AClosing remarks2');
+			await fireEvent.keyDown(content(), { key: 'z', metaKey: true });
+			await fireEvent.keyDown(content(), { key: 'y', ctrlKey: true });
+			expect(paragraphWith('AClosing').textContent).toBe('AClosing remarks2');
+			expect(screen.getByRole('button', { name: 'Undo' })).toBeEnabled();
+		});
+
+		it('splits paragraphs, deletes, pastes and commits IME composition', async () => {
+			await renderRich();
+			const count = paragraphs().length;
+			place(paragraphWith('Closing remarks'), 7);
+			input('insertParagraph');
+			expect(paragraphs()).toHaveLength(count + 1);
+			expect(paragraphWith(' remarks').textContent).toBe(' remarks2');
+
+			input('deleteContentBackward');
+			expect(paragraphs()).toHaveLength(count);
+			input('deleteContentBackward');
+			expect(paragraphWith('Closin').textContent).toBe('Closin remarks2');
+
+			const paste = new Event('paste', { bubbles: true, cancelable: true });
+			Object.defineProperty(paste, 'clipboardData', { value: { getData: () => 'g!' } });
+			content().dispatchEvent(paste);
+			expect(paste.defaultPrevented).toBe(true);
+			expect(paragraphWith('Closin').textContent).toBe('Closing! remarks2');
+
+			content().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+			content().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'é' }));
+			expect(paragraphWith('Closin').textContent).toBe('Closing!é remarks2');
+		});
+	});
+
+	describe('formatting', () => {
+		it('toggles bold, italic, underline and scripts on the selection, with shortcuts', async () => {
+			await renderRich();
+			const revenue = paragraphWith('Revenue grew');
+			place(revenue, 0, 7);
+			await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+			const first = () => paragraphWith('Revenue grew').querySelector<HTMLElement>('[data-start="0"]')!;
+			expect(first().textContent).toBe('Revenue');
+			expect(first().style.fontWeight).toBe('700');
+			expect(screen.getByRole('button', { name: 'Bold' })).toHaveAttribute('aria-pressed', 'true');
+
+			await fireEvent.keyDown(content(), { key: 'i', ctrlKey: true });
+			expect(first().style.fontStyle).toBe('italic');
+			await fireEvent.click(screen.getByRole('button', { name: 'Underline' }));
+			expect(first().style.textDecorationLine).toContain('underline');
+			await fireEvent.click(screen.getByRole('button', { name: 'Superscript' }));
+			expect(first().style.verticalAlign).toBe('super');
+		});
+
+		it('applies font family, size, color and highlight, read from and written to runs', async () => {
+			await renderRich();
+			const revenue = paragraphWith('Revenue grew');
+			// "twelve percent" is Arial 14 pt in the file.
+			place(revenue, 13, 27);
+			// The toolbar follows the selection (selectionchange).
+			await vi.waitFor(() =>
+				expect(screen.getByRole('combobox', { name: 'Font family' })).toHaveValue('Arial')
+			);
+			expect(screen.getByRole('combobox', { name: 'Font size' })).toHaveValue('14');
+			expect(screen.getByRole('combobox', { name: 'Highlight color' })).toHaveValue('yellow');
+			expect(screen.getByRole('button', { name: 'Bold' })).toHaveAttribute('aria-pressed', 'true');
+
+			place(paragraphWith('Revenue grew'), 0, 7);
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Font family' }), {
+				target: { value: 'Georgia' }
+			});
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Font size' }), {
+				target: { value: '20' }
+			});
+			await fireEvent.change(screen.getByLabelText('Text color'), { target: { value: '#ff0000' } });
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Highlight color' }), {
+				target: { value: 'green' }
+			});
+			const run = paragraphWith('Revenue grew').querySelector<HTMLElement>('[data-start="0"]')!;
+			expect(run.textContent).toBe('Revenue');
+			expect(run.style.fontFamily).toContain('Georgia');
+			expect(run.style.fontSize).toBe('20pt');
+			expect(run.style.color).toBe('rgb(255, 0, 0)');
+			expect(run.style.backgroundColor).toBe('rgb(187, 247, 208)');
+		});
+
+		it('formats the next typed text when the caret is collapsed', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+			expect(screen.getByRole('button', { name: 'Bold' })).toHaveAttribute('aria-pressed', 'true');
+			type('Q');
+			const q = paragraphWith('QClosing').querySelector<HTMLElement>('[data-start="0"]')!;
+			expect(q.textContent).toBe('Q');
+			expect(q.style.fontWeight).toBe('700');
+		});
+
+		it('sets paragraph style, alignment, line spacing and lists', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 2);
+			expect(screen.getByRole('combobox', { name: 'Paragraph style' })).toHaveValue('Normal');
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Paragraph style' }), {
+				target: { value: 'Heading2' }
+			});
+			expect(paragraphWith('Closing').dataset.heading).toBe('2');
+			await fireEvent.click(screen.getByRole('button', { name: 'Align center' }));
+			expect(paragraphWith('Closing').style.textAlign).toBe('center');
+			await fireEvent.change(screen.getByRole('combobox', { name: 'Line spacing' }), {
+				target: { value: '2' }
+			});
+			expect(paragraphWith('Closing').style.lineHeight).toBe('2.3');
+			await fireEvent.click(screen.getByRole('button', { name: 'Bulleted list' }));
+			expect(paragraphWith('Closing').dataset.marker).toBe('•');
+			await fireEvent.click(screen.getByRole('button', { name: 'Numbered list' }));
+			// The file's numbered list (numId 2) already has "First step": numbering continues, like Word.
+			expect(paragraphWith('Closing').dataset.marker).toBe('2.');
+		});
+	});
+
+	describe('tables', () => {
+		it('inserts a table, adds and removes rows and columns, and moves with Tab', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			await fireEvent.click(screen.getByRole('button', { name: 'Insert table' }));
+			const tables = () => content().querySelectorAll('table');
+			expect(tables()).toHaveLength(2);
+			const table = () => tables()[1];
+			expect(table().querySelectorAll('tr')).toHaveLength(3);
+			expect(table().querySelectorAll('tr:first-child td')).toHaveLength(3);
+
+			const group = screen.getByRole('group', { name: 'Table' });
+			await fireEvent.click(within(group).getByRole('button', { name: 'Insert row below' }));
+			expect(table().querySelectorAll('tr')).toHaveLength(4);
+			await fireEvent.click(within(group).getByRole('button', { name: 'Insert column right' }));
+			expect(table().querySelectorAll('tr:first-child td')).toHaveLength(4);
+			await fireEvent.click(within(group).getByRole('button', { name: 'Delete column' }));
+			expect(table().querySelectorAll('tr:first-child td')).toHaveLength(3);
+			await fireEvent.click(within(group).getByRole('button', { name: 'Delete row' }));
+			expect(table().querySelectorAll('tr')).toHaveLength(3);
+
+			// Type in a cell, then Tab to the next one.
+			type('A1');
+			const cells = () => [...table().querySelectorAll('td')];
+			const index = cells().findIndex((cell) => cell.textContent === 'A1');
+			expect(index).toBeGreaterThanOrEqual(0);
+			await fireEvent.keyDown(content(), { key: 'Tab' });
+			type('B1');
+			expect(cells()[index + 1].textContent).toBe('B1');
+
+			await fireEvent.click(within(group).getByRole('button', { name: 'Delete table' }));
+			expect(tables()).toHaveLength(1);
+			expect(screen.queryByRole('group', { name: 'Table' })).not.toBeInTheDocument();
+		});
+
+		it('edits cells of a table from the file', async () => {
+			await renderRich();
+			const north = paragraphWith('North');
+			place(north, 5);
+			type(' East');
+			expect(content().querySelector('table')?.textContent).toContain('North East');
+			expect(screen.getByRole('group', { name: 'Table' })).toBeVisible();
+		});
+	});
+
+	describe('images', () => {
+		it('inserts an image file and resizes it from the width field', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			const png = new File([RICH.slice(0, 64)], 'chart.png', { type: 'image/png' });
+			await fireEvent.change(screen.getByTestId('docx-editor-image-input'), {
+				target: { files: [png] }
+			});
+			await vi.waitFor(() => expect(content().querySelectorAll('img')).toHaveLength(2), {
+				timeout: 3000
+			});
+			const added = paragraphWith('Closing').querySelector('img')!;
+			expect(added.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+			// jsdom cannot decode images: the 320x240 fallback size applies.
+			expect(added.style.width).toBe('320px');
+
+			await fireEvent.click(added);
+			const width = within(screen.getByRole('group', { name: 'Image' })).getByRole('spinbutton', {
+				name: 'Image width'
+			});
+			expect(width).toHaveValue(320);
+			await fireEvent.change(width, { target: { value: '160' } });
+			const resized = content().querySelectorAll('img')[1];
+			expect(resized.style.width).toBe('160px');
+			expect(resized.style.height).toBe('120px');
+		});
+	});
+
+	describe('tracked changes', () => {
+		it('lists the file’s tracked changes and records new ones in track mode', async () => {
+			await renderRich({ author: 'Casey' });
+			expect(changeCount()).toBe(2);
+			const track = screen.getByRole('button', { name: 'Track changes' });
+			expect(track).toHaveAttribute('aria-pressed', 'false');
+			await fireEvent.click(track);
+			expect(track).toHaveAttribute('aria-pressed', 'true');
+
+			place(paragraphWith('Closing remarks'), 7);
+			type('Z');
+			expect(changeCount()).toBe(3);
+			const inserted = paragraphWith('Closing').querySelector<HTMLElement>('[data-change="insertion"]')!;
+			expect(inserted.textContent).toBe('Z');
+			expect(inserted.title).toContain('Casey');
+
+			// A deletion in track mode keeps the text, marked as deleted.
+			place(paragraphWith('Closing'), 0, 2);
+			input('deleteContentBackward');
+			const deleted = paragraphWith('Closing').querySelector<HTMLElement>('[data-change="deletion"]')!;
+			expect(deleted.textContent).toBe('Cl');
+			expect(changeCount()).toBe(4);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Accept insertion “Z” by Casey' }));
+			expect(changeCount()).toBe(3);
+			expect(paragraphWith('Closing').textContent).toContain('ClosingZ remarks');
+			await fireEvent.click(screen.getByRole('button', { name: 'Reject deletion “Cl” by Casey' }));
+			expect(changeCount()).toBe(2);
+		});
+
+		it('accepts and rejects the file’s changes one at a time or all at once', async () => {
+			await renderRich();
+			await fireEvent.click(
+				screen.getByRole('button', { name: 'Reject insertion “within 30 days” by Jordan Lee' })
+			);
+			expect(paragraphWith('Fees are due').textContent).not.toContain('within 30 days');
+			await fireEvent.click(screen.getByRole('button', { name: 'Accept all' }));
+			expect(screen.getByText('No tracked changes')).toBeVisible();
+			expect(paragraphWith('Fees are due').textContent).toMatch(/^Fees are due {2}per the agreement/);
+			await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+			expect(changeCount()).toBe(1);
+			await fireEvent.click(screen.getByRole('button', { name: 'Reject all' }));
+			expect(paragraphWith('Fees are due').textContent).toContain('promptly');
+		});
+
+		it('starts in track mode from the bindable trackChanges prop', async () => {
+			await renderRich({ trackChanges: true });
+			place(paragraphWith('Closing remarks'), 0);
+			type('N');
+			expect(changeCount()).toBe(3);
+		});
+
+		it('hides markup and the panel with Show tracked changes', async () => {
+			await renderRich();
+			const toggle = screen.getByRole('button', { name: 'Show tracked changes' });
+			expect(toggle).toHaveAttribute('aria-pressed', 'true');
+			await fireEvent.click(toggle);
+			expect(screen.queryByRole('complementary', { name: 'Tracked changes' })).not.toBeInTheDocument();
+			expect(content().querySelector<HTMLElement>('[data-change="deletion"]')?.hidden).toBe(true);
+		});
+	});
+
+	describe('export', () => {
+		it('exports edits into the original package and keeps the other parts', async () => {
+			const onExport = vi.fn();
+			await renderRich({ onExport });
+			place(paragraphWith('Closing remarks'), 0);
+			type('Final ');
+			await fireEvent.click(screen.getByRole('button', { name: 'Download DOCX' }));
 			await vi.waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+
 			const bytes = onExport.mock.calls[0][0] as Uint8Array;
-			expect(bytes[0]).toBe(0x50);
-			expect(bytes[1]).toBe(0x4b);
-			expect(createObjectURL).toHaveBeenCalledTimes(1);
-			const blob = createObjectURL.mock.calls[0][0] as Blob;
-			expect(blob.type).toContain('wordprocessingml');
-		} finally {
-			clickSpy.mockRestore();
-		}
-	});
-
-	it('replaces the document when a file is uploaded', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-		await screen.findByText(FIXTURE_TEXT);
-		mockedRenderDocx.mockClear();
-
-		const file = new File(['fake'], 'upload.docx', {
-			type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+			const [original, exported] = await Promise.all([openDocxPackage(RICH), openDocxPackage(bytes)]);
+			const texts = exported.blocks
+				.filter((block): block is ParagraphNode => block.type === 'paragraph')
+				.map((block) => paragraphText(block));
+			expect(texts).toContain('Final Closing remarks2');
+			expect(Object.keys(exported.zip.files)).toEqual(Object.keys(original.zip.files));
+			for (const part of ['word/styles.xml', 'word/comments.xml', 'word/footnotes.xml', 'word/numbering.xml']) {
+				expect(await exported.zip.file(part)!.async('string')).toBe(
+					await original.zip.file(part)!.async('string')
+				);
+			}
 		});
-		const input = document.querySelector(
-			'[data-testid="docx-editor-upload-input"]'
-		) as HTMLInputElement;
-		await fireEvent.change(input, { target: { files: [file] } });
 
-		await vi.waitFor(() => expect(mockedRenderDocx).toHaveBeenCalledTimes(1));
-		expect(mockedRenderDocx.mock.calls[0][0]).toBe(file);
-	});
-
-	it('keeps dark mode parent-controlled', async () => {
-		const onIsDarkChange = vi.fn();
-		const { rerender } = render(DocxEditor, {
-			...DARK,
-			src: 'https://example.com/doc.docx',
-			isDark: false,
-			onIsDarkChange
+		it('keeps Import, Download and zoom available in read-only mode', async () => {
+			await renderRich({ readOnly: true });
+			expect(content()).toHaveAttribute('contenteditable', 'false');
+			expect(screen.getByRole('button', { name: 'Bold' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Insert table' })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Import DOCX' })).toBeEnabled();
+			expect(screen.getByRole('button', { name: 'Download DOCX' })).toBeEnabled();
+			expect(screen.getByRole('combobox', { name: 'Zoom level' })).toBeEnabled();
+			place(paragraphWith('Closing remarks'), 0);
+			const event = input('insertText', 'X');
+			expect(event.defaultPrevented).toBe(true);
+			expect(paragraphWith('Closing').textContent).toBe('Closing remarks2');
 		});
-		const editor = await screen.findByTestId('docx-editor');
-		// The switch is enabled once the document is ready, like upstream.
-		await screen.findAllByText(FIXTURE_TEXT);
-
-		expect(editor).toHaveAttribute('data-dark', 'false');
-		expect(editor.classList.contains('dark')).toBe(false);
-
-		await fireEvent.click(screen.getByRole('switch', { name: 'Toggle dark mode' }));
-		expect(onIsDarkChange).toHaveBeenCalledWith(true);
-
-		await rerender({ src: 'https://example.com/doc.docx', isDark: true, onIsDarkChange });
-		expect(editor).toHaveAttribute('data-dark', 'true');
-		expect(editor.classList.contains('dark')).toBe(true);
 	});
 
-	it('accepts className as an alias of class on the root', async () => {
-		render(DocxEditor, { ...DARK, class: 'from-class', className: 'from-class-name' });
-
-		expect(await screen.findByTestId('docx-editor')).toHaveClass(
-			'docx-editor',
-			'from-class',
-			'from-class-name'
-		);
-	});
-
-	it('is exported under the upstream name DocxEditorPreview', () => {
-		expect(DocxEditorPreview).toBe(DocxEditor);
-	});
-
-	it('starts at upstream defaultZoomScale 100 and zooms through the upstream steps', async () => {
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-		await screen.findByText(FIXTURE_TEXT);
-		const content = screen.getByTestId('docx-editor-content');
-		const select = screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement;
-
-		expect(content.getAttribute('style')).toContain('zoom: 100%');
-		expect(select.value).toBe('100');
-		expect(Array.from(select.options).map((option) => option.value)).toEqual([
-			'50', '75', '90', '100', '110', '125', '150', '175', '200'
-		]);
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
-		expect(content.getAttribute('style')).toContain('zoom: 110%');
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
-		expect(select.value).toBe('90');
-	});
-
-	it('honors defaultZoomScale and falls back to 100 for values off the scale, like upstream', async () => {
-		const { unmount } = render(DocxEditor, {
-			...DARK,
-			src: 'https://example.com/doc.docx',
-			defaultZoomScale: 150
+	describe('upstream behavior', () => {
+		it('keeps dark mode parent-controlled', async () => {
+			const onIsDarkChange = vi.fn();
+			const { rerender } = await renderRich({ onIsDarkChange });
+			const root = screen.getByTestId('docx-editor');
+			expect(root).not.toHaveClass('dark');
+			await fireEvent.click(screen.getByRole('switch', { name: 'Toggle dark mode' }));
+			expect(onIsDarkChange).toHaveBeenCalledWith(true);
+			// Nothing changes until the parent passes the new value.
+			expect(root).not.toHaveClass('dark');
+			await rerender({ ...DARK, src: 'https://example.com/rich.docx', isDark: true, onIsDarkChange });
+			expect(root).toHaveClass('dark');
+			expect(root).toHaveAttribute('data-dark', 'true');
 		});
-		await screen.findByText(FIXTURE_TEXT);
-		expect(screen.getByTestId('docx-editor-content').getAttribute('style')).toContain('zoom: 150%');
-		unmount();
 
-		render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx', defaultZoomScale: 130 });
-		await screen.findByText(FIXTURE_TEXT);
-		expect(screen.getByTestId('docx-editor-content').getAttribute('style')).toContain('zoom: 100%');
-	});
+		it('accepts className as an alias of class and is exported as DocxEditorPreview', async () => {
+			expect(DocxEditorPreview).toBe(DocxEditor);
+			render(DocxEditor, { ...DARK, class: 'one', className: 'two' });
+			expect(screen.getByTestId('docx-editor')).toHaveClass('docx-editor', 'one', 'two');
+		});
 
-	it('clears the engine output on teardown', async () => {
-		const { unmount } = render(DocxEditor, { ...DARK, src: 'https://example.com/doc.docx' });
-		await screen.findByText(FIXTURE_TEXT);
+		it('zooms through the upstream steps and resets on defaultZoomScale or src changes', async () => {
+			const { rerender } = await renderRich();
+			const select = screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement;
+			expect(select.value).toBe('100');
+			await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+			expect(select.value).toBe('110');
+			expect(content().getAttribute('style')).toContain('zoom: 110%');
+			await rerender({ ...DARK, src: 'https://example.com/rich.docx', defaultZoomScale: 150 });
+			expect(select.value).toBe('150');
+			await rerender({ ...DARK, src: 'https://example.com/rich.docx', defaultZoomScale: 33 });
+			expect(select.value).toBe('100');
+			await fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
+			expect(select.value).toBe('90');
+			await rerender({ ...DARK, src: 'https://example.com/a.docx', defaultZoomScale: 33 });
+			expect((screen.getByRole('combobox', { name: 'Zoom level' }) as HTMLSelectElement).value).toBe('100');
+		});
 
-		unmount();
+		it('loads an uploaded file until src changes, like upstream remounting on src', async () => {
+			const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/a.docx' });
+			await vi.waitFor(() => expect(content()).toHaveTextContent(SAMPLE_TEXT));
+			await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+			const file = new File([RICH], 'uploaded.docx');
+			await fireEvent.change(screen.getByTestId('docx-editor-upload-input'), {
+				target: { files: [file] }
+			});
+			await vi.waitFor(() => expect(content()).toHaveTextContent('Quarterly Report'));
+			expect(screen.getByRole('combobox', { name: 'Zoom level' })).toHaveValue('100');
 
-		expect(mockedClearDocx).toHaveBeenCalled();
+			await rerender({ ...DARK, src: 'https://example.com/b.docx' });
+			await vi.waitFor(() => expect(content()).toHaveTextContent(SAMPLE_TEXT));
+			await rerender({ ...DARK, src: 'https://example.com/a.docx' });
+			await vi.waitFor(() => expect(content()).toHaveTextContent(SAMPLE_TEXT));
+			expect(content()).not.toHaveTextContent('Quarterly Report');
+		});
 	});
 });
 
-describe('elementToBlocks', () => {
-	it('extracts paragraphs with bold and italic runs', () => {
-		expect.assertions(4);
-		const root = document.createElement('div');
-		root.innerHTML = `<p>Hello <strong>bold</strong> and <em>italic</em></p><p>${SECOND_TEXT}</p>`;
-
-		const blocks = elementToBlocks(root);
-
-		expect(blocks).toHaveLength(2);
-		expect(blocks[0]).toEqual({
-			type: 'paragraph',
-			runs: [
-				{ text: 'Hello ', bold: false, italic: false },
-				{ text: 'bold', bold: true, italic: false },
-				{ text: ' and ', bold: false, italic: false },
-				{ text: 'italic', bold: false, italic: true }
-			]
-		});
-		expect(blocks[1].type).toBe('paragraph');
-		expect(blocks[1].runs.map((run) => run.text).join('')).toBe(SECOND_TEXT);
-	});
-
-	it('maps headings and list items to block types', () => {
-		expect.assertions(5);
+describe('legacy HTML helpers', () => {
+	it('elementToBlocks extracts paragraphs, headings and lists', () => {
 		const root = document.createElement('div');
 		root.innerHTML =
-			'<h1>Title</h1><h2>Sub</h2><ul><li>bullet</li></ul><ol><li>number</li></ol>';
-
+			'<h1>Title</h1><p>Hello <strong>bold</strong> and <em>italic</em></p><ul><li>bullet</li></ul><ol><li>number</li></ol>';
 		const blocks = elementToBlocks(root);
-
-		expect(blocks.map((block) => block.type)).toEqual([
-			'heading1',
-			'heading2',
-			'bullet',
-			'number'
+		expect(blocks.map((block) => block.type)).toEqual(['heading1', 'paragraph', 'bullet', 'number']);
+		expect(blocks[1].runs).toEqual([
+			{ text: 'Hello ', bold: false, italic: false },
+			{ text: 'bold', bold: true, italic: false },
+			{ text: ' and ', bold: false, italic: false },
+			{ text: 'italic', bold: false, italic: true }
 		]);
-		expect(blocks[0].runs[0].text).toBe('Title');
-		expect(blocks[1].runs[0].text).toBe('Sub');
-		expect(blocks[2].runs[0].text).toBe('bullet');
-		expect(blocks[3].runs[0].text).toBe('number');
 	});
-});
 
-describe('blocksToEditorHtml', () => {
-	it('round-trips blocks to editor HTML', () => {
-		expect.assertions(4);
+	it('blocksToEditorHtml round-trips blocks to HTML', () => {
 		const html = blocksToEditorHtml([
 			{ type: 'heading1', runs: [{ text: 'Title', bold: true, italic: false }] },
-			{
-				type: 'paragraph',
-				runs: [
-					{ text: 'plain ', bold: false, italic: false },
-					{ text: 'fancy', bold: true, italic: true }
-				]
-			},
-			{ type: 'bullet', runs: [{ text: 'item', bold: false, italic: false }] }
-		]);
-
-		expect(html).toContain('<h1><strong>Title</strong></h1>');
-		expect(html).toContain('<p>plain <strong><em>fancy</em></strong></p>');
-		expect(html).toContain('<ul><li>item</li></ul>');
-		// Consecutive list items share one list element.
-		expect(blocksToEditorHtml([
 			{ type: 'bullet', runs: [{ text: 'a', bold: false, italic: false }] },
 			{ type: 'bullet', runs: [{ text: 'b', bold: false, italic: false }] }
-		])).toBe('<ul><li>a</li><li>b</li></ul>');
+		]);
+		expect(html).toBe('<h1><strong>Title</strong></h1><ul><li>a</li><li>b</li></ul>');
 	});
 });
 
 describe('document name helpers', () => {
 	it('prefers an explicit fileName, else the URL segment', () => {
-		expect(formatDocumentName('report.docx', 'https://example.com/other.docx')).toBe(
-			'report.docx'
-		);
+		expect(formatDocumentName('report.docx', 'https://example.com/other.docx')).toBe('report.docx');
 		expect(formatDocumentName(undefined, 'https://example.com/files/report.docx?v=2')).toBe(
 			'report.docx'
 		);

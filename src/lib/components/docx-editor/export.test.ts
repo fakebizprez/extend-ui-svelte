@@ -1,15 +1,47 @@
+// @vitest-environment jsdom
 // MIT License — Svelte 5 port of Extend UI docx-editor. Upstream: extend-hq/ui (MIT).
-// Pure export helper tests: run in the Vitest server (node) project.
+// Export tests. The minimal builder is DOM-free; the patching export needs
+// DOMParser and XMLSerializer, so this file runs under jsdom.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
+import {
+	caretAt,
+	deleteBackward,
+	insertImage,
+	insertTable,
+	insertTableColumn,
+	insertText,
+	listChanges,
+	rangeOf,
+	resizeImage,
+	setAlignment,
+	setLineSpacing,
+	setParagraphStyle,
+	setRunStyle,
+	toggleList,
+	type EditorState,
+	type TrackOptions
+} from './commands.js';
 import {
 	blocksToDocumentXml,
 	buildDocxParts,
 	DOCX_MIME_TYPE,
 	escapeXml,
 	exportDocxBytes,
+	exportDocxPackage,
 	type DocxEditorBlock
 } from './export.js';
+import {
+	listParagraphs,
+	paragraphText,
+	W_NS,
+	type ImageInline,
+	type ParagraphNode,
+	type TableNode,
+	type TextInline
+} from './model.js';
+import { openDocxPackage, type DocxPackage } from './package.js';
 
 const PARAGRAPH: DocxEditorBlock = {
 	type: 'paragraph',
@@ -141,3 +173,419 @@ describe('exportDocxBytes', () => {
 		expect(documentXml).toContain('<w:numPr>');
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Patching export: edits are written into the original package.
+
+const RICH = readFileSync('tests/fixtures/rich.docx');
+
+async function readParts(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+	const zip = await JSZip.loadAsync(bytes);
+	const parts = new Map<string, Uint8Array>();
+	for (const [name, entry] of Object.entries(zip.files)) {
+		if (!entry.dir) parts.set(name, await entry.async('uint8array'));
+	}
+	return parts;
+}
+
+async function partText(bytes: Uint8Array, path: string): Promise<string> {
+	return (await (await JSZip.loadAsync(bytes)).file(path)?.async('string')) ?? '';
+}
+
+/** Names of parts whose content differs (or that exist on one side only). */
+async function changedParts(before: Uint8Array, after: Uint8Array): Promise<string[]> {
+	const a = await readParts(before);
+	const b = await readParts(after);
+	const names = new Set([...a.keys(), ...b.keys()]);
+	return [...names]
+		.filter((name) => {
+			const x = a.get(name);
+			const y = b.get(name);
+			return !x || !y || Buffer.compare(Buffer.from(x), Buffer.from(y)) !== 0;
+		})
+		.sort();
+}
+
+/** The body's child elements of a document.xml, serialized one by one. */
+function bodyChildren(xml: string): string[] {
+	const doc = new DOMParser().parseFromString(xml, 'application/xml');
+	const body = doc.getElementsByTagNameNS(W_NS, 'body')[0];
+	const serializer = new XMLSerializer();
+	return Array.from(body.children).map((child) => serializer.serializeToString(child));
+}
+
+const paragraphAt = (pkg: DocxPackage, index: number) => pkg.blocks[index] as ParagraphNode;
+const state = (pkg: DocxPackage, selection: EditorState['selection']): EditorState => ({
+	blocks: pkg.blocks,
+	selection
+});
+
+function tracking(): TrackOptions {
+	let next = 100;
+	return { author: 'Avery', date: '2026-02-01T10:00:00Z', nextId: () => String((next += 1)) };
+}
+
+describe('exportDocxPackage', () => {
+	it('writes every part back unchanged when nothing was edited', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const out = await exportDocxPackage(pkg, pkg.blocks);
+		expect([...(await readParts(out)).keys()]).toEqual([...(await readParts(RICH)).keys()]);
+		expect(await changedParts(RICH, out)).toEqual([]);
+	});
+
+	it('changes only word/document.xml for a text edit and keeps other body elements verbatim', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const target = paragraphAt(pkg, 2);
+		const edited = insertText(state(pkg, caretAt(target.id, 0)), 'Overall, ');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await changedParts(RICH, out)).toEqual(['word/document.xml']);
+
+		const before = bodyChildren(pkg.documentXml);
+		const after = bodyChildren(await partText(out, 'word/document.xml'));
+		expect(after).toHaveLength(before.length);
+		after.forEach((element, index) => {
+			if (index !== 2) expect(element).toBe(before[index]);
+		});
+
+		const reopened = await openDocxPackage(out);
+		expect(paragraphText(paragraphAt(reopened, 2))).toMatch(/^Overall, Revenue grew twelve percent/);
+	});
+
+	it('starts with the original XML declaration', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const edited = insertText(state(pkg, caretAt(paragraphAt(pkg, 0).id, 0)), 'Draft ');
+		const xml = await partText(await exportDocxPackage(pkg, edited.blocks), 'word/document.xml');
+		expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')).toBe(true);
+	});
+
+	it('keeps the elements it does not model inside edited paragraphs', async () => {
+		const pkg = await openDocxPackage(RICH);
+		let edited = state(pkg, null);
+		for (const index of [1, 2, 3]) {
+			const target = paragraphAt(pkg, index);
+			edited = insertText({ ...edited, selection: caretAt(target.id, 0) }, 'X');
+		}
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const xml = await partText(out, 'word/document.xml');
+		const children = bodyChildren(xml);
+		// Paragraph identity attributes, the bookmark and the paragraph properties
+		// (checked in the whole part: a lone child loses the root's xmlns:w14).
+		expect(xml).toContain(
+			'<w:p w14:paraId="0A000002" w14:textId="77777777"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="0" w:name="_Toc1"/>'
+		);
+		expect(children[1]).toContain('<w:bookmarkEnd w:id="0"/>');
+		expect(children[1]).toContain('<w:pStyle w:val="Heading1"/>');
+		// Spacing, justification, the footnote reference and its run style.
+		expect(children[2]).toContain('<w:spacing w:after="120" w:line="276" w:lineRule="auto"/>');
+		expect(children[2]).toContain('<w:jc w:val="both"/>');
+		expect(children[2]).toContain('<w:rStyle w:val="FootnoteReference"/>');
+		expect(children[2]).toContain('<w:footnoteReference w:id="1"/>');
+		expect(children[2]).toContain('<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>');
+		expect(children[2]).toContain('<w:szCs w:val="28"/>');
+		// Existing tracked changes, the comment range and the hyperlink.
+		expect(children[3]).toContain(
+			'<w:del w:id="10" w:author="Jordan Lee" w:date="2026-01-16T09:00:00Z">'
+		);
+		expect(children[3]).toContain('<w:delText>promptly</w:delText>');
+		expect(children[3]).toContain(
+			'<w:ins w:id="11" w:author="Jordan Lee" w:date="2026-01-16T09:00:00Z">'
+		);
+		expect(children[3]).toContain('<w:commentRangeStart w:id="0"/>');
+		expect(children[3]).toContain('<w:commentRangeEnd w:id="0"/>');
+		expect(children[3]).toContain('<w:commentReference w:id="0"/>');
+		expect(xml).toContain(
+			'<w:hyperlink r:id="rId8" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>our site</w:t></w:r></w:hyperlink>'
+		);
+		// Untouched blocks: the content control and the section properties.
+		expect(xml).toContain('<w:sdt><w:sdtPr><w:alias w:val="Signature"/>');
+		expect(xml).toContain('<w:headerReference w:type="default" r:id="rId9"/>');
+		expect(xml).toContain('<w:footerReference w:type="default" r:id="rId10"/>');
+
+		const reopened = await openDocxPackage(out);
+		expect(listChanges(reopened.blocks).map((change) => [change.kind, change.id, change.text])).toEqual([
+			['deletion', '10', 'promptly'],
+			['insertion', '11', 'within 30 days']
+		]);
+		expect(paragraphText(paragraphAt(reopened, 3))).toContain('our site');
+	});
+
+	it('writes new tracked changes as w:ins and w:del with author and date', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const title = paragraphAt(pkg, 0);
+		const track = tracking();
+		let edited = insertText(state(pkg, caretAt(title.id, 9)), ' Sales', { track });
+		edited = deleteBackward({ ...edited, selection: caretAt(title.id, 22) }, { track });
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const first = bodyChildren(await partText(out, 'word/document.xml'))[0];
+		expect(first).toContain('<w:ins w:id="101" w:author="Avery" w:date="2026-02-01T10:00:00Z">');
+		expect(first).toContain('<w:t xml:space="preserve"> Sales</w:t>');
+		expect(first).toContain('<w:del w:id="102" w:author="Avery" w:date="2026-02-01T10:00:00Z">');
+		expect(first).toContain('<w:delText>t</w:delText>');
+
+		const reopened = await openDocxPackage(out);
+		const changes = listChanges([reopened.blocks[0]]);
+		expect(changes.map((change) => [change.kind, change.id, change.author, change.text])).toEqual([
+			['insertion', '101', 'Avery', 'Sales'],
+			['deletion', '102', 'Avery', 't']
+		]);
+	});
+
+	it('writes font family, size, color, highlight and flags, and reads them back', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const title = paragraphAt(pkg, 0);
+		const revenue = paragraphAt(pkg, 2);
+		let edited = setRunStyle(state(pkg, rangeOf(title.id, 0, title.id, 9)), {
+			fontFamily: 'Georgia',
+			fontSizePt: 18,
+			color: '#1f3763',
+			highlight: 'green',
+			bold: true
+		});
+		// Clear the highlight and color of "twelve percent"; Arial and bold stay.
+		edited = setRunStyle({ ...edited, selection: rangeOf(revenue.id, 13, revenue.id, 27) }, {
+			highlight: null,
+			color: null
+		});
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const children = bodyChildren(await partText(out, 'word/document.xml'));
+		expect(children[0]).toContain('w:ascii="Georgia"');
+		expect(children[0]).toContain('<w:sz w:val="36"/>');
+		expect(children[0]).toContain('<w:color w:val="1F3763"/>');
+		expect(children[0]).toContain('<w:highlight w:val="green"/>');
+		expect(children[2]).not.toContain('w:highlight');
+		expect(children[2]).not.toContain('C00000');
+		expect(children[2]).toContain('<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>');
+
+		const reopened = await openDocxPackage(out);
+		const titleRuns = paragraphAt(reopened, 0).inlines as TextInline[];
+		expect(titleRuns[0].text).toBe('Quarterly');
+		expect(titleRuns[0].style).toEqual({
+			fontFamily: 'Georgia',
+			fontSizePt: 18,
+			color: '#1f3763',
+			highlight: 'green',
+			bold: true
+		});
+		const twelve = (paragraphAt(reopened, 2).inlines as TextInline[]).find((inline) =>
+			inline.text.startsWith('twelve')
+		);
+		expect(twelve?.style).toEqual({ fontFamily: 'Arial', bold: true, fontSizePt: 14 });
+	});
+
+	it('writes paragraph style, alignment, line spacing and list changes', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const closing = paragraphAt(pkg, 10);
+		let edited = state(pkg, caretAt(closing.id, 0));
+		edited = setParagraphStyle(edited, 'Heading2');
+		edited = setAlignment(edited, 'center');
+		edited = setLineSpacing(edited, 1.5);
+		edited = toggleList(edited, 'bullet', { bulletNumId: pkg.numbering.bulletNumId });
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await changedParts(RICH, out)).toEqual(['word/document.xml']);
+		const reopened = await openDocxPackage(out);
+		expect(paragraphAt(reopened, 10).props).toEqual({
+			styleId: 'Heading2',
+			align: 'center',
+			lineSpacing: 1.5,
+			list: { kind: 'bullet', numId: '1', ilvl: 0 }
+		});
+	});
+
+	it('adds an inserted image to word/media with a relationship and a content type', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const title = paragraphAt(pkg, 0);
+		const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9]);
+		const edited = insertImage(state(pkg, caretAt(title.id, 9)), {
+			key: 'new-image',
+			bytes: jpeg,
+			contentType: 'image/jpeg',
+			extension: 'jpeg',
+			src: 'data:image/jpeg;base64,AA==',
+			widthEmu: 952500,
+			heightEmu: 476250,
+			name: 'logo.jpeg'
+		});
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const changed = await changedParts(RICH, out);
+		expect(changed).toContain('[Content_Types].xml');
+		expect(changed).toContain('word/_rels/document.xml.rels');
+		expect(changed).toContain('word/document.xml');
+		const media = changed.filter((name) => name.startsWith('word/media/'));
+		expect(media).toHaveLength(1);
+		expect(changed).toHaveLength(4);
+		expect((await readParts(out)).get(media[0])).toEqual(jpeg);
+
+		const types = await partText(out, '[Content_Types].xml');
+		expect(types).toContain('<Default Extension="jpeg" ContentType="image/jpeg"/>');
+		const rels = await partText(out, 'word/_rels/document.xml.rels');
+		const relId = /Id="(rId\d+)"[^>]*Target="media\/[^"]+\.jpeg"/.exec(rels)?.[1];
+		expect(relId).toBeTruthy();
+		expect(['rId1', 'rId7', 'rId12']).not.toContain(relId);
+		const xml = await partText(out, 'word/document.xml');
+		expect(xml).toContain(`r:embed="${relId}"`);
+		const ids = [...xml.matchAll(/<wp:docPr id="(\d+)"/g)].map((match) => match[1]);
+		expect(ids).toHaveLength(2);
+		expect(new Set(ids).size).toBe(2);
+
+		const reopened = await openDocxPackage(out);
+		const image = paragraphAt(reopened, 0).inlines.find(
+			(inline): inline is ImageInline => inline.type === 'image'
+		);
+		expect(image?.image.src.startsWith('data:image/jpeg;base64,')).toBe(true);
+		expect([image?.image.widthEmu, image?.image.heightEmu]).toEqual([952500, 476250]);
+	});
+
+	it('writes a resized image extent', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const picture = paragraphAt(pkg, 7).inlines[0] as ImageInline;
+		const edited = resizeImage(state(pkg, null), picture.image.key, 571500, 285750);
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await changedParts(RICH, out)).toEqual(['word/document.xml']);
+		const xml = await partText(out, 'word/document.xml');
+		expect(xml).toContain('<wp:extent cx="571500" cy="285750"/>');
+		expect(xml).toContain('<a:ext cx="571500" cy="285750"/>');
+		expect(xml).toContain('descr="Revenue chart"');
+	});
+
+	it('serializes an inserted table and edits to an existing one', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const title = paragraphAt(pkg, 0);
+		let edited = insertTable(state(pkg, caretAt(title.id, 0)), 2, 2, { widthTwips: 9000 });
+		edited = insertText(edited, 'Cell A1');
+		const existing = pkg.blocks[6] as TableNode;
+		const north = existing.rows[1].cells[0].blocks[0] as ParagraphNode;
+		edited = insertTableColumn({ ...edited, selection: caretAt(north.id, 0) }, 'right');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const xml = await partText(out, 'word/document.xml');
+		expect(xml).toContain('<w:gridCol w:w="4500"/><w:gridCol w:w="4500"/>');
+		expect(xml).toContain('<w:tblBorders>');
+
+		const reopened = await openDocxPackage(out);
+		const inserted = reopened.blocks[1] as TableNode;
+		expect(inserted.type).toBe('table');
+		expect(inserted.rows).toHaveLength(2);
+		expect(inserted.rows[0].cells).toHaveLength(2);
+		expect(paragraphText(inserted.rows[0].cells[0].blocks[0] as ParagraphNode)).toBe('Cell A1');
+		const table = reopened.blocks[7] as TableNode;
+		expect(table.grid).toHaveLength(4);
+		expect(table.rows[2].cells.map((cell) => cell.gridSpan)).toEqual([3, 1]);
+		expect(table.rows[0].trPr).toBeDefined();
+		expect(listParagraphs(reopened.blocks).length).toBe(listParagraphs(edited.blocks).length);
+	});
+
+
+	it('adds numbering definitions for a new list when the document has none', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Step one'));
+		const first = paragraphAt(pkg, 0);
+		const edited = toggleList(state(pkg, caretAt(first.id, 0)), 'number');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+
+		expect(await partText(out, '[Content_Types].xml')).toContain(
+			'<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+		);
+		expect(await partText(out, 'word/_rels/document.xml.rels')).toContain('Target="numbering.xml"');
+		expect(await partText(out, 'word/numbering.xml')).toContain('<w:numFmt w:val="decimal"/>');
+		const reopened = await openDocxPackage(out);
+		expect(paragraphAt(reopened, 0).props.list?.kind).toBe('number');
+		expect(paragraphAt(reopened, 0).props.list?.numId).toBeTruthy();
+	});
+
+	it('defines a heading style the document lacks, so Word shows it as a heading', async () => {
+		const normal = '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>';
+		const bytes = await minimalPackage('Overview', normal);
+		const pkg = await openDocxPackage(bytes);
+		expect(pkg.styles.byId.has('Heading1')).toBe(false);
+		const first = paragraphAt(pkg, 0);
+		const edited = setParagraphStyle(state(pkg, caretAt(first.id, 0)), 'Heading1');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+
+		expect(await changedParts(bytes, out)).toEqual(['word/document.xml', 'word/styles.xml']);
+		const styles = await partText(out, 'word/styles.xml');
+		// The document's own styles stay as they were.
+		expect(styles).toContain(normal);
+		expect(styles).toContain(
+			'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="0"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri Light" w:hAnsi="Calibri Light" w:cs="Calibri Light"/><w:b/><w:color w:val="2F5496"/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>'
+		);
+		const reopened = await openDocxPackage(out);
+		expect(reopened.styles.byId.get('Heading1')?.headingLevel).toBe(1);
+		expect(reopened.styles.byId.get('Heading1')?.runStyle).toMatchObject({
+			fontFamily: 'Calibri Light',
+			fontSizePt: 16,
+			bold: true,
+			color: '#2f5496'
+		});
+		expect(paragraphAt(reopened, 0).props.styleId).toBe('Heading1');
+	});
+
+	it('leaves styles.xml alone when the document defines the style', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const revenue = paragraphAt(pkg, 2);
+		const edited = setParagraphStyle(state(pkg, caretAt(revenue.id, 0)), 'Heading2');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await changedParts(RICH, out)).toEqual(['word/document.xml']);
+	});
+
+	it('creates the styles part when the document has none', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Overview'));
+		const first = paragraphAt(pkg, 0);
+		const edited = setParagraphStyle(state(pkg, caretAt(first.id, 0)), 'Heading2');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+
+		expect(await partText(out, '[Content_Types].xml')).toContain(
+			'<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+		);
+		expect(await partText(out, 'word/_rels/document.xml.rels')).toContain('Target="styles.xml"');
+		const reopened = await openDocxPackage(out);
+		expect(reopened.styles.defaultStyleId).toBe('Normal');
+		expect(reopened.styles.byId.get('Heading2')?.headingLevel).toBe(2);
+	});
+
+	it('does not reuse a styles.xml the document does not reference', async () => {
+		// sample.docx carries word/styles.xml without a relationship, so Word ignores it.
+		const sample = readFileSync('tests/fixtures/sample.docx');
+		const pkg = await openDocxPackage(sample);
+		const first = paragraphAt(pkg, 0);
+		const edited = setParagraphStyle(state(pkg, caretAt(first.id, 0)), 'Heading1');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+
+		expect(await changedParts(sample, out)).toEqual([
+			'[Content_Types].xml',
+			'word/_rels/document.xml.rels',
+			'word/document.xml',
+			'word/styles1.xml'
+		]);
+		const reopened = await openDocxPackage(out);
+		expect(reopened.styles.byId.get('Heading1')?.headingLevel).toBe(1);
+	});
+});
+
+/** A package with one paragraph and, when given, a styles part holding `styles`. */
+async function minimalPackage(text: string, styles?: string): Promise<Uint8Array> {
+	const zip = new JSZip();
+	const stylesOverride = styles
+		? '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+		: '';
+	zip.file(
+		'[Content_Types].xml',
+		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${stylesOverride}</Types>`
+	);
+	zip.file(
+		'_rels/.rels',
+		'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+	);
+	zip.file(
+		'word/document.xml',
+		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document xmlns:w="${W_NS}"><w:body><w:p><w:r><w:t>${text}</w:t></w:r></w:p><w:sectPr/></w:body></w:document>`
+	);
+	if (styles) {
+		zip.file(
+			'word/_rels/document.xml.rels',
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
+		);
+		zip.file(
+			'word/styles.xml',
+			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:styles xmlns:w="${W_NS}">${styles}</w:styles>`
+		);
+	}
+	return await zip.generateAsync({ type: 'uint8array' });
+}
