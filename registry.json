@@ -385,7 +385,7 @@
 			"name": "toggle",
 			"type": "registry:component",
 			"title": "Toggle",
-			"description": "Toggle primitive. Svelte 5 port of Extend UI toggle.",
+			"description": "Toggle primitive (Toggle, ToggleGroup, ToggleGroupItem) with upstream's variants, sizes, pressed and disabled states, focus ring, before-pseudo highlight, touch targets and icon sizing. Svelte 5 port of Extend UI toggle.",
 			"files": [
 				{ "path": "src/lib/components/toggle/Toggle.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/toggle/ToggleGroup.svelte", "type": "registry:component" },
