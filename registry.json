@@ -244,9 +244,12 @@
 				{ "path": "src/lib/components/docx-editor/commands.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/docx-editor/formatting.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/docx-editor/render.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/docx-editor/DocxChangesPanel.svelte", "type": "registry:component" }
+				{ "path": "src/lib/components/docx-editor/DocxChangesPanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/docx-editor/DocxCommentsPanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/docx-editor/DocxPageRail.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/docx-editor/pages.ts", "type": "registry:lib" }
 			],
-			"registryDependencies": ["dark-mode", "engines"],
+			"registryDependencies": ["dark-mode", "document-viewer-sidebar", "engines", "file-thumbnail", "virtual-list"],
 			"dependencies": ["jszip@^3.10.2"]
 		},
 		{

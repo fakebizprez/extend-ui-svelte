@@ -60,8 +60,8 @@ export interface ChangeMark {
 export interface LinkMark {
 	/** Identity: runs with the same key share one w:hyperlink. */
 	key: string;
-	/** The original w:hyperlink, cloned (without children) on export. */
-	element: Element;
+	/** The original w:hyperlink, cloned (without children) on export; absent for links made in the editor. */
+	element?: Element;
 	href?: string;
 	anchor?: string;
 }
@@ -130,6 +130,16 @@ export interface ListProps {
 	ilvl: number;
 }
 
+/** A border edge: box sides, the lines between table cells, and a cell's diagonals. */
+export type BorderSide = 'top' | 'left' | 'bottom' | 'right' | 'insideH' | 'insideV' | 'tl2br' | 'tr2bl';
+
+/** true: a line; false: explicitly none; absent: whatever the style gives. */
+export type BorderSet = Partial<Record<BorderSide, boolean>>;
+
+export const PARAGRAPH_BORDER_SIDES = ['top', 'left', 'bottom', 'right'] as const satisfies readonly BorderSide[];
+export const TABLE_BORDER_SIDES = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'] as const satisfies readonly BorderSide[];
+export const CELL_DIAGONAL_SIDES = ['tl2br', 'tr2bl'] as const satisfies readonly BorderSide[];
+
 /** Paragraph properties the toolbar reads and writes. */
 export interface ParagraphProps {
 	styleId?: string;
@@ -137,6 +147,8 @@ export interface ParagraphProps {
 	list?: ListProps;
 	/** Line spacing as a multiple of single spacing (w:spacing/@w:line / 240). */
 	lineSpacing?: number;
+	/** w:pBdr sides. */
+	borders?: BorderSet;
 }
 
 export interface ParagraphNode {
@@ -156,6 +168,10 @@ export interface TableCell {
 	tcPr?: Element;
 	gridSpan: number;
 	vMerge?: 'restart' | 'continue';
+	/** Diagonal lines from w:tcBorders. */
+	borders?: BorderSet;
+	/** `borders` as read, so the exporter only rewrites what changed. */
+	baseBorders?: BorderSet;
 	blocks: BlockNode[];
 	source?: Element;
 }
@@ -175,6 +191,10 @@ export interface TableNode {
 	tblPr?: Element;
 	/** Grid column widths in twips. */
 	grid: number[];
+	/** w:tblBorders sides. */
+	borders?: BorderSet;
+	/** `borders` as read, so the exporter only rewrites what changed. */
+	baseBorders?: BorderSet;
 	rows: TableRow[];
 	source?: Element;
 }
@@ -326,6 +346,19 @@ export function parseRunStyle(rPr: Element | undefined, theme?: ThemeFonts): Run
 	return style;
 }
 
+/** Reads the given sides of a w:pBdr, w:tblBorders or w:tcBorders (start/end count as left/right). */
+export function parseBorders(container: Element | undefined, sides: readonly BorderSide[]): BorderSet | undefined {
+	if (!container) return undefined;
+	const borders: BorderSet = {};
+	for (const child of childElements(container)) {
+		const side = (child.localName === 'start' ? 'left' : child.localName === 'end' ? 'right' : child.localName) as BorderSide;
+		if (!sides.includes(side)) continue;
+		const value = wAttr(child, 'val');
+		borders[side] = value !== null && value !== 'none' && value !== 'nil';
+	}
+	return Object.keys(borders).length > 0 ? borders : undefined;
+}
+
 const ALIGNMENTS: Record<string, Alignment> = {
 	left: 'left',
 	start: 'left',
@@ -356,6 +389,8 @@ export function parseParagraphProps(pPr: Element | undefined, context: ParseCont
 	if (spacing && Number.isFinite(line) && line > 0 && (rule === null || rule === 'auto')) {
 		props.lineSpacing = Math.round((line / 240) * 100) / 100;
 	}
+	const borders = parseBorders(firstChild(pPr, 'pBdr'), PARAGRAPH_BORDER_SIDES);
+	if (borders) props.borders = borders;
 	return props;
 }
 
@@ -578,7 +613,16 @@ function parseTable(tbl: Element, context: ParseContext): TableNode | null {
 		} else return null;
 	}
 	if (rows.length === 0) return null;
-	return markPristine<TableNode>({ type: 'table', id: createId('t'), ...(tblPr ? { tblPr } : {}), grid, rows, source: tbl });
+	const borders = parseBorders(firstChild(tblPr, 'tblBorders'), TABLE_BORDER_SIDES);
+	return markPristine<TableNode>({
+		type: 'table',
+		id: createId('t'),
+		...(tblPr ? { tblPr } : {}),
+		grid,
+		...(borders ? { borders, baseBorders: borders } : {}),
+		rows,
+		source: tbl
+	});
 }
 
 function parseRow(tr: Element, context: ParseContext): TableRow | null {
@@ -607,11 +651,13 @@ function parseCell(tc: Element, context: ParseContext): TableCell {
 	const span = Number(wAttr(firstChild(tcPr, 'gridSpan'), 'val'));
 	const merge = firstChild(tcPr, 'vMerge');
 	const blocks = parseBlocks(tc, context);
+	const borders = parseBorders(firstChild(tcPr, 'tcBorders'), CELL_DIAGONAL_SIDES);
 	return markPristine<TableCell>({
 		id: createId('c'),
 		...(tcPr ? { tcPr } : {}),
 		gridSpan: Number.isFinite(span) && span > 1 ? span : 1,
 		...(merge ? { vMerge: wAttr(merge, 'val') === 'restart' ? ('restart' as const) : ('continue' as const) } : {}),
+		...(borders ? { borders, baseBorders: borders } : {}),
 		blocks,
 		source: tc
 	});

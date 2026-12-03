@@ -79,6 +79,25 @@ export interface PageLayout {
 	margins: { top: number; right: number; bottom: number; left: number };
 }
 
+/** A section's newspaper columns (w:cols), when it has more than one. */
+export interface SectionColumns {
+	count: number;
+	/** Space between columns in CSS pixels. */
+	gapPx: number;
+}
+
+/** A Word comment from the comments part. */
+export interface DocxEditorComment {
+	/** The w:id the body's commentRangeStart / commentReference point at. */
+	id: string;
+	author: string;
+	initials?: string;
+	/** ISO date, when present. */
+	date?: string;
+	/** Plain text of the comment body. */
+	text: string;
+}
+
 export interface DocxPackage {
 	zip: ZipArchive;
 	/** Zip path of the main document part, normally word/document.xml. */
@@ -97,6 +116,8 @@ export interface DocxPackage {
 	numbering: NumberingInfo;
 	theme: ThemeFonts;
 	layout: PageLayout;
+	/** Comments from the comments part, in file order (kept as is on export). */
+	comments: DocxEditorComment[];
 	/** Highest numeric w:id of an existing w:ins / w:del, for new change ids. */
 	maxChangeId: number;
 }
@@ -297,6 +318,53 @@ export function readLayout(sectPr: Element | undefined): PageLayout {
 	};
 }
 
+/** Columns of a section, like upstream's parseToolbarSectionColumns: undefined for one column. */
+export function readColumns(sectPr: Element | undefined): SectionColumns | undefined {
+	const cols = firstChild(sectPr, 'cols');
+	const count = Number(wAttr(cols, 'num') ?? 1);
+	if (!cols || !Number.isFinite(count) || count <= 1) return undefined;
+	const space = Number(wAttr(cols, 'space') ?? 720);
+	return { count: Math.round(count), gapPx: Math.max(0, Math.round((Number.isFinite(space) ? space : 720) / TWIPS_PER_PX)) };
+}
+
+/**
+ * Columns of the section a top-level block belongs to: a section ends at the
+ * first paragraph whose w:pPr holds a w:sectPr; the last one uses the body's.
+ */
+export function sectionColumnsAt(
+	blocks: readonly BlockNode[],
+	index: number,
+	bodySectPr: Element | undefined
+): SectionColumns | undefined {
+	for (let at = Math.max(0, index); at < blocks.length; at += 1) {
+		const block = blocks[at];
+		const sectPr = block.type === 'paragraph' ? firstChild(block.pPr, 'sectPr') : undefined;
+		if (sectPr) return readColumns(sectPr);
+	}
+	return readColumns(bodySectPr);
+}
+
+export function readComments(xmlText: string | null): DocxEditorComment[] {
+	if (!xmlText) return [];
+	const xml = parseXml(xmlText, 'Comments');
+	return childElements(xml.documentElement, 'comment').map((element) => {
+		const paragraphs = Array.from(element.getElementsByTagNameNS(W_NS, 'p')).map((p) =>
+			Array.from(p.getElementsByTagNameNS(W_NS, 't'))
+				.map((t) => t.textContent ?? '')
+				.join('')
+		);
+		const initials = wAttr(element, 'initials');
+		const date = wAttr(element, 'date');
+		return {
+			id: wAttr(element, 'id') ?? '',
+			author: wAttr(element, 'author') ?? '',
+			...(initials ? { initials } : {}),
+			...(date ? { date } : {}),
+			text: paragraphs.join('\n').trim()
+		};
+	});
+}
+
 function maxChangeId(xml: XMLDocument): number {
 	let max = 0;
 	for (const name of ['ins', 'del']) {
@@ -342,6 +410,7 @@ export async function openDocxPackage(bytes: ArrayBuffer | Uint8Array): Promise<
 	const theme = readTheme(await readPart('theme'));
 	const styles = readStyles(await readPart('styles'), theme);
 	const numbering = readNumbering(await readPart('numbering'));
+	const comments = readComments(await readPart('comments'));
 
 	// Images referenced by pictures, as data: URLs for display.
 	const images = new Map<string, string>();
@@ -378,6 +447,7 @@ export async function openDocxPackage(bytes: ArrayBuffer | Uint8Array): Promise<
 		numbering,
 		theme,
 		layout: readLayout(sectPr),
+		comments,
 		maxChangeId: maxChangeId(xml)
 	};
 }

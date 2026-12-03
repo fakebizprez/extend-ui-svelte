@@ -17,11 +17,13 @@ import {
 	EMU_PER_PX,
 	inlineLength,
 	listParagraphs,
+	PARAGRAPH_BORDER_SIDES,
 	type BlockNode,
 	type Inline,
 	type OpaqueBlock,
 	type ParagraphNode,
 	type RunStyle,
+	type TableCell,
 	type TableNode
 } from './model.js';
 
@@ -64,6 +66,33 @@ function changeTitle(kind: 'insertion' | 'deletion', author: string, date?: stri
 	const verb = kind === 'insertion' ? 'Inserted' : 'Deleted';
 	const when = date ? ` on ${date.slice(0, 10)}` : '';
 	return `${verb} by ${author || 'Unknown author'}${when}`;
+}
+
+const BORDER_LINE = '1px solid';
+
+/**
+ * Explicit table borders on a cell's edges (outer sides on the table's edge,
+ * inside lines elsewhere) and its diagonals; edges the file leaves to the
+ * table style keep the stylesheet's default grid.
+ */
+function cellBorders(
+	td: HTMLElement,
+	table: TableNode,
+	cell: TableCell,
+	edge: Record<'top' | 'bottom' | 'left' | 'right', boolean>
+): void {
+	const borders = table.borders ?? {};
+	for (const side of ['top', 'bottom', 'left', 'right'] as const) {
+		const value = edge[side] ? borders[side] : borders[side === 'top' || side === 'bottom' ? 'insideH' : 'insideV'];
+		if (value) td.style.setProperty(`border-${side}`, BORDER_LINE);
+		else if (value === false) td.style.setProperty(`border-${side}-style`, 'none');
+	}
+	const lines: string[] = [];
+	const diagonal = (direction: string) =>
+		`linear-gradient(${direction}, transparent calc(50% - 0.5px), currentColor 50%, transparent calc(50% + 0.5px))`;
+	if (cell.borders?.tl2br) lines.push(diagonal('to top right'));
+	if (cell.borders?.tr2bl) lines.push(diagonal('to bottom right'));
+	if (lines.length > 0) td.style.backgroundImage = lines.join(', ');
 }
 
 export class DocumentRenderer {
@@ -122,6 +151,9 @@ export class DocumentRenderer {
 		const level = this.#options.headingLevel?.(props.styleId);
 		if (level) p.dataset.heading = String(level);
 		if (props.styleId) p.dataset.style = props.styleId;
+		for (const side of PARAGRAPH_BORDER_SIDES) {
+			if (props.borders?.[side]) p.style.setProperty(`border-${side}`, BORDER_LINE);
+		}
 		if (props.list) {
 			p.dataset.list = props.list.kind;
 			p.style.paddingLeft = `${1.75 * (props.list.ilvl + 1)}em`;
@@ -222,6 +254,7 @@ export class DocumentRenderer {
 				return at;
 			});
 		});
+		const columns = Math.max(table.grid.length, ...table.rows.map((row) => row.cells.reduce((sum, cell) => sum + cell.gridSpan, 0)));
 		table.rows.forEach((row, rowIndex) => {
 			const tr = doc.createElement('tr');
 			row.cells.forEach((cell, cellIndex) => {
@@ -238,6 +271,12 @@ export class DocumentRenderer {
 					}
 					if (span > 1) td.rowSpan = span;
 				}
+				cellBorders(td, table, cell, {
+					top: rowIndex === 0,
+					bottom: rowIndex + td.rowSpan >= table.rows.length,
+					left: starts[rowIndex][cellIndex] === 0,
+					right: starts[rowIndex][cellIndex] + cell.gridSpan >= columns
+				});
 				for (const block of cell.blocks) td.append(this.#block(block));
 				tr.append(td);
 			});

@@ -3,9 +3,9 @@
 // The DOM renderer and the DOM <-> model position mapping.
 import { readFileSync } from 'node:fs';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { caretAt, createParagraph, insertText, rangeOf, textRun } from './commands.js';
+import { applyBorderPreset, caretAt, createParagraph, insertTable, insertText, rangeOf, textRun } from './commands.js';
 import { createBaseStyle } from './formatting.js';
-import type { BlockNode, ParagraphNode } from './model.js';
+import type { BlockNode, ParagraphNode, TableNode } from './model.js';
 import { openDocxPackage, type DocxPackage } from './package.js';
 import {
 	DocumentRenderer,
@@ -190,5 +190,31 @@ describe('position mapping', () => {
 		expect(selection.anchorNode).toBe(paragraphEl(a.id).querySelector('[data-start]')!.firstChild);
 		expect(selection.anchorOffset).toBe(1);
 		expect(readDomSelection(root, selection)).toEqual(rangeOf(a.id, 1, b.id, 3));
+	});
+});
+
+describe('DocumentRenderer: borders', () => {
+	it('draws paragraph borders on the sides that have one', () => {
+		const a = createParagraph('Total');
+		const state = applyBorderPreset({ blocks: [a], selection: caretAt(a.id, 0) }, 'bottom');
+		render(state.blocks);
+		const el = paragraphEl(a.id);
+		expect(el.style.borderBottom).toContain('solid');
+		expect(el.style.borderTop).toBe('');
+	});
+
+	it('draws table borders per cell edge and diagonal lines', () => {
+		const a = createParagraph('Before');
+		let state = insertTable({ blocks: [a], selection: caretAt(a.id, 6) }, 2, 2, { widthTwips: 6000 });
+		state = applyBorderPreset(applyBorderPreset(state, 'none'), 'outside');
+		state = applyBorderPreset(state, 'diagonal-down');
+		render(state.blocks);
+		const table = state.blocks.find((block) => block.type === 'table') as TableNode;
+		const cell = (r: number, c: number) =>
+			root.querySelector<HTMLElement>(`td[data-cell-id="${table.rows[r].cells[c].id}"]`)!;
+		expect(cell(0, 0).style.borderTop).toContain('solid');
+		expect(cell(0, 0).style.borderRightStyle).toBe('none');
+		expect(cell(1, 1).style.borderBottom).toContain('solid');
+		expect(cell(0, 0).style.backgroundImage).toContain('linear-gradient');
 	});
 });

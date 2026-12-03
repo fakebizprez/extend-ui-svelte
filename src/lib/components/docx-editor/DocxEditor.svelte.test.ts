@@ -562,3 +562,82 @@ describe('document name helpers', () => {
 		expect(ensureDocxExtension('report.docx')).toBe('report.docx');
 	});
 });
+
+describe('DocxEditor: links, borders, columns, comments and pages', () => {
+	it('links the selected text from the Link editor and exports it', async () => {
+		const onExport = vi.fn();
+		await renderRich({ onExport });
+		place(paragraphWith('Closing remarks'), 0, 7);
+		await fireEvent.click(screen.getByRole('button', { name: 'Link' }));
+		const field = screen.getByRole('textbox', { name: 'Link URL' });
+		await fireEvent.input(field, { target: { value: 'https://example.com/closing' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		expect(screen.queryByRole('textbox', { name: 'Link URL' })).not.toBeInTheDocument();
+		const link = paragraphWith('Closing').querySelector<HTMLElement>('[data-link]');
+		expect(link?.textContent).toBe('Closing');
+		expect(link?.title).toBe('https://example.com/closing');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Download DOCX' }));
+		await vi.waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+		const exported = await openDocxPackage(onExport.mock.calls[0][0] as Uint8Array);
+		const hrefs = exported.blocks.flatMap((block) =>
+			block.type === 'paragraph' ? block.inlines.map((inline) => inline.link?.href).filter(Boolean) : []
+		);
+		expect(hrefs).toContain('https://example.com/closing');
+	});
+
+	it('opens the Link editor on an existing link and clears it', async () => {
+		await renderRich();
+		const paragraph = paragraphWith('Fees are due');
+		const link = paragraph.querySelector<HTMLElement>('[data-link]')!;
+		place(paragraph, Number(link.dataset.start) + 1);
+		await fireEvent.click(screen.getByRole('button', { name: 'Link' }));
+		expect((screen.getByRole('textbox', { name: 'Link URL' }) as HTMLInputElement).value).toMatch(/^https?:/);
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+		expect(paragraphWith('Fees are due').querySelector('[data-link]')).toBeNull();
+	});
+
+	it('applies border presets from the Borders menu and shows which are active', async () => {
+		await renderRich();
+		place(paragraphWith('Closing remarks'), 2);
+		// Like upstream, the trigger is named after the one active entry: "No Border" here.
+		await fireEvent.click(screen.getByRole('button', { name: 'No Border' }));
+		const menu = screen.getByRole('menu', { name: 'Borders' });
+		expect(within(menu).getByRole('menuitemcheckbox', { name: 'Inside Borders' })).toBeDisabled();
+		await fireEvent.click(within(menu).getByRole('menuitemcheckbox', { name: 'Bottom Border' }));
+		expect(screen.queryByRole('menu', { name: 'Borders' })).not.toBeInTheDocument();
+		expect(paragraphWith('Closing remarks').style.borderBottom).toContain('solid');
+		await fireEvent.click(screen.getByRole('button', { name: 'Bottom Border' }));
+		expect(screen.getByRole('menuitemcheckbox', { name: 'Bottom Border' })).toHaveAttribute('aria-checked', 'true');
+	});
+
+	it('shows the section column count', async () => {
+		await renderRich();
+		expect(screen.getByTitle('Section columns')).toHaveTextContent('1 col');
+	});
+
+	it('lists the document comments when Show comments is on', async () => {
+		await renderRich();
+		const toggle = screen.getByRole('button', { name: 'Show comments' });
+		expect(toggle).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument();
+		await fireEvent.click(toggle);
+		expect(toggle).toHaveAttribute('aria-pressed', 'true');
+		const panel = screen.getByRole('complementary', { name: 'Comments' });
+		const [item] = within(panel).getAllByRole('listitem');
+		expect(item).toHaveTextContent('Avery Chen');
+		expect(item).toHaveTextContent('Link the signed agreement.');
+	});
+
+	it('opens and closes the page thumbnail rail with Toggle pages', async () => {
+		const { container } = await renderRich();
+		const rail = () => container.querySelector('[data-document-thumbnail-sidebar]');
+		expect(rail()).toHaveAttribute('data-sidebar-open', 'false');
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+		expect(rail()).toHaveAttribute('data-sidebar-open', 'true');
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Page 1' })).toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Page 1' })).toHaveAttribute('aria-current', 'page');
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+		expect(rail()).toHaveAttribute('data-sidebar-open', 'false');
+	});
+});

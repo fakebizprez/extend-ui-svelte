@@ -27,9 +27,12 @@ import {
 	WP_NS,
 	XML_NS,
 	type BlockNode,
+	type BorderSet,
+	type BorderSide,
 	type ChangeMark,
 	type ImageData,
 	type Inline,
+	type LinkMark,
 	type ParagraphNode,
 	type ParagraphProps,
 	type RunStyle,
@@ -328,6 +331,7 @@ export function blocksToEditorHtml(blocks: DocxEditorBlock[]): string {
 
 const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
 const IMAGE_REL = `${REL_TYPE_BASE}/image`;
+const HYPERLINK_REL = `${REL_TYPE_BASE}/hyperlink`;
 const NUMBERING_REL = `${REL_TYPE_BASE}/numbering`;
 const NUMBERING_CONTENT_TYPE =
 	'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml';
@@ -357,6 +361,16 @@ const TCPR_ORDER = [
 	'cellMerge', 'tcPrChange'
 ];
 
+// Children of w:tblPr (17.4.60) and of a border container (pBdr, tblBorders, tcBorders).
+const TBLPR_ORDER = [
+	'tblStyle', 'tblpPr', 'tblOverlap', 'bidiVisual', 'tblStyleRowBandSize', 'tblStyleColBandSize',
+	'tblW', 'jc', 'tblCellSpacing', 'tblInd', 'tblBorders', 'shd', 'tblLayout', 'tblCellMar', 'tblLook',
+	'tblCaption', 'tblDescription', 'tblPrChange'
+];
+const BORDER_ORDER = [
+	'top', 'start', 'left', 'bottom', 'end', 'right', 'insideH', 'insideV', 'tl2br', 'tr2bl', 'between', 'bar'
+];
+
 interface NewImage {
 	relId: string;
 	/** Zip path, e.g. word/media/image2.png. */
@@ -375,6 +389,8 @@ interface Writer {
 	/** w:numId for new lists of each kind. */
 	numIds: Partial<Record<'bullet' | 'number', string>>;
 	newImages: Map<string, NewImage>;
+	/** Relationship ids of links made in the editor, by address. */
+	newLinks: Map<string, string>;
 	takenPaths: Set<string>;
 	takenRelIds: Set<string>;
 	nextRelNumber: number;
@@ -468,6 +484,7 @@ function patchParagraphProps(writer: Writer, pPr: Element, props: ParagraphProps
 			);
 		}
 	}
+	patchBorders(pPr, 'pBdr', PPR_ORDER, props.borders, base.borders, false);
 	if (props.lineSpacing !== base.lineSpacing) {
 		if (props.lineSpacing) {
 			const spacing = ensureChild(pPr, 'spacing', PPR_ORDER);
@@ -482,6 +499,52 @@ function patchParagraphProps(writer: Writer, pPr: Element, props: ParagraphProps
 			}
 		}
 	}
+}
+
+function sameBorders(a: BorderSet | undefined, b: BorderSet | undefined): boolean {
+	const sides = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})]) as Set<BorderSide>;
+	return [...sides].every((side) => a?.[side] === b?.[side]);
+}
+
+/**
+ * Rewrites the sides of a w:pBdr / w:tblBorders / w:tcBorders that differ
+ * from `base`. A new line is single, 1/2 pt, automatic color. A removed side
+ * is written as w:val="nil" when `explicitNone` (so a table style's border
+ * does not show through), otherwise its element is dropped.
+ */
+function patchBorders(
+	parent: Element,
+	name: string,
+	order: readonly string[],
+	borders: BorderSet | undefined,
+	base: BorderSet | undefined,
+	explicitNone: boolean
+): void {
+	if (sameBorders(borders, base)) return;
+	const doc = parent.ownerDocument;
+	let container = firstChild(parent, name);
+	for (const [side, value] of Object.entries(borders ?? {}) as [BorderSide, boolean][]) {
+		if (value === base?.[side]) continue;
+		const names = side === 'left' ? ['left', 'start'] : side === 'right' ? ['right', 'end'] : [side];
+		let element = container ? names.map((n) => firstChild(container, n)).find(Boolean) : undefined;
+		if (!value && !explicitNone) {
+			element?.remove();
+			continue;
+		}
+		container ??= insertOrdered(parent, wEl(doc, name), order);
+		element ??= insertOrdered(container, wEl(doc, side), BORDER_ORDER);
+		if (value) {
+			const current = wAttr(element, 'val');
+			if (!current || current === 'none' || current === 'nil') setW(element, 'val', 'single');
+			if (wAttr(element, 'sz') === null) setW(element, 'sz', '4');
+			if (wAttr(element, 'space') === null) setW(element, 'space', name === 'pBdr' ? '1' : '0');
+			if (wAttr(element, 'color') === null) setW(element, 'color', 'auto');
+		} else {
+			for (const attr of Array.from(element.attributes)) element.removeAttributeNode(attr);
+			setW(element, 'val', 'nil');
+		}
+	}
+	if (container && !container.firstElementChild) container.remove();
 }
 
 function setFlag(rPr: Element, name: string, value: boolean | undefined): void {
@@ -676,6 +739,25 @@ function changeElement(doc: Document, change: ChangeMark): Element {
 	});
 }
 
+/** The w:hyperlink for a link: the original one, or a new one with an external relationship. */
+function linkElement(writer: Writer, link: LinkMark): Element {
+	if (link.element) return writer.doc.importNode(link.element, false) as Element;
+	const element = wEl(writer.doc, 'hyperlink', { history: '1' });
+	if (link.href) {
+		let relId = writer.newLinks.get(link.href);
+		if (!relId) {
+			relId = allocateRelId(writer);
+			writer.newLinks.set(link.href, relId);
+		}
+		// Declared on the root so the serializer writes r:id rather than an invented prefix.
+		const root = writer.doc.documentElement;
+		if (!root.hasAttribute('xmlns:r')) root.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:r', R_NS);
+		element.setAttributeNS(R_NS, 'r:id', relId);
+	}
+	if (link.anchor) setW(element, 'anchor', link.anchor);
+	return element;
+}
+
 /** Writes inlines, regrouping runs into w:hyperlink > w:ins|w:del > w:r. */
 function writeInlines(writer: Writer, paragraph: Element, inlines: readonly Inline[]): void {
 	const { doc } = writer;
@@ -688,7 +770,7 @@ function writeInlines(writer: Writer, paragraph: Element, inlines: readonly Inli
 			linkKey = inline.link?.key;
 			changeKey = undefined;
 			change = null;
-			link = inline.link ? (doc.importNode(inline.link.element, false) as Element) : null;
+			link = inline.link ? linkElement(writer, inline.link) : null;
 			if (link) paragraph.appendChild(link);
 		}
 		const key = inline.change ? `${inline.change.kind}:${inline.change.id}:${inline.change.author}` : undefined;
@@ -756,6 +838,7 @@ function writeCell(writer: Writer, grid: readonly number[], cell: TableCell, col
 		const merge = insertOrdered(tcPr, wEl(doc, 'vMerge'), TCPR_ORDER);
 		if (cell.vMerge === 'restart') setW(merge, 'val', 'restart');
 	}
+	patchBorders(tcPr, 'tcBorders', TCPR_ORDER, cell.borders, cell.baseBorders, false);
 	tc.appendChild(tcPr);
 	for (const block of cell.blocks) tc.appendChild(writeBlock(writer, block));
 	// A cell must end with a paragraph.
@@ -785,7 +868,9 @@ function writeTable(writer: Writer, table: TableNode): Element {
 	const { doc } = writer;
 	const tbl = wEl(doc, 'tbl');
 	if (table.source) copyAttributes(table.source, tbl);
-	tbl.appendChild(table.tblPr ? doc.importNode(table.tblPr, true) : defaultTableProperties(doc));
+	const tblPr = table.tblPr ? (doc.importNode(table.tblPr, true) as Element) : defaultTableProperties(doc);
+	patchBorders(tblPr, 'tblBorders', TBLPR_ORDER, table.borders, table.baseBorders, true);
+	tbl.appendChild(tblPr);
 	const originalGrid = table.source ? firstChild(table.source, 'tblGrid') : undefined;
 	const originalWidths = originalGrid ? childElements(originalGrid, 'gridCol').map((col) => Number(wAttr(col, 'w')) || 0) : [];
 	if (originalGrid && originalWidths.join() === table.grid.join()) {
@@ -852,7 +937,7 @@ function addNumberingDefinition(numbering: XMLDocument, kind: 'bullet' | 'number
 
 interface PartEdits {
 	parts: Map<string, string | Uint8Array>;
-	relationships: { id: string; type: string; target: string }[];
+	relationships: { id: string; type: string; target: string; external?: boolean }[];
 	overrides: { partName: string; contentType: string }[];
 	defaults: { extension: string; contentType: string }[];
 }
@@ -958,6 +1043,7 @@ async function writeRelationships(writer: Writer, edits: PartEdits): Promise<voi
 		element.setAttribute('Id', rel.id);
 		element.setAttribute('Type', rel.type);
 		element.setAttribute('Target', rel.target);
+		if (rel.external) element.setAttribute('TargetMode', 'External');
 		rels.documentElement.appendChild(element);
 	}
 	edits.parts.set(pkg.relsPath, serializeXml(rels, declarationOf(text)));
@@ -1022,6 +1108,7 @@ export async function patchDocxParts(
 		doc,
 		numIds: {},
 		newImages: new Map(),
+		newLinks: new Map(),
 		takenPaths: new Set(Object.keys(pkg.zip.files)),
 		takenRelIds: new Set(pkg.rels.keys()),
 		nextRelNumber: Math.max(0, ...relNumbers) + 1,
@@ -1042,6 +1129,9 @@ export async function patchDocxParts(
 		edits.parts.set(image.path, image.bytes);
 		edits.relationships.push({ id: image.relId, type: IMAGE_REL, target: image.target });
 		edits.defaults.push({ extension: image.extension, contentType: image.contentType });
+	}
+	for (const [href, relId] of writer.newLinks) {
+		edits.relationships.push({ id: relId, type: HYPERLINK_REL, target: href, external: true });
 	}
 	await writeRelationships(writer, edits);
 	await writeContentTypes(writer, edits);

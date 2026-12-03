@@ -15,8 +15,10 @@ import {
 	listChanges,
 	rangeOf,
 	resizeImage,
+	applyBorderPreset,
 	setAlignment,
 	setLineSpacing,
+	setLink,
 	setParagraphStyle,
 	setRunStyle,
 	toggleList,
@@ -589,3 +591,120 @@ async function minimalPackage(text: string, styles?: string): Promise<Uint8Array
 	}
 	return await zip.generateAsync({ type: 'uint8array' });
 }
+
+describe('exportDocxPackage: links', () => {
+	it('writes a new link as w:hyperlink with an external relationship', async () => {
+		const bytes = await minimalPackage('Read the guide now');
+		const pkg = await openDocxPackage(bytes);
+		const first = paragraphAt(pkg, 0);
+		const edited = setLink(state(pkg, rangeOf(first.id, 9, first.id, 14)), 'https://example.com/guide?a=1&b=2');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+
+		const xml = await partText(out, 'word/document.xml');
+		const relId = /<w:hyperlink [^>]*r:id="(rId\d+)"[^>]*>.*?guide.*?<\/w:hyperlink>/.exec(xml)?.[1];
+		expect(relId).toBeDefined();
+		const rels = await partText(out, 'word/_rels/document.xml.rels');
+		expect(rels).toMatch(
+			new RegExp(
+				`<Relationship Id="${relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/guide\\?a=1&amp;b=2" TargetMode="External"/>`
+			)
+		);
+
+		const reopened = await openDocxPackage(out);
+		const link = (paragraphAt(reopened, 0).inlines as TextInline[]).find((inline) => inline.link);
+		expect([link?.text, link?.link?.href]).toEqual(['guide', 'https://example.com/guide?a=1&b=2']);
+	});
+
+	it('keeps an untouched link verbatim and rewrites an edited one', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const ref = listParagraphs(pkg.blocks).find((entry) => entry.paragraph.inlines.some((inline) => inline.link));
+		expect(ref).toBeDefined();
+		const paragraph = ref!.paragraph;
+		let offset = 0;
+		for (const inline of paragraph.inlines) {
+			if (inline.link) break;
+			offset += inline.type === 'text' ? inline.text.length : inline.type === 'opaque' ? inline.length : 1;
+		}
+		const edited = setLink(state(pkg, caretAt(paragraph.id, offset + 1)), 'https://changed.example');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const reopened = await openDocxPackage(out);
+		const hrefs = listParagraphs(reopened.blocks).flatMap((entry) =>
+			entry.paragraph.inlines.filter((inline) => inline.link).map((inline) => inline.link?.href)
+		);
+		expect(new Set(hrefs)).toEqual(new Set(['https://changed.example']));
+	});
+});
+
+describe('exportDocxPackage: borders', () => {
+	it('writes paragraph borders as w:pBdr and removes them again', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Signature'));
+		const first = paragraphAt(pkg, 0);
+		const edited = applyBorderPreset(state(pkg, caretAt(first.id, 0)), 'bottom');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await partText(out, 'word/document.xml')).toMatch(
+			/<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="auto"\/><\/w:pBdr><\/w:pPr>/
+		);
+
+		const reopened = await openDocxPackage(out);
+		expect(paragraphAt(reopened, 0).props.borders).toEqual({ bottom: true });
+		const cleared = applyBorderPreset(state(reopened, caretAt(paragraphAt(reopened, 0).id, 0)), 'none');
+		const xml = await partText(await exportDocxPackage(reopened, cleared.blocks), 'word/document.xml');
+		expect(xml).not.toContain('pBdr');
+	});
+
+	it('writes table borders as w:tblBorders and diagonals as w:tcBorders', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Grid'));
+		const first = paragraphAt(pkg, 0);
+		let edited = insertTable(state(pkg, caretAt(first.id, 4)), 2, 2, { widthTwips: 6000 });
+		edited = applyBorderPreset(edited, 'none');
+		edited = applyBorderPreset(edited, 'outside');
+		edited = applyBorderPreset(edited, 'diagonal-up');
+		const xml = await partText(await exportDocxPackage(pkg, edited.blocks), 'word/document.xml');
+		const tblBorders = /<w:tblBorders>(.*?)<\/w:tblBorders>/.exec(xml)?.[1] ?? '';
+		expect(tblBorders.match(/<w:(\w+) w:val="(\w+)"/g)).toEqual([
+			'<w:top w:val="single"',
+			'<w:left w:val="single"',
+			'<w:bottom w:val="single"',
+			'<w:right w:val="single"',
+			'<w:insideH w:val="nil"',
+			'<w:insideV w:val="nil"'
+		]);
+		expect(xml).toMatch(/<w:tcBorders><w:tr2bl w:val="single"[^>]*\/><\/w:tcBorders>/);
+
+		const reopened = await openDocxPackage(await exportDocxPackage(pkg, edited.blocks));
+		const table = reopened.blocks.find((block) => block.type === 'table') as TableNode;
+		expect(table.borders).toEqual({ top: true, left: true, bottom: true, right: true, insideH: false, insideV: false });
+		expect(table.rows[0].cells[0].borders).toEqual({ tr2bl: true });
+	});
+});
+
+describe('exportDocxPackage: columns and comments', () => {
+	it('keeps section columns and comments through an edit', async () => {
+		const annotated = readFileSync('tests/fixtures/annotated.docx');
+		const pkg = await openDocxPackage(annotated);
+		const ref = listParagraphs(pkg.blocks).find((entry) => paragraphText(entry.paragraph).includes('written notice'))!;
+		const edited = insertText(state(pkg, caretAt(ref.paragraph.id, 0)), 'Edited: ');
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		expect(await changedParts(annotated, out)).toEqual(['word/document.xml']);
+		const xml = await partText(out, 'word/document.xml');
+		for (const id of ['0', '1', '2']) {
+			expect(xml).toContain(`<w:commentRangeStart w:id="${id}"/>`);
+			expect(xml).toContain(`<w:commentReference w:id="${id}"/>`);
+		}
+		const reopened = await openDocxPackage(out);
+		expect(reopened.comments.map((comment) => comment.text)).toEqual(pkg.comments.map((comment) => comment.text));
+	});
+
+	it('keeps a two-column section break on an edited paragraph', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Columns'));
+		const first = paragraphAt(pkg, 0);
+		const pPr = new DOMParser().parseFromString(
+			`<w:pPr xmlns:w="${W_NS}"><w:sectPr><w:cols w:num="2" w:space="360"/></w:sectPr></w:pPr>`,
+			'application/xml'
+		).documentElement;
+		const blocks = [{ ...first, pPr, baseProps: first.props }];
+		const edited = insertText({ blocks, selection: caretAt(first.id, 0) }, 'Two ');
+		const xml = await partText(await exportDocxPackage(pkg, edited.blocks), 'word/document.xml');
+		expect(xml).toContain('<w:sectPr><w:cols w:num="2" w:space="360"/></w:sectPr>');
+	});
+});

@@ -9,6 +9,7 @@
 // character, images and visible atoms as one, invisible markers as zero).
 
 import type { DocxTrackedChange } from '../../engines/docx/index.js';
+import type { DocxEditorComment } from './package.js';
 import {
 	createId,
 	findParagraph,
@@ -17,16 +18,23 @@ import {
 	listParagraphs,
 	paragraphLength,
 	paragraphText,
+	CELL_DIAGONAL_SIDES,
+	PARAGRAPH_BORDER_SIDES,
 	replaceBlock,
 	RUN_STYLE_KEYS,
+	TABLE_BORDER_SIDES,
+	type BorderSet,
+	type BorderSide,
 	updateContainer,
 	W_NS,
+	wAttr,
 	type Alignment,
 	type BlockNode,
 	type ChangeMark,
 	type ImageData,
 	type ImageInline,
 	type Inline,
+	type LinkMark,
 	type ListProps,
 	type ParagraphNode,
 	type ParagraphProps,
@@ -770,6 +778,69 @@ export function setRunStyle(state: EditorState, patch: StylePatch): EditorState 
 }
 
 // ---------------------------------------------------------------------------
+// Links
+
+const LINK_SCHEMES = /^(https?:|mailto:|tel:)/i;
+
+/** A link target the editor writes: http(s), mailto or tel; bare hosts get https://. */
+export function normalizeLinkHref(href: string): string | undefined {
+	const value = href.trim();
+	if (!value) return undefined;
+	if (LINK_SCHEMES.test(value)) return value;
+	// Any other scheme (javascript:, data:, file:, ...) is refused.
+	if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return undefined;
+	return `https://${value}`;
+}
+
+/** The link the caret touches, or the one the whole selection shares. */
+function linkAtSelection(state: EditorState): LinkMark | undefined {
+	const entries = selectedInlines(state);
+	const first = entries[0]?.inline.link;
+	return first && entries.every(({ inline }) => inline.link?.key === first.key) ? first : undefined;
+}
+
+/** Address of the link under the selection, for the link editor. */
+export function getSelectedLink(state: EditorState): string | undefined {
+	return linkAtSelection(state)?.href;
+}
+
+/**
+ * Upstream's setLink: links the selected text, or with a collapsed caret
+ * edits the link it touches (or inserts the address as linked text). An
+ * undefined href removes the link. Unsafe addresses change nothing.
+ */
+export function setLink(state: EditorState, href: string | undefined, options: CommandOptions = {}): EditorState {
+	const target = href === undefined ? undefined : normalizeLinkHref(href);
+	if (href !== undefined && !target) return state;
+	const resolved = resolve(state);
+	if (!resolved) return state;
+	// A new mark has no source element, so the exporter writes a fresh w:hyperlink.
+	const mark: LinkMark | undefined = target ? { key: createId('lnk'), href: target } : undefined;
+	const relink = (inline: Inline): Inline => {
+		const { link: _link, ...rest } = inline;
+		return (mark ? { ...rest, link: mark } : rest) as Inline;
+	};
+	const { ref, offset } = resolved.start;
+	if (resolved.collapsed) {
+		const current = linkAtSelection(state);
+		if (current) {
+			const inlines = ref.paragraph.inlines.map((inline) => (inline.link?.key === current.key ? relink(inline) : inline));
+			return { ...state, blocks: replaceBlock(state.blocks, ref.path, [withParagraph(ref.paragraph, inlines)]) };
+		}
+		if (!target) return state;
+		const inserted = insertText(state, target, options);
+		const id = ref.paragraph.id;
+		return { ...setLink({ ...inserted, selection: rangeOf(id, offset, id, offset + target.length) }, target), selection: inserted.selection };
+	}
+	let blocks = state.blocks;
+	for (const part of rangeParts(resolved)) {
+		const { left, middle, right } = mapRange(part.ref.paragraph.inlines, part.from, part.to, relink);
+		blocks = replaceBlock(blocks, part.ref.path, [withParagraph(part.ref.paragraph, [...left, ...middle, ...right])]);
+	}
+	return { ...state, blocks };
+}
+
+// ---------------------------------------------------------------------------
 // Paragraph formatting
 
 function selectedParagraphRefs(state: EditorState): ParagraphRef[] {
@@ -1083,4 +1154,196 @@ export function acceptAllChanges(state: EditorState): EditorState {
 
 export function rejectAllChanges(state: EditorState): EditorState {
 	return resolveChanges(state, false);
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+
+/** A comment with the text it is anchored to in the current document. */
+export interface CommentEntry extends DocxEditorComment {
+	/** Text between commentRangeStart and commentRangeEnd; empty for a point comment. */
+	anchorText: string;
+	/** The anchored range, for selecting it; absent when the anchor was deleted. */
+	range?: EditorSelection;
+}
+
+/** Comments in document order of their anchors; comments whose anchor is gone come last. */
+export function listComments(
+	blocks: readonly BlockNode[],
+	comments: readonly DocxEditorComment[]
+): CommentEntry[] {
+	const marker = (inline: Inline, name: string) =>
+		inline.type === 'opaque' && inline.element.localName === name && inline.element.namespaceURI === W_NS
+			? (wAttr(inline.element, 'id') ?? undefined)
+			: undefined;
+	const open = new Map<string, { start: Position; text: string }>();
+	const found = new Map<string, { anchorText: string; range: EditorSelection; order: number }>();
+	for (const ref of listParagraphs(blocks)) {
+		let offset = 0;
+		for (const entry of open.values()) if (entry.text) entry.text += ' ';
+		for (const inline of ref.paragraph.inlines) {
+			const here = { blockId: ref.paragraph.id, offset };
+			const startId = marker(inline, 'commentRangeStart');
+			const endId = marker(inline, 'commentRangeEnd') ?? marker(inline, 'commentReference');
+			if (startId !== undefined && !found.has(startId)) open.set(startId, { start: here, text: '' });
+			if (endId !== undefined && open.has(endId)) {
+				const entry = open.get(endId)!;
+				open.delete(endId);
+				found.set(endId, { anchorText: entry.text.trim(), range: { anchor: entry.start, focus: here }, order: found.size });
+			} else if (endId !== undefined && !found.has(endId)) {
+				found.set(endId, { anchorText: '', range: { anchor: here, focus: here }, order: found.size });
+			}
+			if (inline.type === 'text') for (const entry of open.values()) entry.text += inline.text;
+			offset += inlineLength(inline);
+		}
+	}
+	const rank = (id: string) => found.get(id)?.order ?? Number.MAX_SAFE_INTEGER;
+	return comments
+		.map((comment) => {
+			const anchor = found.get(comment.id);
+			return anchor ? { ...comment, anchorText: anchor.anchorText, range: anchor.range } : { ...comment, anchorText: '' };
+		})
+		.sort((a, b) => rank(a.id) - rank(b.id));
+}
+
+// ---------------------------------------------------------------------------
+// Borders
+
+/** Upstream's border menu entries (DocxBorderPreset). */
+export type BorderPreset =
+	| 'bottom'
+	| 'top'
+	| 'left'
+	| 'right'
+	| 'none'
+	| 'all'
+	| 'outside'
+	| 'inside'
+	| 'inside-horizontal'
+	| 'inside-vertical'
+	| 'diagonal-down'
+	| 'diagonal-up'
+	| 'horizontal-line';
+
+/** Paragraph borders outside tables; table and caret-cell borders inside one. */
+export type BorderContext = 'paragraph' | 'table';
+
+const PRESET_SIDES: Record<Exclude<BorderPreset, 'none' | 'all' | 'horizontal-line'>, BorderSide[]> = {
+	bottom: ['bottom'],
+	top: ['top'],
+	left: ['left'],
+	right: ['right'],
+	outside: ['top', 'left', 'bottom', 'right'],
+	inside: ['insideH', 'insideV'],
+	'inside-horizontal': ['insideH'],
+	'inside-vertical': ['insideV'],
+	'diagonal-down': ['tl2br'],
+	'diagonal-up': ['tr2bl']
+};
+
+const TABLE_ONLY_PRESETS = new Set<BorderPreset>([
+	'inside',
+	'inside-horizontal',
+	'inside-vertical',
+	'diagonal-down',
+	'diagonal-up'
+]);
+
+export function borderContext(state: EditorState): BorderContext {
+	return tableContext(state) ? 'table' : 'paragraph';
+}
+
+/** Every side a context can draw: "No Border" clears these, "All Borders" sets the non-diagonal ones. */
+function contextSides(context: BorderContext): readonly BorderSide[] {
+	return context === 'table' ? [...TABLE_BORDER_SIDES, ...CELL_DIAGONAL_SIDES] : PARAGRAPH_BORDER_SIDES;
+}
+
+function presetSides(preset: BorderPreset, context: BorderContext): readonly BorderSide[] {
+	if (preset === 'none') return contextSides(context);
+	if (preset === 'all') return context === 'table' ? TABLE_BORDER_SIDES : PARAGRAPH_BORDER_SIDES;
+	if (preset === 'horizontal-line') return [];
+	return PRESET_SIDES[preset];
+}
+
+/** Borders at the caret: the focus paragraph's, or the table's plus the caret cell's diagonals. */
+function bordersAtCaret(state: EditorState): BorderSet {
+	const context = tableContext(state);
+	if (context) {
+		const cell = context.table.rows[context.rowIndex].cells[context.cellIndex];
+		return { ...context.table.borders, ...cell.borders };
+	}
+	const ref = state.selection ? findParagraph(state.blocks, state.selection.focus.blockId) : null;
+	return ref?.paragraph.props.borders ?? {};
+}
+
+/** Which border menu entries are checked for the caret. */
+export function activeBorderPresets(state: EditorState): Record<BorderPreset, boolean> {
+	const context = borderContext(state);
+	const borders = bordersAtCaret(state);
+	const active = {} as Record<BorderPreset, boolean>;
+	for (const preset of [...Object.keys(PRESET_SIDES), 'none', 'all', 'horizontal-line'] as BorderPreset[]) {
+		const sides = presetSides(preset, context);
+		if (preset === 'horizontal-line' || (context === 'paragraph' && TABLE_ONLY_PRESETS.has(preset))) {
+			active[preset] = false;
+		} else if (preset === 'none') {
+			active[preset] = sides.every((side) => borders[side] !== true);
+		} else {
+			active[preset] = sides.every((side) => borders[side] === true);
+		}
+	}
+	return active;
+}
+
+function withBorders(borders: BorderSet | undefined, patch: BorderSet): BorderSet | undefined {
+	const next = { ...borders, ...patch };
+	return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/**
+ * Applies a border menu entry. Single sides and inside lines toggle; All and
+ * Outside set; None clears. Outside a table they apply to the selected
+ * paragraphs; inside one, to the table, with diagonals on the caret's cell.
+ * Horizontal Line inserts an empty bottom-bordered paragraph after the caret's.
+ */
+export function applyBorderPreset(state: EditorState, preset: BorderPreset): EditorState {
+	const context = borderContext(state);
+	if (context === 'paragraph' && TABLE_ONLY_PRESETS.has(preset)) return state;
+	if (preset === 'horizontal-line') {
+		const ref = state.selection ? findParagraph(state.blocks, state.selection.focus.blockId) : null;
+		if (!ref) return state;
+		const line = createParagraph('', { borders: { bottom: true } });
+		return { ...state, blocks: replaceBlock(state.blocks, ref.path, [ref.paragraph, line]) };
+	}
+	const sides = presetSides(preset, context);
+	const current = bordersAtCaret(state);
+	const value =
+		preset === 'none' ? false : preset === 'all' || preset === 'outside' ? true : !sides.every((side) => current[side] === true);
+	const patch: BorderSet = Object.fromEntries(sides.map((side) => [side, value]));
+	if (context === 'paragraph') {
+		return updateParagraphProps(state, (props) => {
+			const borders = withBorders(props.borders, patch);
+			if (borders) props.borders = borders;
+			return props;
+		});
+	}
+	const table = tableContext(state)!;
+	const tablePatch: BorderSet = {};
+	const cellPatch: BorderSet = {};
+	for (const side of sides) {
+		((CELL_DIAGONAL_SIDES as readonly BorderSide[]).includes(side) ? cellPatch : tablePatch)[side] = value;
+	}
+	const rows = Object.keys(cellPatch).length
+		? table.table.rows.map((row, r) =>
+				r !== table.rowIndex
+					? row
+					: {
+							...row,
+							cells: row.cells.map((cell, c) =>
+								c !== table.cellIndex ? cell : { ...cell, borders: withBorders(cell.borders, cellPatch) }
+							)
+						}
+			)
+		: table.table.rows;
+	const borders = Object.keys(tablePatch).length ? withBorders(table.table.borders, tablePatch) : table.table.borders;
+	return replaceTable(state, table, { ...table.table, rows, ...(borders ? { borders } : {}) });
 }

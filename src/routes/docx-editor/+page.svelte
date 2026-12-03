@@ -109,17 +109,34 @@
 			The toolbar keeps upstream's labels for Undo, Redo, Paragraph style, Font family, Font size,
 			Line spacing, Bold, Italic, Underline, Strikethrough, Superscript, Subscript, Text color,
 			Highlight color, the alignments, Bulleted list, Numbered list, Insert image, Insert table,
-			zoom, Show tracked changes, Import DOCX and Download DOCX. Text color is the browser's
-			color input and Highlight color a list of Word's highlight colors.
+			zoom, Show tracked changes, Show comments, Toggle pages, Link, Borders, Section columns,
+			Import DOCX and Download DOCX. Text color is the browser's color input and Highlight color
+			a list of Word's highlight colors.
 		</li>
 		<li>
-			Not ported: Link, borders, Section columns, Show comments and Toggle pages (the page
-			thumbnail rail). Existing links, comments, footnotes, fields and content controls are
-			kept in the file and shown read-only.
+			Link opens a URL field with Apply and Clear. Only web, <code>mailto:</code> and
+			<code>tel:</code> addresses are accepted, and a bare host gets <code>https://</code>. New
+			links are saved as real Word hyperlinks.
 		</li>
 		<li>
-			The document is one page-wide surface: it is not split into pages and there is no "Page N of
-			M" indicator. Blocks away from the viewport skip layout and paint
+			Borders keeps upstream's menu. In a table, sides and inside lines apply to the whole table
+			and diagonals to the cell with the caret. Horizontal Line inserts an empty paragraph with a
+			bottom border.
+		</li>
+		<li>
+			Show comments lists the document's comments in a side panel, with the quoted text and a
+			button that selects it, instead of upstream's cards beside each anchor. Comments,
+			footnotes, fields and content controls stay read-only. Section columns is a read-only
+			indicator, as upstream; columns are drawn only when the document has one section.
+		</li>
+		<li>
+			Toggle pages opens the page thumbnail rail. Each thumbnail shows the text that starts on
+			that page rather than a painted image of it, and page breaks are estimated from the
+			page height.
+		</li>
+		<li>
+			The document is one page-wide surface with no page frames and no "Page N of M" indicator.
+			Blocks away from the viewport skip layout and paint
 			(<code>content-visibility: auto</code>) instead of upstream's windowed pages. Headers and
 			footers are kept but not shown.
 		</li>

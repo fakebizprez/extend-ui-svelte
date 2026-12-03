@@ -271,3 +271,47 @@ test('docs page lists the differences from upstream', async ({ page }) => {
 	await expect(differences).toContainText('patches the original package');
 	await expect(differences).toContainText('Port additions');
 });
+
+test('links selected text, adds a bottom border and exports both', async ({ page }) => {
+	const editor = await openEditor(page);
+	const closing = paragraph(editor, 'Closing remarks');
+	await closing.getByText('Closing remarks').dblclick();
+	await page.getByRole('button', { name: 'Link', exact: true }).click();
+	await page.getByRole('textbox', { name: 'Link URL' }).fill('example.com/closing');
+	await page.getByRole('button', { name: 'Apply' }).click();
+	// The double-click selects the word "remarks2", which spans two runs.
+	await expect(closing.locator('[data-link]')).toHaveText(['remarks', '2']);
+	await expect(closing.locator('[data-link]').first()).toHaveAttribute('title', 'https://example.com/closing');
+
+	await page.getByRole('button', { name: 'No Border' }).click();
+	await page.getByRole('menuitemcheckbox', { name: 'Bottom Border' }).click();
+	await expect(closing).toHaveCSS('border-bottom-style', 'solid');
+
+	const zip = await download(page);
+	const rels = await zip.file('word/_rels/document.xml.rels')!.async('string');
+	const id = rels.match(/Id="(rId\d+)"[^>]*Target="https:\/\/example\.com\/closing" TargetMode="External"/)?.[1];
+	expect(id).toBeTruthy();
+	const xml = await zip.file('word/document.xml')!.async('string');
+	// Attribute order depends on the browser's serializer.
+	expect(xml).toMatch(new RegExp(`<w:hyperlink (?=[^>]*r:id="${id}")[^>]*><w:r>(?:(?!</w:hyperlink>).)*<w:t>remarks</w:t>`));
+	expect(xml).toContain('<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="auto"/></w:pBdr>');
+});
+
+test('shows comments, section columns and the page thumbnail rail', async ({ page }) => {
+	const editor = await openEditor(page);
+	await expect(page.getByTitle('Section columns')).toHaveText(/1 col/);
+	await page.getByRole('button', { name: 'Show comments' }).click();
+	const comments = page.getByRole('complementary', { name: 'Comments' });
+	await expect(comments.getByRole('listitem')).toHaveCount(1);
+	await expect(comments).toContainText('Avery Chen');
+	await comments.getByRole('button', { name: /Show comment by Avery Chen/ }).click();
+	await expect(editor).toBeFocused();
+
+	await page.getByRole('button', { name: 'Toggle pages' }).click();
+	const first = page.getByRole('button', { name: 'Page 1', exact: true });
+	await expect(first).toHaveAttribute('aria-current', 'page');
+	await expect(first).toContainText('Quarterly Report');
+	await first.click();
+	await page.getByRole('button', { name: 'Toggle pages' }).click();
+	await expect(first).toBeHidden();
+});

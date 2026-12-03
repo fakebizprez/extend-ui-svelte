@@ -15,7 +15,8 @@ import {
 	type TableNode,
 	type TextInline
 } from './model.js';
-import { openDocxPackage, type DocxPackage } from './package.js';
+import { listComments } from './commands.js';
+import { openDocxPackage, readColumns, sectionColumnsAt, type DocxPackage } from './package.js';
 
 let pkg: DocxPackage;
 
@@ -174,5 +175,59 @@ describe('model helpers', () => {
 		// Deleted text keeps its place until the change is accepted.
 		expect(paragraphText(paragraph(3))).toContain('promptly');
 		expect(paragraphText(paragraph(3), { hideDeleted: true })).not.toContain('promptly');
+	});
+});
+
+describe('section columns', () => {
+	const sectPr = (xml: string) =>
+		new DOMParser().parseFromString(
+			`<w:sectPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${xml}</w:sectPr>`,
+			'application/xml'
+		).documentElement;
+
+	it('reads the column count and gap of a section', () => {
+		expect(readColumns(sectPr('<w:cols w:num="2" w:space="360"/>'))).toEqual({ count: 2, gapPx: 24 });
+		expect(readColumns(sectPr('<w:cols w:num="3"/>'))).toEqual({ count: 3, gapPx: 48 });
+		expect(readColumns(sectPr('<w:cols w:space="720"/>'))).toBeUndefined();
+		expect(readColumns(undefined)).toBeUndefined();
+	});
+
+	it('finds the section a block belongs to', () => {
+		// rich.docx is one section with a single column.
+		expect(sectionColumnsAt(pkg.blocks, 0, pkg.sectPr)).toBeUndefined();
+		const first = paragraph(0);
+		const twoColumns = new DOMParser().parseFromString(
+			`<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr>`,
+			'application/xml'
+		).documentElement;
+		const blocks = [{ ...first, pPr: twoColumns }, ...pkg.blocks.slice(1)];
+		expect(sectionColumnsAt(blocks, 0, pkg.sectPr)).toEqual({ count: 2, gapPx: 48 });
+		expect(sectionColumnsAt(blocks, 1, pkg.sectPr)).toBeUndefined();
+	});
+});
+
+describe('comments', () => {
+	let annotated: DocxPackage;
+	beforeAll(async () => {
+		annotated = await openDocxPackage(readFileSync('tests/fixtures/annotated.docx'));
+	});
+
+	it('reads the comments part', () => {
+		expect(annotated.comments).toEqual([
+			{ id: '0', author: 'Avery Chen', initials: 'AC', date: '2026-01-15T10:00:00Z', text: 'Confirm net 30 with finance.' },
+			{ id: '1', author: 'Jordan Lee', initials: 'JL', date: '2026-01-16T09:30:00Z', text: 'Finance approved net 30.' },
+			{ id: '2', author: 'Avery Chen', initials: 'AC', date: '2026-01-17T14:15:00Z', text: 'Typo fixed.' }
+		]);
+		expect(pkg.comments).toHaveLength(1);
+	});
+
+	it('lists comments in document order with the text and range they anchor to', () => {
+		const comments = listComments(annotated.blocks, annotated.comments);
+		expect(comments.map((comment) => comment.id)).toEqual(['0', '1', '2']);
+		const last = comments[2];
+		expect(last.anchorText).toBe('written notice');
+		const ref = findParagraph(annotated.blocks, last.range!.anchor.blockId)!;
+		expect(paragraphText(ref.paragraph).slice(last.range!.anchor.offset, last.range!.focus.offset)).toBe('written notice');
+		expect(comments[0].anchorText).toContain('payment terms');
 	});
 });

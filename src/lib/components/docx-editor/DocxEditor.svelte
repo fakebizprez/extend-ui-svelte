@@ -18,14 +18,27 @@
 	  Superscript, Subscript, Text color (a native color input), Highlight
 	  color (a native select), Align left/center/right, Justify, Bulleted and
 	  Numbered list, Insert image, Insert table, Zoom, Show tracked changes,
-	  Import DOCX and Download DOCX. Not ported: Link, borders, Section columns,
-	  Show comments and Toggle pages (the page thumbnail rail).
+	  Show comments, Toggle pages, Link, the Borders menu, Section columns,
+	  Import DOCX and Download DOCX.
+	- Link: a small URL field with Apply and Clear. Only http(s), mailto: and
+	  tel: addresses are accepted; a bare host gets https://. New links are
+	  exported as w:hyperlink with an external relationship.
+	- Borders: upstream's menu entries. In a table, sides and inside lines
+	  apply to the whole table (tblBorders) and diagonals to the caret cell;
+	  Horizontal Line inserts an empty paragraph with a bottom border.
+	- Show comments lists the comments in a side panel (author, date, text,
+	  quoted anchor) instead of upstream's cards beside each anchor; they stay
+	  read-only. Section columns is a read-only indicator, as upstream; columns
+	  are drawn only when the whole document is one section.
+	- Toggle pages opens the thumbnail rail. Pages are page-height slices of
+	  the measured surface and each thumbnail shows the text that starts on
+	  that page, not a painted canvas (see ./pages.ts).
 	- Port additions: a "Track changes" (suggesting) toggle, the `trackChanges`
 	  (bindable) and `author` props, a tracked changes panel with Accept and
 	  Reject per change and for all, table row/column buttons, image resizing
 	  (drag handle or width field), `showToolbar`, `readOnly` and `onExport`.
-	- The document is one page-width surface: no page split or "Page N of M";
-	  blocks off screen skip layout and paint (content-visibility) instead of
+	- The document is one page-width surface with no page frames or "Page N
+	  of M" (the rail's pages are estimates); blocks off screen skip layout and paint (content-visibility) instead of
 	  page virtualization. Tab moves between table cells; outside tables it
 	  leaves the editor. Images: PNG, JPEG, GIF and BMP.
 	- Also exported as the upstream name DocxEditorPreview; `className` is an
@@ -76,10 +89,20 @@
 <script lang="ts">
 	import { flushSync, untrack } from 'svelte';
 	import { toggleIsDark } from '../../dark-mode.js';
+	import {
+		DocumentViewerThumbnailSidebar,
+		useElementWidth,
+		useInlineThumbnailSidebar
+	} from '../document-viewer-sidebar/index.js';
 	import DocxChangesPanel from './DocxChangesPanel.svelte';
+	import DocxCommentsPanel from './DocxCommentsPanel.svelte';
+	import DocxPageRail from './DocxPageRail.svelte';
 	import {
 		acceptAllChanges,
 		acceptChange,
+		activeBorderPresets,
+		applyBorderPreset,
+		borderContext,
 		caretAt,
 		deleteBackward,
 		deleteForward,
@@ -87,6 +110,7 @@
 		deleteTable,
 		deleteTableColumn,
 		deleteTableRow,
+		getSelectedLink,
 		getSelectionRunStyle,
 		insertImage,
 		insertLineBreak,
@@ -97,6 +121,8 @@
 		insertText,
 		isCollapsed,
 		listChanges,
+		listComments,
+		normalizeLinkHref,
 		pasteText,
 		rangeOf,
 		rejectAllChanges,
@@ -104,13 +130,16 @@
 		resizeImage,
 		setAlignment,
 		setLineSpacing,
+		setLink,
 		setParagraphStyle,
 		setRunStyle,
 		tableContext,
 		toggleList,
 		toggleRunFlag,
 		toggleVerticalAlign,
+		type BorderPreset,
 		type CommandOptions,
+		type CommentEntry,
 		type EditorSelection,
 		type EditorState,
 		type RunFlag,
@@ -136,6 +165,7 @@
 		createId,
 		EMU_PER_PX,
 		findParagraph,
+		firstChild,
 		inlineLength,
 		listParagraphs,
 		paragraphLength,
@@ -144,7 +174,8 @@
 		type ParagraphNode,
 		type RunStyle
 	} from './model.js';
-	import { imageMimeType, openDocxPackage, type DocxPackage } from './package.js';
+	import { imageMimeType, openDocxPackage, readColumns, sectionColumnsAt, type DocxPackage } from './package.js';
+	import { pageAt, paginate, type EditorPage, type MeasuredBlock } from './pages.js';
 	import { DocumentRenderer, readDomSelection, writeDomSelection, type RenderOptions } from './render.js';
 
 	type Status = 'idle' | 'loading' | 'ready' | 'error';
@@ -162,7 +193,12 @@
 		| 'import'
 		| 'download'
 		| 'changes'
-		| 'track';
+		| 'track'
+		| 'pages'
+		| 'comments'
+		| 'link'
+		| 'borders'
+		| 'columns';
 
 	interface Props {
 		/** DOCX URL to load. Matches the upstream `src` prop. */
@@ -213,6 +249,22 @@
 		['justify', 'Justify']
 	];
 	const TWIPS_PER_PX = 15;
+	/** Upstream's BORDER_CONTROL_OPTIONS. */
+	const BORDER_OPTIONS: { id: BorderPreset; label: string; tableOnly?: boolean; separatorBefore?: boolean }[] = [
+		{ id: 'bottom', label: 'Bottom Border' },
+		{ id: 'top', label: 'Top Border' },
+		{ id: 'left', label: 'Left Border' },
+		{ id: 'right', label: 'Right Border' },
+		{ id: 'none', label: 'No Border', separatorBefore: true },
+		{ id: 'all', label: 'All Borders' },
+		{ id: 'outside', label: 'Outside Borders' },
+		{ id: 'inside', label: 'Inside Borders', tableOnly: true },
+		{ id: 'inside-horizontal', label: 'Inside Horizontal Border', tableOnly: true },
+		{ id: 'inside-vertical', label: 'Inside Vertical Border', tableOnly: true },
+		{ id: 'diagonal-down', label: 'Diagonal Down Border', tableOnly: true, separatorBefore: true },
+		{ id: 'diagonal-up', label: 'Diagonal Up Border', tableOnly: true },
+		{ id: 'horizontal-line', label: 'Horizontal Line', separatorBefore: true }
+	];
 
 	let status = $state<Status>('idle');
 	let errorMessage = $state('');
@@ -224,6 +276,20 @@
 	// Formatting picked with a collapsed caret, applied to the next typed text.
 	let storedStyle = $state.raw<StylePatch | null>(null);
 	let showTrackedChanges = $state(true);
+	let showComments = $state(false);
+	let sidebarOpen = $state(false);
+	let linkEditorOpen = $state(false);
+	let linkDraft = $state('');
+	let linkError = $state('');
+	// The selection the Link editor applies to (focus moves to its field).
+	let linkSelection: EditorSelection | null = null;
+	let bordersOpen = $state(false);
+	let pages = $state.raw<EditorPage[]>([{ pageNumber: 1, excerpt: '' }]);
+	let activePage = $state(1);
+	let railHeight = $state(480);
+	let scrollEl = $state<HTMLDivElement | null>(null);
+	let bordersEl = $state<HTMLDivElement | null>(null);
+	let linkInputEl = $state<HTMLInputElement | null>(null);
 	let contentEl = $state<HTMLDivElement | null>(null);
 	let pageEl = $state<HTMLDivElement | null>(null);
 	let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -308,7 +374,27 @@
 	const listValue = $derived(focusParagraph?.props.list?.kind);
 	const table = $derived(selection ? tableContext(editorState) : null);
 	const changes = $derived(listChanges(blocks));
+	const comments = $derived(showComments ? listComments(blocks, pkg?.comments ?? []) : []);
 	const selectedImage = $derived(imageInSelection(editorState));
+	const currentBorderContext = $derived(borderContext(editorState));
+	const activeBorders = $derived(activeBorderPresets(editorState));
+	const activeBorderOptions = $derived(BORDER_OPTIONS.filter((option) => activeBorders[option.id]));
+	// Upstream names the trigger after the one active entry, else "Borders".
+	const borderTriggerLabel = $derived(activeBorderOptions.length === 1 ? activeBorderOptions[0].label : 'Borders');
+	const activeColumns = $derived.by(() => {
+		const index = selection ? (findParagraph(blocks, selection.focus.blockId)?.path[0] ?? 0) : 0;
+		return sectionColumnsAt(blocks, index, pkg?.sectPr);
+	});
+	// Columns are drawn only for a single-section document: the surface has no page or section frames.
+	const bodyColumns = $derived(
+		pkg && !pkg.blocks.some((block) => block.type === 'paragraph' && firstChild(block.pPr, 'sectPr'))
+			? readColumns(pkg.sectPr)
+			: undefined
+	);
+	const pageTextHeight = $derived(layout ? Math.max(96, layout.heightPx - layout.margins.top - layout.margins.bottom) : 864);
+	const pageAspectRatio = $derived(layout ? layout.widthPx / layout.heightPx : 8.5 / 11);
+	const shell = useElementWidth<HTMLDivElement>();
+	const sidebarInline = $derived(useInlineThumbnailSidebar(shell.width));
 
 	/** The selection's formatting, with formatting stored for the next typed text on top. */
 	function effectiveStyle(state: EditorState): SelectionRunStyle {
@@ -338,6 +424,10 @@
 		selection = null;
 		storedStyle = null;
 		exportError = '';
+		linkEditorOpen = false;
+		bordersOpen = false;
+		pages = [{ pageNumber: 1, excerpt: '' }];
+		activePage = 1;
 		if (!source) {
 			status = 'idle';
 			errorMessage = '';
@@ -906,8 +996,118 @@
 		toggleIsDark(isDark, onIsDarkChange);
 	}
 
+	// --- Links ---------------------------------------------------------------------------
+
+	function openLinkEditor(): void {
+		if (!canEdit) return;
+		const current = liveState();
+		linkSelection = current.selection;
+		linkDraft = getSelectedLink(current) ?? '';
+		linkError = '';
+		linkEditorOpen = true;
+		bordersOpen = false;
+		flushSync();
+		linkInputEl?.focus();
+	}
+
+	function closeLinkEditor(): void {
+		linkEditorOpen = false;
+		linkError = '';
+		if (linkSelection) selection = linkSelection;
+		pendingSelection = selection;
+		focusEditor();
+		restoreSelection();
+	}
+
+	/** Upstream's applyLink: an empty address removes the link. */
+	function applyLink(href: string | undefined): void {
+		if (href !== undefined && href.trim() && !normalizeLinkHref(href)) {
+			linkError = 'Use a web address, mailto: or tel: link.';
+			return;
+		}
+		const at = linkSelection;
+		linkEditorOpen = false;
+		linkError = '';
+		if (!canEdit || !at) return;
+		commit(setLink({ blocks, selection: at }, href?.trim() || undefined, commandOptions()), { focus: true });
+	}
+
+	// --- Borders --------------------------------------------------------------------------
+
+	function chooseBorder(preset: BorderPreset): void {
+		bordersOpen = false;
+		run((state) => applyBorderPreset(state, preset));
+	}
+
+	function closeBordersOnOutsidePointer(event: PointerEvent): void {
+		if (bordersOpen && bordersEl && !bordersEl.contains(event.target as Node)) bordersOpen = false;
+	}
+
+	// --- Comments -------------------------------------------------------------------------
+
+	function showComment(comment: CommentEntry): void {
+		if (!comment.range) return;
+		commit({ blocks, selection: comment.range }, { focus: true });
+		contentEl
+			?.querySelector(`[data-block-id="${comment.range.anchor.blockId}"]`)
+			?.scrollIntoView?.({ block: 'center' });
+	}
+
+	// --- Pages ----------------------------------------------------------------------------
+
+	/** Top of the text area (inside the top margin) in viewport pixels. */
+	function textTop(): number {
+		const box = contentEl?.getBoundingClientRect();
+		return (box?.top ?? 0) + (layout?.margins.top ?? 16) * (zoomScale / 100);
+	}
+
+	function measurePages(): void {
+		const root = contentEl;
+		if (!root) return;
+		const scale = zoomScale / 100;
+		const top = textTop();
+		const measured: MeasuredBlock[] = [];
+		for (const child of Array.from(root.children) as HTMLElement[]) {
+			if (child.hidden) continue;
+			const box = child.getBoundingClientRect();
+			measured.push({ top: (box.top - top) / scale, height: box.height / scale, text: child.textContent ?? '' });
+		}
+		pages = paginate(measured, pageTextHeight);
+		railHeight = Math.max(160, (scrollEl?.clientHeight || 480) - 8);
+		updateActivePage();
+	}
+
+	function updateActivePage(): void {
+		if (!sidebarOpen || !scrollEl) return;
+		const box = scrollEl.getBoundingClientRect();
+		const middle = box.top + scrollEl.clientHeight / 2;
+		activePage = pageAt((middle - textTop()) / (zoomScale / 100), pageTextHeight, pages.length);
+	}
+
+	function scrollToPage(pageNumber: number): void {
+		activePage = pageNumber;
+		const viewport = scrollEl;
+		if (!viewport) return;
+		const offset = textTop() - viewport.getBoundingClientRect().top;
+		viewport.scrollTop = Math.max(0, viewport.scrollTop + offset + (pageNumber - 1) * pageTextHeight * (zoomScale / 100) - 16);
+	}
+
+	// Page slices are measured only while the rail is open, after each render.
+	// shortcut: blocks that have never been on screen are measured at their
+	// content-visibility placeholder height, so far pages are estimates; a real
+	// page layout would replace this.
+	$effect(() => {
+		if (!sidebarOpen || !ready) return;
+		void blocks;
+		void zoomScale;
+		const frame = requestAnimationFrame(measurePages);
+		return () => cancelAnimationFrame(frame);
+	});
+
 	const keepSelection = (event: MouseEvent) => event.preventDefault();
 </script>
+
+<svelte:window onpointerdown={closeBordersOnOutsidePointer} />
 
 <svelte:document onselectionchange={handleSelectionChange} />
 
@@ -941,6 +1141,16 @@
 			<path d="M3 2h7l3 3v9H3zM6 8h4M8 6v4M6 11.5h4" />
 		{:else if name === 'track'}
 			<path d="M3 13v-2.5L10.5 3 13 5.5 5.5 13zM9 4.5 11.5 7" />
+		{:else if name === 'pages'}
+			<path d="M2 3h12v10H2zM6 3v10" />
+		{:else if name === 'comments'}
+			<path d="M2 3h12v8H6l-3 2.5V11H2z" />
+		{:else if name === 'link'}
+			<path d="M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5L8 4.5M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l1-1" />
+		{:else if name === 'borders'}
+			<path d="M2 2h12v12H2zM2 8h12M8 2v12" stroke-dasharray="1.5 1.5" />
+		{:else if name === 'columns'}
+			<path d="M2 3h12v10H2zM6 3v10M10 3v10" />
 		{/if}
 	</svg>
 {/snippet}
@@ -952,6 +1162,17 @@
 >
 	{#if showToolbar}
 		<div class="docx-editor-toolbar" role="toolbar" aria-label="Document formatting">
+			<button
+				type="button"
+				class="icon"
+				aria-label="Toggle pages"
+				title="Toggle pages"
+				aria-expanded={sidebarOpen}
+				disabled={!ready}
+				onclick={() => (sidebarOpen = !sidebarOpen)}
+			>
+				{@render icon('pages')}
+			</button>
 			<button
 				type="button"
 				role="switch"
@@ -971,6 +1192,17 @@
 				onclick={() => (showTrackedChanges = !showTrackedChanges)}
 			>
 				{@render icon('changes')}
+			</button>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Show comments"
+				title="Show comments"
+				aria-pressed={showComments}
+				disabled={!ready}
+				onclick={() => (showComments = !showComments)}
+			>
+				{@render icon('comments')}
 			</button>
 			<button
 				type="button"
@@ -1175,6 +1407,19 @@
 					<option value={highlightValue}>{highlightValue}</option>
 				{/if}
 			</select>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Link"
+				title="Link"
+				aria-haspopup="dialog"
+				aria-expanded={linkEditorOpen}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={openLinkEditor}
+			>
+				{@render icon('link')}
+			</button>
 			<span class="docx-separator" aria-hidden="true"></span>
 			{#each ALIGN_BUTTONS as [value, label] (value)}
 				<button
@@ -1222,6 +1467,48 @@
 				{@render icon('numbers')}
 			</button>
 			<span class="docx-separator" aria-hidden="true"></span>
+			<div class="docx-menu" bind:this={bordersEl}>
+				<button
+					type="button"
+					aria-haspopup="menu"
+					aria-expanded={bordersOpen}
+					disabled={!canEdit}
+					onmousedown={keepSelection}
+					onclick={() => (bordersOpen = !bordersOpen)}
+				>
+					{@render icon('borders')}
+					{borderTriggerLabel}
+				</button>
+				{#if bordersOpen && canEdit}
+					<div
+						class="docx-menu-list"
+						role="menu"
+						aria-label="Borders"
+						tabindex="-1"
+						onkeydown={(event) => {
+							if (event.key === 'Escape') bordersOpen = false;
+						}}
+					>
+						{#each BORDER_OPTIONS as option (option.id)}
+							{#if option.separatorBefore}
+								<span class="docx-menu-separator" role="separator"></span>
+							{/if}
+							<button
+								type="button"
+								role="menuitemcheckbox"
+								aria-checked={activeBorders[option.id]}
+								disabled={option.tableOnly && currentBorderContext !== 'table'}
+								onmousedown={keepSelection}
+								onclick={() => chooseBorder(option.id)}
+							>
+								<span class="docx-menu-check" aria-hidden="true">{activeBorders[option.id] ? '✓' : ''}</span>
+								{option.label}
+							</button>
+						{/each}
+					</div>
+				{/if}
+			</div>
+			<span class="docx-separator" aria-hidden="true"></span>
 			<button
 				type="button"
 				class="icon"
@@ -1247,6 +1534,11 @@
 			>
 				{@render icon('table')}
 			</button>
+			<!-- Like upstream, a read-only indicator of the caret section's columns. -->
+			<span class="docx-columns" title="Section columns" class:disabled={!ready}>
+				{@render icon('columns')}
+				{activeColumns ? `${activeColumns.count} cols` : '1 col'}
+			</span>
 			<span class="docx-separator" aria-hidden="true"></span>
 			<button
 				type="button"
@@ -1348,44 +1640,90 @@
 		</div>
 	{/if}
 	<div class="docx-editor-body" hidden={!ready}>
-		<div class="docx-editor-scroll">
-			<div class="docx-editor-page" bind:this={pageEl}>
-				<div
-					bind:this={contentEl}
-					data-testid="docx-editor-content"
-					class="docx-editor-content"
-					style={`zoom: ${zoomScale}%;` +
-						(layout
-							? ` width: ${layout.widthPx}px; min-height: ${layout.heightPx}px; padding: ${layout.margins.top}px ${layout.margins.right}px ${layout.margins.bottom}px ${layout.margins.left}px;`
-							: '')}
-					contenteditable={canEdit ? 'true' : 'false'}
-					spellcheck="true"
-					role="textbox"
-					tabindex="0"
-					aria-label="Document editor"
-					aria-multiline="true"
-					aria-readonly={!canEdit}
-					onbeforeinput={handleBeforeInput}
-					oncompositionstart={handleCompositionStart}
-					oncompositionend={handleCompositionEnd}
-					onkeydown={handleKeydown}
-					onpaste={handlePaste}
-					oncut={handleCut}
-					onclick={handleContentClick}
-					ondrop={(event) => event.preventDefault()}
-					ondragstart={(event) => event.preventDefault()}
-				></div>
-				{#if imageBox}
-					<div
-						class="docx-image-frame"
-						style={`left: ${imageBox.left}px; top: ${imageBox.top}px; width: ${imageBox.width}px; height: ${imageBox.height}px;`}
-						aria-hidden="true"
-					>
-						<span class="docx-image-handle" role="presentation" onpointerdown={startResize}></span>
-					</div>
+		<div class="docx-editor-shell" {@attach shell.ref}>
+			<DocumentViewerThumbnailSidebar inline={sidebarInline} open={sidebarOpen && ready} {isDark}>
+				{#if sidebarOpen && ready}
+					<DocxPageRail
+						{pages}
+						{activePage}
+						{displayFileName}
+						aspectRatio={pageAspectRatio}
+						height={railHeight}
+						{isDark}
+						onSelect={scrollToPage}
+					/>
 				{/if}
+			</DocumentViewerThumbnailSidebar>
+			{#if linkEditorOpen}
+				<div class="docx-link-editor" role="dialog" aria-label="Edit link">
+					<input
+						bind:this={linkInputEl}
+						type="url"
+						aria-label="Link URL"
+						placeholder="https://example.com"
+						aria-invalid={linkError ? 'true' : undefined}
+						aria-describedby={linkError ? 'docx-link-error' : undefined}
+						bind:value={linkDraft}
+						onkeydown={(event) => {
+							if (event.key === 'Enter') {
+								event.preventDefault();
+								applyLink(linkDraft);
+							} else if (event.key === 'Escape') {
+								event.preventDefault();
+								closeLinkEditor();
+							}
+						}}
+					/>
+					<button type="button" onclick={() => applyLink(linkDraft)}>Apply</button>
+					<button type="button" onclick={() => applyLink(undefined)}>Clear</button>
+					{#if linkError}
+						<p id="docx-link-error" class="docx-link-error" role="alert">{linkError}</p>
+					{/if}
+				</div>
+			{/if}
+			<div class="docx-editor-scroll" bind:this={scrollEl} onscroll={updateActivePage}>
+				<div class="docx-editor-page" bind:this={pageEl}>
+					<div
+						bind:this={contentEl}
+						data-testid="docx-editor-content"
+						class="docx-editor-content"
+						style={`zoom: ${zoomScale}%;` +
+							(layout
+								? ` width: ${layout.widthPx}px; min-height: ${layout.heightPx}px; padding: ${layout.margins.top}px ${layout.margins.right}px ${layout.margins.bottom}px ${layout.margins.left}px;`
+								: '') +
+							(bodyColumns ? ` column-count: ${bodyColumns.count}; column-gap: ${bodyColumns.gapPx}px;` : '')}
+						contenteditable={canEdit ? 'true' : 'false'}
+						spellcheck="true"
+						role="textbox"
+						tabindex="0"
+						aria-label="Document editor"
+						aria-multiline="true"
+						aria-readonly={!canEdit}
+						onbeforeinput={handleBeforeInput}
+						oncompositionstart={handleCompositionStart}
+						oncompositionend={handleCompositionEnd}
+						onkeydown={handleKeydown}
+						onpaste={handlePaste}
+						oncut={handleCut}
+						onclick={handleContentClick}
+						ondrop={(event) => event.preventDefault()}
+						ondragstart={(event) => event.preventDefault()}
+					></div>
+					{#if imageBox}
+						<div
+							class="docx-image-frame"
+							style={`left: ${imageBox.left}px; top: ${imageBox.top}px; width: ${imageBox.width}px; height: ${imageBox.height}px;`}
+							aria-hidden="true"
+						>
+							<span class="docx-image-handle" role="presentation" onpointerdown={startResize}></span>
+						</div>
+					{/if}
+				</div>
 			</div>
 		</div>
+		{#if showComments}
+			<DocxCommentsPanel {comments} onSelect={showComment} />
+		{/if}
 		{#if showTrackedChanges}
 			<DocxChangesPanel
 				{changes}
@@ -1483,6 +1821,126 @@
 		border-radius: 0.375rem;
 		background: transparent;
 	}
+	.docx-menu {
+		position: relative;
+	}
+	.docx-menu > button {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+	}
+	.docx-menu-list {
+		position: absolute;
+		top: calc(100% + 0.25rem);
+		left: 0;
+		z-index: 40;
+		display: flex;
+		flex-direction: column;
+		width: 14rem;
+		padding: 0.25rem;
+		border: 1px solid #e5e7eb;
+		border-radius: 0.5rem;
+		background: #ffffff;
+		box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1);
+	}
+	.docx-editor.dark .docx-menu-list {
+		background: #1f2937;
+		border-color: #374151;
+	}
+	.docx-editor-toolbar .docx-menu-list button {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		border: 0;
+		background: transparent;
+		text-align: left;
+	}
+	.docx-editor-toolbar .docx-menu-list button:hover:not(:disabled) {
+		background: rgb(0 0 0 / 6%);
+	}
+	.docx-editor.dark .docx-editor-toolbar .docx-menu-list button:hover:not(:disabled) {
+		background: rgb(255 255 255 / 8%);
+	}
+	.docx-menu-check {
+		width: 1rem;
+	}
+	.docx-menu-separator {
+		height: 1px;
+		margin: 0.25rem 0;
+		background: #e5e7eb;
+	}
+	.docx-editor.dark .docx-menu-separator {
+		background: #374151;
+	}
+	.docx-columns {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0 0.375rem;
+		font-size: 0.75rem;
+		opacity: 0.75;
+		white-space: nowrap;
+	}
+	.docx-columns.disabled {
+		opacity: 0.4;
+	}
+	.docx-link-editor {
+		position: absolute;
+		top: 0.75rem;
+		left: 50%;
+		z-index: 50;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		width: min(420px, calc(100% - 2rem));
+		padding: 0.5rem;
+		border: 1px solid #e5e7eb;
+		border-radius: 0.5rem;
+		background: #ffffff;
+		box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1);
+		translate: -50% 0;
+	}
+	.docx-editor.dark .docx-link-editor {
+		background: #1f2937;
+		border-color: #374151;
+	}
+	.docx-link-editor input {
+		flex: 1 1 12rem;
+		min-width: 0;
+		height: 1.875rem;
+		padding: 0 0.5rem;
+		border: 1px solid #d1d5db;
+		border-radius: 0.375rem;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		font-size: 0.8125rem;
+	}
+	.docx-link-editor button {
+		height: 1.875rem;
+		padding: 0 0.625rem;
+		border: 1px solid #d1d5db;
+		border-radius: 0.375rem;
+		background: #f9fafb;
+		color: inherit;
+		font: inherit;
+		font-size: 0.8125rem;
+	}
+	.docx-editor.dark .docx-link-editor button,
+	.docx-editor.dark .docx-link-editor input {
+		background: #111827;
+		border-color: #4b5563;
+	}
+	.docx-link-error {
+		flex-basis: 100%;
+		margin: 0;
+		font-size: 0.75rem;
+		color: #b91c1c;
+	}
+	.docx-editor.dark .docx-link-error {
+		color: #f87171;
+	}
 	.docx-context {
 		display: flex;
 		flex-wrap: wrap;
@@ -1533,8 +1991,16 @@
 	.docx-editor-body[hidden] {
 		display: none;
 	}
-	.docx-editor-scroll {
+	.docx-editor-shell {
+		position: relative;
+		display: flex;
 		flex: 1 1 32rem;
+		min-width: 0;
+		overflow: hidden;
+		border-radius: 0.375rem;
+	}
+	.docx-editor-scroll {
+		flex: 1 1 auto;
 		min-width: 0;
 		max-height: 80vh;
 		overflow: auto;

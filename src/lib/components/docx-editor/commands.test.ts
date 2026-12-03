@@ -6,6 +6,9 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import {
 	acceptAllChanges,
 	acceptChange,
+	activeBorderPresets,
+	applyBorderPreset,
+	borderContext,
 	caretAt,
 	createParagraph,
 	deleteBackward,
@@ -13,6 +16,7 @@ import {
 	deleteTable,
 	deleteTableColumn,
 	deleteTableRow,
+	getSelectedLink,
 	getSelectionRunStyle,
 	insertImage,
 	insertLineBreak,
@@ -28,6 +32,7 @@ import {
 	resizeImage,
 	setAlignment,
 	setLineSpacing,
+	setLink,
 	setParagraphStyle,
 	setRunStyle,
 	tableContext,
@@ -425,5 +430,100 @@ describe('selection mapping over a parsed document', () => {
 			color: '#c00000',
 			highlight: 'yellow'
 		});
+	});
+});
+
+describe('links', () => {
+	it('links the selected text and reads the link back', () => {
+		const a = createParagraph('See the report here');
+		const state = setLink({ ...doc(a), selection: rangeOf(a.id, 8, a.id, 14) }, 'https://example.com/r');
+		const linked = runs(p(state, 0)).filter((run) => run.link);
+		expect(linked.map((run) => run.text)).toEqual(['report']);
+		expect(linked[0].link?.href).toBe('https://example.com/r');
+		expect(getSelectedLink({ ...state, selection: caretAt(a.id, 10) })).toBe('https://example.com/r');
+		expect(getSelectedLink({ ...state, selection: caretAt(a.id, 2) })).toBeUndefined();
+	});
+
+	it('edits and removes the whole link under a collapsed caret', () => {
+		const a = createParagraph('See the report here');
+		let state = setLink({ ...doc(a), selection: rangeOf(a.id, 8, a.id, 14) }, 'https://one.example');
+		state = setLink({ ...state, selection: caretAt(a.id, 10) }, 'https://two.example');
+		expect(runs(p(state, 0)).filter((run) => run.link).map((run) => [run.text, run.link?.href])).toEqual([
+			['report', 'https://two.example']
+		]);
+		state = setLink({ ...state, selection: caretAt(a.id, 10) }, undefined);
+		expect(runs(p(state, 0)).some((run) => run.link)).toBe(false);
+		expect(text(state, 0)).toBe('See the report here');
+	});
+
+	it('inserts the address as linked text at a caret outside any link', () => {
+		const a = createParagraph('Visit ');
+		const state = setLink({ ...doc(a), selection: caretAt(a.id, 6) }, 'https://example.com');
+		expect(text(state, 0)).toBe('Visit https://example.com');
+		expect(runs(p(state, 0)).at(-1)?.link?.href).toBe('https://example.com');
+	});
+
+	it('only accepts web, mail and phone links, adding https:// to bare hosts', () => {
+		const a = createParagraph('Click me');
+		const range = { ...doc(a), selection: rangeOf(a.id, 0, a.id, 5) };
+		expect(setLink(range, 'javascript:alert(1)')).toBe(range);
+		expect(runs(p(setLink(range, 'example.com'), 0))[0].link?.href).toBe('https://example.com');
+		expect(runs(p(setLink(range, 'mailto:a@b.co'), 0))[0].link?.href).toBe('mailto:a@b.co');
+	});
+});
+
+describe('borders', () => {
+	const borders = (state: EditorState, index: number) => p(state, index).props.borders;
+
+	it('toggles one side of the caret paragraph and reports it active', () => {
+		const a = createParagraph('Total');
+		let state: EditorState = { ...doc(a), selection: caretAt(a.id, 2) };
+		expect(borderContext(state)).toBe('paragraph');
+		state = applyBorderPreset(state, 'bottom');
+		expect(borders(state, 0)).toEqual({ bottom: true });
+		expect(activeBorderPresets(state)).toMatchObject({ bottom: true, top: false, none: false, all: false });
+		state = applyBorderPreset(state, 'bottom');
+		expect(borders(state, 0)?.bottom).toBe(false);
+	});
+
+	it('sets all or outside borders and clears them with none', () => {
+		const a = createParagraph('Boxed');
+		let state = applyBorderPreset({ ...doc(a), selection: caretAt(a.id, 0) }, 'outside');
+		expect(borders(state, 0)).toEqual({ top: true, left: true, bottom: true, right: true });
+		expect(activeBorderPresets(state)).toMatchObject({ all: true, outside: true, none: false });
+		state = applyBorderPreset(state, 'none');
+		expect(activeBorderPresets(state)).toMatchObject({ none: true, all: false, bottom: false });
+	});
+
+	it('ignores table-only presets outside a table', () => {
+		const a = createParagraph('Plain');
+		const state: EditorState = { ...doc(a), selection: caretAt(a.id, 0) };
+		expect(applyBorderPreset(state, 'inside')).toBe(state);
+		expect(applyBorderPreset(state, 'diagonal-down')).toBe(state);
+	});
+
+	it('applies sides and inside borders to the table, diagonals to the caret cell', () => {
+		const a = createParagraph('Before');
+		let state = insertTable({ ...doc(a), selection: caretAt(a.id, 6) }, 2, 2, { widthTwips: 9000 });
+		expect(borderContext(state)).toBe('table');
+		state = applyBorderPreset(state, 'inside');
+		const table = () => state.blocks.find((block) => block.type === 'table') as TableNode;
+		expect(table().borders).toMatchObject({ insideH: true, insideV: true });
+		expect(activeBorderPresets(state)).toMatchObject({ inside: true, 'inside-horizontal': true, all: false });
+		state = applyBorderPreset(state, 'all');
+		expect(activeBorderPresets(state).all).toBe(true);
+		state = applyBorderPreset(state, 'diagonal-down');
+		expect(table().rows[0].cells[0].borders).toEqual({ tl2br: true });
+		expect(table().rows[0].cells[1].borders).toBeUndefined();
+		state = applyBorderPreset(state, 'none');
+		expect(activeBorderPresets(state)).toMatchObject({ none: true, all: false, 'diagonal-down': false });
+	});
+
+	it('inserts a horizontal line as a bottom-bordered paragraph after the caret paragraph', () => {
+		const a = createParagraph('Above');
+		const b = createParagraph('Below');
+		const state = applyBorderPreset({ ...doc(a, b), selection: caretAt(a.id, 5) }, 'horizontal-line');
+		expect(state.blocks.map((block) => paragraphText(block as ParagraphNode))).toEqual(['Above', '', 'Below']);
+		expect(borders(state, 1)).toEqual({ bottom: true });
 	});
 });
