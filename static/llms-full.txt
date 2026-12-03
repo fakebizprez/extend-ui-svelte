@@ -21,9 +21,9 @@ PDF pages, spreadsheet rows, and slide lists render virtualized; dark mode is pa
 - [Document Viewer Sidebar](https://extend-ui-svelte.linehaul.ai/document-viewer-sidebar): Sidebar shell for page thumbnails and outline next to a viewer.
 - [PDF Viewer](https://extend-ui-svelte.linehaul.ai/pdf-viewer): Virtualized PDF pages with zoom, search, and text selection.
 - [DOCX Viewer](https://extend-ui-svelte.linehaul.ai/docx-viewer): Word document viewer with comments, tracked changes and an outline.
-- [XLSX Viewer](https://extend-ui-svelte.linehaul.ai/xlsx-viewer): Spreadsheet viewer with formatting, frozen panes, zoom, search and sheet thumbnails.
+- [XLSX Viewer](https://extend-ui-svelte.linehaul.ai/xlsx-viewer): Spreadsheet viewer with formatting, conditional formats, range copy, table sort and search.
 - [PPTX Viewer](https://extend-ui-svelte.linehaul.ai/pptx-viewer): PowerPoint slide viewer with zoom, slide thumbnails and slide navigation.
-- [CSV/TSV Viewer](https://extend-ui-svelte.linehaul.ai/csv-tsv-viewer): Virtualized CSV and TSV table with search, zoom, column resize, upload and download.
+- [CSV/TSV Viewer](https://extend-ui-svelte.linehaul.ai/csv-tsv-viewer): Virtualized CSV and TSV table with search, range selection and copy, zoom, upload and download.
 
 ## Editors
 

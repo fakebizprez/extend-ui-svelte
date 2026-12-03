@@ -22,12 +22,29 @@
 	  onColumnResize.
 	- Added props: delimiter, isDark, onIsDarkChange, rowHeight, height,
 	  overscan; the toolbar shows a row count.
-	- Not ported: cell selection beyond the active search match.
+	- Cell selection stands in for glide-data-grid's: press a cell to select
+	  it, Shift+press or drag for a range, a row number for its row (Shift
+	  extends) and a header for its column. With a cell selected, the arrows,
+	  Ctrl/Cmd+arrows, Home/End and PageUp/PageDown on the focused table move
+	  it and Shift extends it; without one they scroll. Ctrl/Cmd+A selects
+	  all, Escape clears, and Ctrl/Cmd+C copies the range as tab-separated
+	  text and an HTML table. The active search match is selected, as
+	  upstream. Glide's multi-row selection with Ctrl and row checkboxes is
+	  not ported.
 -->
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import type { Attachment } from 'svelte/attachments';
 	import { parseDelimitedText, unparseDelimitedText } from './parse.js';
+	import {
+		clipboardHtml,
+		clipboardText,
+		moveCell,
+		normalizeRange,
+		rangeAddress,
+		rangeContains,
+		type CellPosition
+	} from './selection.js';
 	import type { ParsedTable } from './parse.js';
 	import {
 		CELL_PADDING_X,
@@ -145,6 +162,14 @@
 	let scrollTop = $state(0);
 	let viewportHeight = $state(0);
 	let viewport: HTMLDivElement | null = $state(null);
+	// The active cell (the corner that moves) and the anchor (the corner that
+	// stays; null for a single cell), as a spreadsheet selects.
+	let selectionFocus = $state<CellPosition | null>(null);
+	let selectionAnchor = $state<CellPosition | null>(null);
+	let dragSelecting = false;
+	const selectedRange = $derived(
+		selectionFocus ? normalizeRange(selectionAnchor ?? selectionFocus, selectionFocus) : null
+	);
 
 	// Client-only parsing: $effect never runs on the server, and papaparse is
 	// loaded through a dynamic import inside parseDelimitedText.
@@ -199,6 +224,7 @@
 			searchOpen = false;
 			clearSearch();
 			columnWidths = {};
+			clearSelection();
 		});
 	});
 
@@ -277,7 +303,11 @@
 	$effect(() => {
 		const result = activeResult;
 		const element = viewport;
-		if (!result || !element) return;
+		if (!result) return;
+		// Like upstream, the active result's cell is selected.
+		selectionAnchor = null;
+		selectionFocus = { row: result.row, col: result.col };
+		if (!element) return;
 		const target = Math.max(0, result.row * rowPx - (effectiveViewportHeight - rowPx) / 2);
 		element.scrollTop = target;
 		scrollTop = target;
@@ -356,6 +386,127 @@
 			scrollTop = element.scrollTop;
 		});
 	});
+
+	function clearSelection(): void {
+		selectionFocus = null;
+		selectionAnchor = null;
+	}
+
+	/** Moves the active cell; `extend` keeps the anchor so a range grows. */
+	function selectTo(position: CellPosition, extend: boolean): void {
+		if (extend) selectionAnchor ??= selectionFocus ?? position;
+		else selectionAnchor = null;
+		selectionFocus = position;
+	}
+
+	function selectRows(row: number, extend: boolean): void {
+		const lastCol = Math.max(0, parsed.headers.length - 1);
+		const from = extend && selectionAnchor ? selectionAnchor.row : row;
+		selectionAnchor = { row: from, col: 0 };
+		selectionFocus = { row, col: lastCol };
+	}
+
+	function selectColumns(col: number, extend: boolean): void {
+		const lastRow = Math.max(0, parsed.rows.length - 1);
+		const from = extend && selectionAnchor ? selectionAnchor.col : col;
+		selectionAnchor = { row: 0, col: from };
+		selectionFocus = { row: lastRow, col };
+	}
+
+	// Presses are delegated from the viewport: cells, row numbers and headers.
+	function handlePointerDown(event: PointerEvent): void {
+		if (event.button !== 0) return;
+		const target = event.target as Element;
+		if (target.closest('.csv-resize-handle')) return;
+		const cell = target.closest<HTMLElement>('td[data-col]');
+		const rowHeader = target.closest<HTMLElement>('th[data-row-header]');
+		const columnHeader = target.closest<HTMLElement>('th[data-column-index]');
+		if (cell) {
+			selectTo({ row: Number(cell.dataset.row), col: Number(cell.dataset.col) }, event.shiftKey);
+			dragSelecting = true;
+		} else if (rowHeader) {
+			selectRows(Number(rowHeader.dataset.rowHeader), event.shiftKey);
+		} else if (columnHeader) {
+			selectColumns(Number(columnHeader.dataset.columnIndex), event.shiftKey);
+		} else return;
+		event.preventDefault();
+		viewport?.focus({ preventScroll: true });
+	}
+
+	function handlePointerOver(event: PointerEvent): void {
+		if (!dragSelecting) return;
+		if (event.buttons !== 1) {
+			dragSelecting = false;
+			return;
+		}
+		const cell = (event.target as Element).closest<HTMLElement>('td[data-col]');
+		if (cell) selectTo({ row: Number(cell.dataset.row), col: Number(cell.dataset.col) }, true);
+	}
+
+	$effect(() => {
+		const stop = () => (dragSelecting = false);
+		window.addEventListener('pointerup', stop);
+		return () => window.removeEventListener('pointerup', stop);
+	});
+
+	/** Scrolls the viewport so a cell shows below the sticky header. */
+	function revealCell(position: CellPosition): void {
+		const element = viewport;
+		if (!element) return;
+		const top = position.row * rowPx;
+		const visible = effectiveViewportHeight - headerPx;
+		let next = element.scrollTop;
+		if (top < next) next = top;
+		else if (top + rowPx > next + visible) next = top + rowPx - visible;
+		element.scrollTop = next;
+		scrollTop = next;
+		void tick().then(() => {
+			element
+				.querySelector('td[data-active-cell]')
+				?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+		});
+	}
+
+	function handleViewportKey(event: KeyboardEvent): void {
+		if (event.target !== viewport) return;
+		const rowCount = parsed.rows.length;
+		const colCount = parsed.headers.length;
+		if (rowCount === 0 || colCount === 0) return;
+		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+			event.preventDefault();
+			selectionAnchor = { row: 0, col: 0 };
+			selectionFocus = { row: rowCount - 1, col: colCount - 1 };
+			return;
+		}
+		if (!selectionFocus) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			clearSelection();
+			return;
+		}
+		const pageRows = Math.max(1, Math.floor((effectiveViewportHeight - headerPx) / rowPx));
+		const next = moveCell(event, selectionFocus, { rowCount, colCount, pageRows });
+		if (!next) return;
+		event.preventDefault();
+		selectTo(next, event.shiftKey);
+		revealCell(next);
+	}
+
+	function handleCopy(event: ClipboardEvent): void {
+		const range = selectedRange;
+		if (!range || !event.clipboardData) return;
+		const table: string[][] = [];
+		for (let row = range.start.row; row <= range.end.row; row += 1) {
+			const line: string[] = [];
+			for (let col = range.start.col; col <= range.end.col; col += 1) {
+				line.push(parsed.rows[row]?.[col] ?? '');
+			}
+			table.push(line);
+		}
+		event.preventDefault();
+		event.clipboardData.setData('text/plain', clipboardText(table));
+		event.clipboardData.setData('text/html', clipboardHtml(table));
+	}
 
 	function setZoom(value: number): void {
 		if (isCsvZoom(value)) zoom = value;
@@ -742,7 +893,10 @@
 			</button>
 		</div>
 	{:else}
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to focus this viewport to scroll the table.) -->
+		<p class="csv-sr-only" aria-live="polite" data-testid="csv-selection">
+			{selectedRange ? `${rangeAddress(selectedRange)} selected` : ''}
+		</p>
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (Keyboard users focus this viewport to scroll the table and move the selection; presses on its cells select.) -->
 		<div
 			class="csv-viewport"
 			data-testid="csv-viewport"
@@ -757,6 +911,10 @@
 			data-zoom={zoom}
 			bind:this={viewport}
 			onscroll={handleScroll}
+			onpointerdown={handlePointerDown}
+			onpointerover={handlePointerOver}
+			onkeydown={handleViewportKey}
+			oncopy={handleCopy}
 		>
 			<table class="csv-table" style:width={`${tableWidth}px`}>
 				<colgroup>
@@ -807,14 +965,25 @@
 					{/if}
 					{#each visibleRows as row, i (startIndex + i)}
 						<tr data-row-index={startIndex + i} style:height={`${rowPx}px`}>
-							<th scope="row" class="csv-rownum">{startIndex + i + 1}</th>
+							<th scope="row" class="csv-rownum" data-row-header={startIndex + i}>
+								{startIndex + i + 1}
+							</th>
 							{#each row as cell, j (j)}
-								<!-- Like upstream, only the active result's cell is selected. -->
+								{@const rowIndex = startIndex + i}
 								{@const isActive =
-									activeResult !== null &&
-									activeResult.row === startIndex + i &&
-									activeResult.col === j}
-								<td class:active-match={isActive} data-search-active={isActive ? '' : undefined}>
+									activeResult !== null && activeResult.row === rowIndex && activeResult.col === j}
+								{@const isSelected = selectedRange !== null && rangeContains(selectedRange, rowIndex, j)}
+								{@const isFocus = selectionFocus?.row === rowIndex && selectionFocus?.col === j}
+								<td
+									class:active-match={isActive}
+									class:selected={isSelected}
+									class:active-cell={isFocus}
+									data-row={rowIndex}
+									data-col={j}
+									data-search-active={isActive ? '' : undefined}
+									data-selected={isSelected ? '' : undefined}
+									data-active-cell={isFocus ? '' : undefined}
+								>
 									{cell}
 								</td>
 							{/each}
@@ -1007,9 +1176,35 @@
 		justify-self: end;
 	}
 
+	.csv-table td.selected {
+		background: color-mix(in srgb, var(--csv-accent) 12%, transparent);
+	}
+
+	.csv-table td.active-cell {
+		box-shadow: inset 0 0 0 2px var(--csv-accent);
+	}
+
 	.csv-table td.active-match {
 		background: var(--csv-match-active);
 		box-shadow: inset 0 0 0 2px var(--csv-accent);
+	}
+
+	/* Presses select cells, so they do not start a text selection. */
+	.csv-table tbody,
+	.csv-table thead th {
+		user-select: none;
+	}
+
+	.csv-sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		margin: -1px;
+		padding: 0;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
+		border: 0;
 	}
 
 	.csv-search {

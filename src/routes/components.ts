@@ -20,7 +20,7 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "csv-tsv-viewer",
     title: "CSV/TSV Viewer",
-    description: "Virtualized CSV and TSV table with search, zoom, column resize, upload and download.",
+    description: "Virtualized CSV and TSV table with search, range selection and copy, zoom, upload and download.",
   },
   {
     slug: "document-viewer-sidebar",
@@ -46,7 +46,7 @@ export const PREVIEW_COMPONENTS: PreviewComponent[] = [
   {
     slug: "xlsx-viewer",
     title: "XLSX Viewer",
-    description: "Spreadsheet viewer with formatting, frozen panes, zoom, search and sheet thumbnails.",
+    description: "Spreadsheet viewer with formatting, conditional formats, range copy, table sort and search.",
   },
   {
     slug: "pptx-viewer",

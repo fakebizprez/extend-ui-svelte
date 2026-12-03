@@ -70,12 +70,13 @@
 			"name": "csv-tsv-viewer",
 			"type": "registry:component",
 			"title": "CSV/TSV Viewer",
-			"description": "Parse with papaparse, render with a virtual table, add search, zoom, upload, download and column resize. Svelte 5 port of Extend UI csv-tsv-viewer.",
+			"description": "Parse with papaparse, render with a virtual table, add search, cell and range selection with copy, zoom, upload, download and column resize. Svelte 5 port of Extend UI csv-tsv-viewer.",
 			"files": [
 				{ "path": "src/lib/components/csv-tsv-viewer/CsvTsvViewer.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/csv-tsv-viewer/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/csv-tsv-viewer/parse.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/csv-tsv-viewer/table-layout.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/csv-tsv-viewer/table-layout.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/csv-tsv-viewer/selection.ts", "type": "registry:lib" }
 			],
 			"dependencies": ["papaparse@^5.7.0"]
 		},

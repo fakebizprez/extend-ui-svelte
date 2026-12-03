@@ -253,3 +253,39 @@ test('csv-tsv-viewer columns resize by drag and keyboard', async ({ page }) => {
 	const first = csv.locator('th[data-column-index="0"]');
 	expect(await first.evaluate((el) => el.getBoundingClientRect().width)).toBe(180);
 });
+
+test('csv-tsv-viewer selects cells, ranges, rows and columns and copies them', async ({
+	page,
+	context
+}) => {
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const { csv } = await openPage(page);
+	const cell = (row: number, col: number) => csv.locator(`td[data-row="${row}"][data-col="${col}"]`);
+	const status = csv.getByTestId('csv-selection');
+
+	await cell(0, 0).click();
+	await expect(cell(0, 0)).toHaveAttribute('data-active-cell', '');
+	await expect(csv.getByRole('group', { name: 'CSV table' })).toBeFocused();
+	await page.keyboard.press('Shift+ArrowRight');
+	await page.keyboard.press('Shift+ArrowDown');
+	await expect(status).toHaveText('A1:B2 selected');
+	await page.keyboard.press('ControlOrMeta+c');
+	await expect
+		.poll(() => page.evaluate(() => navigator.clipboard.readText()))
+		.toBe('INV-1001\tNorthstar Supply\nINV-1002\tBluebird Medical');
+
+	// Drag across a range.
+	await cell(1, 1).hover();
+	await page.mouse.down();
+	await cell(2, 2).hover();
+	await page.mouse.up();
+	await expect(status).toHaveText('B2:C3 selected');
+	await expect(csv.locator('td[data-selected]')).toHaveCount(4);
+
+	await csv.getByRole('rowheader', { name: '3' }).click();
+	await expect(status).toHaveText(/^A3:[A-Z]+3 selected$/);
+	await csv.getByRole('columnheader', { name: 'Customer' }).click();
+	await expect(status).toHaveText('B1:B10 selected');
+	await page.keyboard.press('Escape');
+	await expect(csv.locator('td[data-selected]')).toHaveCount(0);
+});

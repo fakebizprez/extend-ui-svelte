@@ -537,3 +537,110 @@ describe('CsvTsvViewer', () => {
 		});
 	});
 });
+
+describe('CsvTsvViewer cell selection', () => {
+	const cellAt = (container: HTMLElement, row: number, col: number) =>
+		container.querySelector<HTMLElement>(`td[data-row="${row}"][data-col="${col}"]`)!;
+	const selectedTexts = (container: HTMLElement) =>
+		[...container.querySelectorAll('td[data-selected]')].map((cell) => cell.textContent?.trim());
+	const viewport = () => screen.getByRole('group', { name: 'CSV table' });
+
+	async function renderSample() {
+		const result = render(CsvTsvViewer, { data: SAMPLE_CSV, search: true });
+		await screen.findByRole('cell', { name: 'INV-1001' });
+		return result;
+	}
+
+	it('selects a cell on press and a range with Shift or a drag', async () => {
+		const { container } = await renderSample();
+		await fireEvent.pointerDown(cellAt(container, 0, 0), { button: 0 });
+		expect(selectedTexts(container)).toEqual(['INV-1001']);
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('A1 selected');
+		expect(viewport()).toHaveFocus();
+
+		await fireEvent.pointerDown(cellAt(container, 1, 1), { button: 0, shiftKey: true });
+		expect(selectedTexts(container)).toEqual([
+			'INV-1001',
+			'Northstar Supply',
+			'INV-1002',
+			'Bluebird Medical'
+		]);
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('A1:B2 selected');
+
+		await fireEvent.pointerDown(cellAt(container, 2, 2), { button: 0 });
+		await fireEvent.pointerOver(cellAt(container, 1, 1), { buttons: 1 });
+		await fireEvent.pointerUp(window);
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('B2:C3 selected');
+		// Moving after the button is up does not extend.
+		await fireEvent.pointerOver(cellAt(container, 0, 0), { buttons: 0 });
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('B2:C3 selected');
+	});
+
+	it('selects whole rows from row numbers and whole columns from headers', async () => {
+		const { container } = await renderSample();
+		await fireEvent.pointerDown(screen.getByRole('rowheader', { name: '2' }), { button: 0 });
+		expect(selectedTexts(container)).toEqual(['INV-1002', 'Bluebird Medical', 'Needs review']);
+		await fireEvent.pointerDown(screen.getByRole('rowheader', { name: '3' }), {
+			button: 0,
+			shiftKey: true
+		});
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('A2:C3 selected');
+
+		await fireEvent.pointerDown(screen.getByRole('columnheader', { name: 'Status' }), { button: 0 });
+		expect(selectedTexts(container)).toEqual(['Approved', 'Needs review', 'Approved']);
+		// The resize handle resizes instead of selecting.
+		await fireEvent.pointerDown(screen.getByRole('separator', { name: 'Resize column Invoice' }), {
+			button: 0
+		});
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('C1:C3 selected');
+	});
+
+	it('moves and extends the selection from the keyboard; Ctrl+A selects all and Escape clears', async () => {
+		const { container } = await renderSample();
+		viewport().focus();
+		// Without a selection the arrows are left to scroll the viewport.
+		await fireEvent.keyDown(viewport(), { key: 'ArrowDown' });
+		expect(selectedTexts(container)).toEqual([]);
+
+		await fireEvent.pointerDown(cellAt(container, 0, 0), { button: 0 });
+		await fireEvent.keyDown(viewport(), { key: 'ArrowRight' });
+		expect(selectedTexts(container)).toEqual(['Northstar Supply']);
+		await fireEvent.keyDown(viewport(), { key: 'ArrowDown', shiftKey: true });
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('B1:B2 selected');
+		await fireEvent.keyDown(viewport(), { key: 'End', shiftKey: true });
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('B1:C2 selected');
+
+		await fireEvent.keyDown(viewport(), { key: 'a', ctrlKey: true });
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('A1:C3 selected');
+		await fireEvent.keyDown(viewport(), { key: 'Escape' });
+		expect(selectedTexts(container)).toEqual([]);
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('');
+	});
+
+	it('copies the selection as tab-separated text and an HTML table', async () => {
+		const { container } = await renderSample();
+		await fireEvent.pointerDown(cellAt(container, 0, 1), { button: 0 });
+		await fireEvent.pointerDown(cellAt(container, 1, 2), { button: 0, shiftKey: true });
+		const setData = vi.fn();
+		await fireEvent.copy(viewport(), { clipboardData: { setData } });
+		expect(setData).toHaveBeenCalledWith(
+			'text/plain',
+			'Northstar Supply\tApproved\nBluebird Medical\tNeeds review'
+		);
+		expect(setData).toHaveBeenCalledWith(
+			'text/html',
+			expect.stringContaining('<td>Bluebird Medical</td><td>Needs review</td>')
+		);
+	});
+
+	it('selects the active search match, and clears the selection when data changes', async () => {
+		const { container, rerender } = render(CsvTsvViewer, { data: SAMPLE_CSV, search: true });
+		await search('needs', '1 / 1');
+		expect(selectedTexts(container)).toEqual(['Needs review']);
+		expect(screen.getByTestId('csv-selection')).toHaveTextContent('C2 selected');
+
+		await rerender({ data: 'A,B\n1,2' });
+		await screen.findByRole('cell', { name: '1' });
+		expect(selectedTexts(container)).toEqual([]);
+	});
+});

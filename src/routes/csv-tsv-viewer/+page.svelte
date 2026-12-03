@@ -98,7 +98,15 @@ A-9004\tJumper wires\t340\tAustin`;
 		<code>rowHeight</code> (at 100% zoom), <code>height</code>, <code>overscan</code>. The
 		toolbar shows a row count.
 	</li>
-	<li>Not ported: cell selection beyond the active search match.</li>
+	<li>
+		Cell selection stands in for glide-data-grid's: press a cell to select it, Shift+press or
+		drag for a range, a row number for its row (Shift extends) and a header for its column. With
+		a cell selected, the arrows, Ctrl/Cmd+arrows, Home/End and PageUp/PageDown on the focused
+		table move it and Shift extends it; without one they scroll. Ctrl/Cmd+A selects all, Escape
+		clears, and Ctrl/Cmd+C copies the range as tab-separated text and an HTML table. The active
+		search match is selected, as upstream. Glide's multi-row selection with Ctrl and row
+		checkboxes is not ported.
+	</li>
 </ul>
 
 <p><a href="/">Back to overview</a></p>
