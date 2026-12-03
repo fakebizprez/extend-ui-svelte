@@ -176,6 +176,32 @@ test('file-system loads a lazy folder through loadChildren', async ({ page }) =>
 	await expect(status(root)).toContainText('60 items', { timeout: 10_000 });
 });
 
+test('file-system gallery keeps a recent PDF preview mounted and hands it to the dialog', async ({
+	page
+}) => {
+	const root = await openFileSystem(page);
+	await tile(root, 'Contracts').dblclick();
+	await setView(page, root, 'Gallery');
+	const stage = root.locator('.fs-gallery-stage');
+
+	await tile(root, 'master-services.pdf').click();
+	// The stage viewer has no toolbar; its first page canvas shows it loaded.
+	const canvas = stage.locator('canvas').first();
+	await expect(canvas).toBeVisible({ timeout: 20_000 });
+	await canvas.evaluate((element) => element.setAttribute('data-kept', 'yes'));
+
+	await tile(root, 'bank-statement.pdf').click();
+	await expect(stage.locator('canvas[data-kept]')).toHaveCount(0);
+	await tile(root, 'master-services.pdf').click();
+	await expect(stage.locator('canvas[data-kept]')).toBeVisible();
+
+	await tile(root, 'master-services.pdf').dblclick();
+	const dialog = page.getByRole('dialog', { name: 'master-services.pdf' });
+	await expect(dialog.locator('canvas[data-kept]')).toBeVisible();
+	await dialog.getByRole('button', { name: 'Close preview' }).click();
+	await expect(stage.locator('canvas[data-kept]')).toBeVisible();
+});
+
 test('file-system opens a real PDF in the built-in PdfViewer', async ({ page }) => {
 	const root = await openFileSystem(page);
 	await openFile(root, 'Contracts', 'master-services.pdf');

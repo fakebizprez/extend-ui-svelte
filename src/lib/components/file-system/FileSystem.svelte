@@ -20,9 +20,11 @@
 	- The built-in viewer uses the port's PdfViewer, DocxViewer, PptxViewer,
 	  XlsxViewer, and (port addition) CsvTsvViewer, loaded with dynamic
 	  import(). Text and code files also open in the viewer as plain text
-	  (port addition); upstream opens them in a new tab. The viewer dialog
-	  and the gallery stage mount one viewer at a time: upstream's keep-alive
-	  pool of four stages is not ported, so revisiting a file reloads it.
+	  (port addition); upstream opens them in a new tab. Like upstream, the
+	  four most recently shown previews stay mounted in a keep-alive pool
+	  shared by the gallery stage and the viewer dialog. Idle ones wait in a
+	  hidden holder instead of upstream's detached nodes, and all four stay
+	  there (upstream keeps three attached to the gallery).
 	  The port's XlsxViewer has no toolbarActions slot, so the XLSX, CSV, and
 	  text dialogs show a title bar with the name and close button, and the
 	  XLSX viewer's own toolbar (row count, theme switch) is hidden there.
@@ -40,12 +42,14 @@
 -->
 <script lang="ts">
 	import { tick, untrack, type Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { resolveIsDark } from '../../dark-mode.js';
 	import FileSystemColumnsView from './FileSystemColumnsView.svelte';
 	import FileSystemDateRangeDialog from './FileSystemDateRangeDialog.svelte';
 	import FileSystemFilterMenu from './FileSystemFilterMenu.svelte';
 	import FileSystemFilterPill from './FileSystemFilterPill.svelte';
+	import FileSystemGalleryStage from './FileSystemGalleryStage.svelte';
 	import FileSystemGalleryView from './FileSystemGalleryView.svelte';
 	import FileSystemIconsView from './FileSystemIconsView.svelte';
 	import FileSystemListView from './FileSystemListView.svelte';
@@ -231,6 +235,18 @@
 	let openedFile = $state.raw<{ file: FileEntry; kind: FileSystemViewerKind; url: string } | null>(
 		null
 	);
+	// Upstream GALLERY_STAGE_POOL_SIZE: recently shown previews stay mounted,
+	// so returning to one skips the download and parse.
+	const STAGE_POOL_SIZE = 4;
+	// Insertion order; recency lives apart so admissions never reorder the pool.
+	let stagePool = $state.raw<string[]>([]);
+	const stageRecency = new Map<string, number>();
+	let stageClock = 0;
+	const stageHosts = new SvelteMap<string, HTMLElement>();
+	let dialogStageHost = $state<HTMLElement | null>(null);
+	const dialogStagePath = $derived(
+		openedFile && openedFile.kind !== 'image' ? openedFile.file.path : null
+	);
 	let dateRangeDialog = $state.raw<{
 		type: FileSystemDateFilterType;
 		initialRange?: { from: Date; to: Date };
@@ -349,6 +365,52 @@
 		select(null);
 	}
 
+	/** Admits a file to the pool, evicting the least recently shown beyond the cap. */
+	function poolStagePath(path: string): void {
+		untrack(() => {
+			if (!index.files.has(path)) return;
+			stageRecency.set(path, ++stageClock);
+			if (stagePool.includes(path)) return;
+			const next = [...stagePool, path];
+			if (next.length > STAGE_POOL_SIZE) {
+				const evicted = next.reduce((oldest, candidate) =>
+					(stageRecency.get(candidate) ?? 0) < (stageRecency.get(oldest) ?? 0) ? candidate : oldest
+				);
+				stageRecency.delete(evicted);
+				next.splice(next.indexOf(evicted), 1);
+			}
+			stagePool = next;
+		});
+	}
+
+	/** The gallery's stage element for `path`: pools the file and hosts its preview. */
+	function stageHost(path: string): Attachment<HTMLElement> {
+		return (element) => {
+			poolStagePath(path);
+			untrack(() => stageHosts.set(path, element));
+			return () => {
+				if (untrack(() => stageHosts.get(path)) === element) stageHosts.delete(path);
+			};
+		};
+	}
+
+	const dialogHost: Attachment<HTMLElement> = (element) => {
+		dialogStageHost = element;
+		return () => {
+			if (dialogStageHost === element) dialogStageHost = null;
+		};
+	};
+
+	/** Moves a pooled preview into its current host; without one it waits in the hidden holder. */
+	function placeStage(path: string): Attachment<HTMLElement> {
+		return (container) => {
+			const slot = container.parentElement;
+			const host = dialogStagePath === path ? dialogStageHost : stageHosts.get(path);
+			host?.appendChild(container);
+			return () => slot?.appendChild(container);
+		};
+	}
+
 	async function openFile(file: FileEntry): Promise<void> {
 		const url = await resolveFileUrl(file, getFileUrl, urlCache);
 		if (onFileOpen) {
@@ -357,6 +419,8 @@
 		}
 		const kind = viewerKindForFile(file);
 		if (kind && url) {
+			// The dialog reuses an already mounted preview (and leaves it to the gallery).
+			if (kind !== 'image') poolStagePath(file.path);
 			openedFile = { file, kind, url };
 		} else if (url && typeof window !== 'undefined') {
 			window.open(url, '_blank', 'noopener,noreferrer');
@@ -630,13 +694,7 @@
 		{:else if currentView === 'columns'}
 			<FileSystemColumnsView {...viewProps} />
 		{:else}
-			<FileSystemGalleryView
-				{...viewProps}
-				{getFileUrl}
-				{urlCache}
-				isDark={dark}
-				{onIsDarkChange}
-			/>
+			<FileSystemGalleryView {...viewProps} {stageHost} />
 		{/if}
 	</div>
 	<div class="fs-status" aria-live="polite">
@@ -669,20 +727,49 @@
 					{@render closePreview()}
 				</div>
 			{/if}
-			<FileSystemViewer
-				file={opened.file}
-				kind={opened.kind}
-				url={opened.url}
-				variant="dialog"
-				isDark={dark}
-				{onIsDarkChange}
-				toolbarActions={inToolbar ? closePreview : undefined}
-			/>
 			{#if opened.kind === 'image'}
+				<FileSystemViewer
+					file={opened.file}
+					kind={opened.kind}
+					url={opened.url}
+					variant="dialog"
+					isDark={dark}
+					{onIsDarkChange}
+				/>
 				<div class="fs-dialog-close">{@render closePreview()}</div>
+			{:else}
+				<!-- The pooled preview moves in here, so a loaded viewer carries over live. -->
+				<div class="fs-dialog-stage" {@attach dialogHost}></div>
 			{/if}
 		</FileSystemModal>
 	{/if}
+	<!-- The keep-alive pool. Each preview stays mounted while it moves between hosts. -->
+	<div class="fs-stage-pool" hidden>
+		{#each stagePool as path (path)}
+			{@const file = index.files.get(path)}
+			{@const inDialog = dialogStagePath === path}
+			<div>
+				{#if file}
+					<div class="fs-stage-container" {@attach placeStage(path)}>
+						<FileSystemGalleryStage
+							{file}
+							{getFileUrl}
+							{urlCache}
+							isDark={dark}
+							{onIsDarkChange}
+							{loadPreviewImageUrl}
+							{pageUrlCache}
+							{renderFilePreview}
+							variant={inDialog ? 'dialog' : 'stage'}
+							toolbarActions={inDialog && openedFile && ['pdf', 'docx', 'pptx'].includes(openedFile.kind)
+								? closePreview
+								: undefined}
+						/>
+					</div>
+				{/if}
+			</div>
+		{/each}
+	</div>
 	{#if dateRangeDialog}
 		{@const dialog = dateRangeDialog}
 		<FileSystemDateRangeDialog
@@ -916,6 +1003,26 @@
 		background: var(--fs-chrome);
 		font-size: 0.75rem;
 		color: var(--fs-muted);
+	}
+
+	.fs-dialog-stage {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		min-height: 0;
+	}
+
+	.fs-stage-container {
+		display: flex;
+		flex: 1;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 100%;
+		min-width: 0;
+		min-height: 0;
+		/* Work inside one preview never invalidates the page (upstream contain-layout contain-paint). */
+		contain: layout paint;
 	}
 
 	.file-system :global(.fs-modal.fs-viewer-dialog) {

@@ -266,8 +266,9 @@
 			viewer's own toolbar (row count and theme switch) is hidden there.
 		</li>
 		<li>
-			The viewer dialog and the gallery stage mount one viewer at a time. Upstream keeps up to
-			four gallery stages alive; here revisiting a file loads it again.
+			Like upstream, the four most recently shown previews stay mounted, shared by the gallery
+			stage and the viewer dialog, so returning to one skips the reload. Idle previews wait in
+			a hidden holder rather than detached, and all four do (upstream keeps three attached).
 		</li>
 		<li>
 			The columns view renders the trailing column at once; upstream defers it.

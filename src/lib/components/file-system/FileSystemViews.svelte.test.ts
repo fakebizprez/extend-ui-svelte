@@ -264,3 +264,66 @@ describe('FileSystem gallery view', () => {
 		expect(options[0]).toHaveAttribute('aria-setsize', '3000');
 	});
 });
+
+describe('FileSystem keep-alive preview pool', () => {
+	const PDFS: FileSystemItem[] = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
+		kind: 'file',
+		path: `${name}.pdf`,
+		contentType: 'application/pdf',
+		url: `https://files.test/${name}.pdf`
+	}));
+
+	/** The viewer shown on the gallery stage once the selection settles. */
+	async function stageViewer(name: string): Promise<HTMLElement> {
+		let viewer: HTMLElement | null = null;
+		await vi.waitFor(() => {
+			viewer = document.querySelector<HTMLElement>(
+				`.fs-gallery-stage [data-testid="viewer-stub"][data-src="https://files.test/${name}.pdf"]`
+			);
+			expect(viewer).not.toBeNull();
+		});
+		return viewer!;
+	}
+
+	async function show(name: string): Promise<HTMLElement> {
+		await fireEvent.click(within(listboxes()[0]).getByRole('option', { name: `${name}.pdf` }));
+		return stageViewer(name);
+	}
+
+	it('reuses the mounted viewer when the gallery returns to a recent file', async () => {
+		render(FileSystem, { items: PDFS, defaultView: 'gallery' });
+
+		const first = await stageViewer('a');
+		await show('b');
+		expect(document.querySelectorAll('.fs-gallery-stage [data-testid="viewer-stub"]')).toHaveLength(1);
+		expect(await show('a')).toBe(first);
+	});
+
+	it('keeps four viewers: the least recently shown one is dropped', async () => {
+		render(FileSystem, { items: PDFS, defaultView: 'gallery' });
+
+		const first = await stageViewer('a');
+		const second = await show('b');
+		await show('c');
+		await show('d');
+		await show('e');
+		expect(first.isConnected).toBe(false);
+		expect(await show('b')).toBe(second);
+		expect(await show('a')).not.toBe(first);
+	});
+
+	it('opens the dialog on the viewer the gallery already mounted', async () => {
+		render(FileSystem, { items: PDFS, defaultView: 'gallery' });
+
+		const stage = await stageViewer('a');
+		expect(stage).toHaveAttribute('data-toolbar', 'hidden');
+		await fireEvent.dblClick(within(listboxes()[0]).getByRole('option', { name: 'a.pdf' }));
+		const dialog = await screen.findByRole('dialog', { name: 'a.pdf' });
+		expect(within(dialog).getByTestId('viewer-stub')).toBe(stage);
+		expect(stage).toHaveAttribute('data-toolbar', 'shown');
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+		expect(await stageViewer('a')).toBe(stage);
+		expect(stage).toHaveAttribute('data-toolbar', 'hidden');
+	});
+});

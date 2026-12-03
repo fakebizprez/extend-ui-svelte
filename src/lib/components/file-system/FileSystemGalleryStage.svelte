@@ -4,8 +4,9 @@
 	Viewer-backed files resolve their URL (file.url, the cache, then
 	getFileUrl) and render the toolbar-less viewer; other files show their
 	pageable thumbnail. Ported from apps/v4/components/extend/file-system.tsx
-	(FileSystemGalleryStage, variant "stage"). Upstream keeps up to four
-	visited stages alive in a pool; the port mounts only the active one.
+	(FileSystemGalleryStage). FileSystem keeps the four most recently shown
+	stages mounted in its keep-alive pool and moves each into the gallery or
+	the viewer dialog, switching `variant` to "dialog" there.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -28,6 +29,9 @@
 		loadPreviewImageUrl?: (file: FileSystemFileItem, pageIndex: number) => Promise<string | null>;
 		pageUrlCache: Map<string, string>;
 		renderFilePreview?: Snippet<[FileSystemFileItem]>;
+		/** "dialog" while the viewer dialog shows this stage: full viewer toolbar. */
+		variant?: 'dialog' | 'stage';
+		toolbarActions?: Snippet;
 	}
 
 	let {
@@ -38,7 +42,9 @@
 		onIsDarkChange,
 		loadPreviewImageUrl,
 		pageUrlCache,
-		renderFilePreview
+		renderFilePreview,
+		variant = 'stage',
+		toolbarActions
 	}: Props = $props();
 
 	const kind = $derived(viewerKindForFile(file));
@@ -66,7 +72,7 @@
 {#if kind && isResolving}
 	<span class="fs-stage-spinner" role="status" aria-label="Loading preview"></span>
 {:else if kind && url}
-	<FileSystemViewer {file} {kind} {url} variant="stage" {isDark} {onIsDarkChange} />
+	<FileSystemViewer {file} {kind} {url} {variant} {isDark} {onIsDarkChange} {toolbarActions} />
 {:else}
 	<FileSystemFileVisual
 		{file}

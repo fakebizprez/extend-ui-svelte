@@ -4,14 +4,15 @@
 	Information sidebar, and a windowed filmstrip listbox. Ported from
 	apps/v4/components/extend/file-system.tsx (FileSystemGalleryView).
 	Left/Right scrub the strip, letters type ahead, Enter or double-click
-	opens, F2 renames (port addition). The stage mounts a viewer only once
-	the selection has settled for 200ms, like upstream.
+	opens, F2 renames (port addition). The stage shows a preview only once
+	the selection has settled for 200ms, like upstream: it hosts the
+	pooled preview FileSystem keeps mounted for that file.
 -->
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
 	import { computeWindow } from '../../virtual-list/window.js';
 	import FileSystemFileVisual from './FileSystemFileVisual.svelte';
-	import FileSystemGalleryStage from './FileSystemGalleryStage.svelte';
 	import FileSystemIcon from './FileSystemIcon.svelte';
 	import FileSystemInformation from './FileSystemInformation.svelte';
 	import FileSystemRenameInput from './FileSystemRenameInput.svelte';
@@ -19,14 +20,11 @@
 	import { fileKindLabel, formatByteSize } from './format.js';
 	import { createTypeAhead, isTypeAheadKey, scrollOffsetToReveal } from './navigation.js';
 	import type { FileEntry, FileSystemEntry } from './types.js';
-	import type { FileSystemGetFileUrl } from './viewer.js';
 	import type { FileSystemViewProps } from './view-props.js';
 
 	interface Props extends FileSystemViewProps {
-		getFileUrl?: FileSystemGetFileUrl;
-		urlCache: Map<string, string>;
-		isDark?: boolean;
-		onIsDarkChange?: (isDark: boolean) => void;
+		/** Host for FileSystem's pooled preview of `path` (upstream registerStageHost). */
+		stageHost: (path: string) => Attachment<HTMLElement>;
 	}
 
 	let {
@@ -36,16 +34,11 @@
 		onSelect,
 		onOpen,
 		renderFilePreview,
-		loadPreviewImageUrl,
-		pageUrlCache,
 		renamingPath,
 		onRenameStart,
 		onRenameCommit,
 		onRenameCancel,
-		getFileUrl,
-		urlCache,
-		isDark = false,
-		onIsDarkChange
+		stageHost
 	}: Props = $props();
 
 	const GALLERY_STRIP_PADDING = 8;
@@ -212,18 +205,7 @@
 				<span class="fs-gallery-spinner" role="status" aria-label="Loading preview"></span>
 			{:else if activeFile}
 				{#key activeFile.path}
-					<div class="fs-gallery-stage-host">
-						<FileSystemGalleryStage
-							file={activeFile}
-							{getFileUrl}
-							{urlCache}
-							{isDark}
-							{onIsDarkChange}
-							{loadPreviewImageUrl}
-							{pageUrlCache}
-							{renderFilePreview}
-						/>
-					</div>
+					<div class="fs-gallery-stage-host" {@attach stageHost(activeFile.path)}></div>
 				{/key}
 			{/if}
 		</div>
