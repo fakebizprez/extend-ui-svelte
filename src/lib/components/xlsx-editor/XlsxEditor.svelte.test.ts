@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { tick } from 'svelte';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { read, utils, write } from 'xlsx';
+import { read, SSF, utils, write } from 'xlsx';
 import { readWorkbookFormatting } from '../../engines/xlsx/formatting.js';
 import XlsxEditor from './XlsxEditor.svelte';
 import { XlsxEditorPreview, type XlsxEditorProps } from './index.js';
@@ -167,6 +167,355 @@ describe('XlsxEditor export keeps the file', () => {
 		// A2 keeps its bold font from the file and gains the edits.
 		expect(after.styles[index]).toEqual({ ...before.styles[7], horizontal: 'center', fill: '#FF0000' });
 		expect(after.styles.slice(0, before.styles.length)).toEqual(before.styles);
+	});
+});
+
+describe('XlsxEditor formatting', () => {
+	it("shows the file's number formats, fonts and fills, and formats edited numbers", async () => {
+		render(XlsxEditor, { ...DARK, data: formattedBytes() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		await waitFor(() => expect(cellAt(1, 1)).toHaveTextContent('$10,000.50'));
+		expect(cellAt(1, 11)).toHaveTextContent(SSF.format('mmm d, yyyy', 46037));
+		expect(cellAt(0, 0).getAttribute('style')).toContain('font-weight: 700');
+		expect(cellAt(0, 0).style.backgroundColor).toBe('rgb(31, 78, 121)');
+		// The toolbar reflects the active cell's own format.
+		await fireEvent.click(cellAt(0, 0));
+		expect(screen.getByRole('button', { name: 'Bold' })).toHaveAttribute('aria-pressed', 'true');
+		expect(screen.getByRole('button', { name: 'Align center' })).toHaveAttribute('aria-pressed', 'true');
+
+		await editCell([1, 1], '5');
+		expect(cellAt(1, 1)).toHaveTextContent('$5.00');
+	});
+
+	it('applies font, color, alignment, wrap, number format and borders, and writes them to the file', async () => {
+		const onExport = vi.fn();
+		const original = formattedBytes();
+		render(XlsxEditor, { ...DARK, data: original, onExport });
+		await screen.findByRole('gridcell', { name: 'North' });
+
+		await fireEvent.click(cellAt(1, 1));
+		for (const name of ['Italic', 'Underline', 'Strikethrough', 'Align top', 'Wrap text']) {
+			await fireEvent.click(screen.getByRole('button', { name }));
+			expect(screen.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+		}
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Font family' }), {
+			target: { value: 'Georgia' }
+		});
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Font size' }), {
+			target: { value: '14' }
+		});
+		await fireEvent.input(screen.getByLabelText('Text color'), { target: { value: '#ff0000' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Number format' }), {
+			target: { value: 'Percent' }
+		});
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Cell borders' }), {
+			target: { value: 'all' }
+		});
+		expect(cellAt(1, 1)).toHaveTextContent('1000050.00%');
+		expect(cellAt(1, 1).style.fontStyle).toBe('italic');
+		expect(screen.getByRole('combobox', { name: 'Font family' })).toHaveValue('Georgia');
+		expect(screen.getByRole('combobox', { name: 'Number format' })).toHaveValue('Percent');
+
+		// No fill removes the fill A1 has in the file.
+		await fireEvent.click(cellAt(0, 0));
+		await fireEvent.click(screen.getByRole('button', { name: 'No fill' }));
+		expect(cellAt(0, 0).style.backgroundColor).toBe('');
+
+		const bytes = await exportedBytes(onExport);
+		const after = await readWorkbookFormatting(bytes);
+		const before = await readWorkbookFormatting(original);
+		const revenue = after.sheets['Revenue'];
+		const edge = { style: 'thin', color: '#111827' };
+		expect(after.styles[revenue?.cellStyles['1:1'] ?? 0]).toEqual({
+			...before.styles[2],
+			italic: true,
+			underline: 'single',
+			strike: true,
+			fontName: 'Georgia',
+			fontSize: 14,
+			color: '#FF0000',
+			vertical: 'top',
+			wrap: true,
+			border: { top: edge, right: edge, bottom: edge, left: edge }
+		});
+		expect(after.styles[revenue?.cellStyles['0:0'] ?? 0]?.fill).toBeUndefined();
+		const sheet = read(bytes, { type: 'array', cellNF: true }).Sheets['Revenue'];
+		expect(sheet?.['B2']?.z).toBe('0.00%');
+	});
+
+	it('draws outside borders around the selection only', async () => {
+		const onExport = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
+		await gridLoaded();
+		await fireEvent.click(cellAt(1, 0));
+		await fireEvent.click(cellAt(2, 1), { shiftKey: true });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Cell borders' }), {
+			target: { value: 'outside' }
+		});
+		// The menu resets so the same action can be chosen again.
+		expect(screen.getByRole('combobox', { name: 'Cell borders' })).toHaveValue('');
+		const formatting = await readWorkbookFormatting(await exportedBytes(onExport));
+		const sides = (row: number, col: number) =>
+			Object.keys(formatting.styles[formatting.sheets['Inventory']?.cellStyles[`${row}:${col}`] ?? 0]?.border ?? {}).sort();
+		expect(sides(1, 0)).toEqual(['left', 'top']);
+		expect(sides(1, 1)).toEqual(['right', 'top']);
+		expect(sides(2, 0)).toEqual(['bottom', 'left']);
+		expect(sides(2, 1)).toEqual(['bottom', 'right']);
+	});
+
+	it('merges and centers the selection, unmerges it, and undoes both', async () => {
+		const onExport = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
+		await gridLoaded();
+		await fireEvent.click(cellAt(0, 0));
+		await fireEvent.click(cellAt(0, 2), { shiftKey: true });
+		await fireEvent.click(screen.getByRole('button', { name: 'Merge & Center' }));
+
+		// One cell spans three columns; the others are gone and only the top-left value stays.
+		expect(cellAt(0, 0).style.gridColumn).toContain('span 3');
+		expect(cellAt(0, 1)).toBeNull();
+		expect(cellAt(0, 0).style.textAlign).toBe('center');
+		const merged = await exportedBytes(onExport);
+		const sheet = read(merged, { type: 'array' }).Sheets['Inventory'];
+		expect(sheet?.['!merges']).toEqual([{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }]);
+		expect(sheet?.['B1']).toBeUndefined();
+
+		await fireEvent.click(cellAt(0, 0));
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Merge cells options' }), {
+			target: { value: 'unmerge' }
+		});
+		expect(cellAt(0, 1)).not.toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(cellAt(0, 1)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(rowTexts(document.body)).toEqual(['SKU', 'Item', 'Qty', 'Warehouse']);
+	});
+
+	it('merges across: one merge per selected row', async () => {
+		const onExport = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
+		await gridLoaded();
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.click(cellAt(2, 2), { shiftKey: true });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Merge cells options' }), {
+			target: { value: 'across' }
+		});
+		const sheet = read(await exportedBytes(onExport), { type: 'array' }).Sheets['Inventory'];
+		expect(sheet?.['!merges']).toEqual([
+			{ s: { r: 1, c: 1 }, e: { r: 1, c: 2 } },
+			{ s: { r: 2, c: 1 }, e: { r: 2, c: 2 } }
+		]);
+	});
+});
+
+/** Over the 5 MB editing limit: long unique strings, stored without compression. */
+function largeBytes(): Uint8Array {
+	const rows = Array.from({ length: 200 }, (_, index) => [`Row ${index + 1}`, `${index}`.padEnd(30_000, 'x')]);
+	const workbook = utils.book_new();
+	utils.book_append_sheet(workbook, utils.aoa_to_sheet([['Name', 'Payload'], ...rows]), 'Big');
+	return new Uint8Array(
+		write(workbook, { type: 'array', bookType: 'xlsx', compression: false }) as ArrayBuffer
+	);
+}
+
+function headerTemplate(): string {
+	return (document.querySelector('.xlsx-header-row') as HTMLElement).style.gridTemplateColumns;
+}
+
+describe('XlsxEditor workbook', () => {
+	it('adds and removes sheets, undoably, and writes them to the file', async () => {
+		const onExport = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
+		await gridLoaded();
+		await fireEvent.click(screen.getByRole('button', { name: 'Add sheet' }));
+		expect(await screen.findByRole('tab', { name: 'Sheet3' })).toHaveAttribute('aria-selected', 'true');
+		await editCell([0, 0], 'Plan');
+		await fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove active sheet' }));
+		expect(screen.queryByRole('tab', { name: 'Summary' })).toBeNull();
+		const workbook = await exportedWorkbook(onExport);
+		expect(workbook.SheetNames).toEqual(['Inventory', 'Sheet3']);
+		expect(workbook.Sheets.Sheet3?.A1?.v).toBe('Plan');
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(await screen.findByRole('tab', { name: 'Summary' })).toHaveAttribute('aria-selected', 'true');
+		expect(rowTexts(document.body, 1)).toEqual(['Total SKUs', '3']);
+		// The last sheet cannot be removed.
+		await fireEvent.click(screen.getByRole('tab', { name: 'Inventory' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove active sheet' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove active sheet' }));
+		// One sheet left: the tabs hide, as the viewer's do.
+		expect(screen.getByRole('combobox', { name: 'Active sheet' }).querySelectorAll('option')).toHaveLength(1);
+		expect(screen.getByRole('button', { name: 'Remove active sheet' })).toBeDisabled();
+	});
+
+	it("keeps the file's frozen panes: frozen rows sit above the scrolling rows", async () => {
+		render(XlsxEditor, { ...DARK, data: formattedBytes() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		const frozen = screen.getByTestId('frozen-rows');
+		expect(frozen.contains(cellAt(0, 1))).toBe(true);
+		expect(screen.getByTestId('virtual-viewport').contains(cellAt(1, 1))).toBe(true);
+		// Column A stays in view when the grid scrolls sideways; B scrolls.
+		expect(cellAt(1, 0)).toHaveClass('frozen-col');
+		expect(cellAt(1, 1)).not.toHaveClass('frozen-col');
+	});
+
+	it("shows the file's column widths, resizes columns and writes the widths", async () => {
+		const onExport = vi.fn();
+		render(XlsxEditor, { ...DARK, data: formattedBytes(), onExport });
+		await screen.findByRole('gridcell', { name: 'North' });
+		expect(headerTemplate()).toMatch(/^48px 131px 96px /);
+		const handle = screen.getByRole('separator', { name: 'Resize column B' });
+		expect(handle).toHaveAttribute('aria-valuenow', '96');
+		await fireEvent.keyDown(handle, { key: 'ArrowRight' });
+		expect(handle).toHaveAttribute('aria-valuenow', '112');
+		expect(headerTemplate()).toMatch(/^48px 131px 112px /);
+		const formatting = await readWorkbookFormatting(await exportedBytes(onExport));
+		expect(formatting.sheets.Revenue?.columnWidths[1]).toBe(112);
+	});
+
+	it('zooms the grid with the toolbar, from 50% to 400%', async () => {
+		render(XlsxEditor, { ...DARK, data: formattedBytes() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		const level = screen.getByRole('combobox', { name: 'Zoom level' });
+		expect(level).toHaveValue('100');
+		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+		expect(level).toHaveValue('125');
+		expect(headerTemplate()).toMatch(/^48px 163\.75px 120px /);
+		expect((cellAt(1, 1).closest('[role="row"]')?.parentElement as HTMLElement).style.height).toBe('42.5px');
+		await fireEvent.change(level, { target: { value: '50' } });
+		expect(screen.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+		await fireEvent.change(level, { target: { value: '400' } });
+		expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+	});
+
+	it('opens an uploaded workbook in place of the source', async () => {
+		render(XlsxEditor, { ...DARK, data: formattedBytes() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		const input = screen.getByLabelText('Upload workbook file');
+		expect(input).toHaveAttribute('accept', expect.stringContaining('.xlsx'));
+		const file = new File([inventoryBytes() as Uint8Array<ArrayBuffer>], 'inventory.xlsx');
+		await fireEvent.change(input, { target: { files: [file] } });
+		await gridLoaded();
+		expect(screen.getByTestId('workbook-name')).toHaveTextContent('inventory.xlsx');
+	});
+
+	it('opens files over 5 MB read-only', async () => {
+		render(XlsxEditor, { ...DARK, data: largeBytes() });
+		const cell = await screen.findByRole('gridcell', { name: 'Row 1' });
+		expect(screen.getByRole('status', { name: 'Read-only' })).toHaveTextContent(
+			'File too large for editing'
+		);
+		await fireEvent.click(cell);
+		expect(screen.getByRole('button', { name: 'Bold' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Add sheet' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Zoom in' })).toBeEnabled();
+		await fireEvent.dblClick(cell);
+		expect(screen.queryByTestId('cell-input')).toBeNull();
+		await fireEvent.keyDown(screen.getByRole('grid'), { key: 'Delete' });
+		expect(cell).toHaveTextContent('Row 1');
+	});
+});
+
+/** A1 "N" over 1 and 2, with rows down to 6 for fills. */
+function seriesBytes(): Uint8Array {
+	const workbook = utils.book_new();
+	utils.book_append_sheet(
+		workbook,
+		{ '!ref': 'A1:B6', A1: { t: 's', v: 'N' }, A2: { t: 'n', v: 1 }, A3: { t: 'n', v: 2 } },
+		'Series'
+	);
+	return new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+}
+
+function columnTexts(col: number, rows: number): string[] {
+	return Array.from({ length: rows }, (_, row) => cellAt(row, col).textContent?.trim() ?? '');
+}
+
+describe('XlsxEditor interaction', () => {
+	it('sorts the rows under the header from the column menu, as one undo step', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const menus = screen.getAllByRole('button', { name: 'Column menu' });
+		expect(menus).toHaveLength(4);
+		await fireEvent.click(menus[2] as HTMLElement);
+		const ascending = screen.getByRole('menuitemradio', { name: 'Sort ascending' });
+		expect(ascending).toHaveAttribute('aria-checked', 'false');
+		await fireEvent.click(ascending);
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(columnTexts(1, 4)).toEqual(['Item', 'Multimeter', 'Capacitor set', 'Resistor kit']);
+		await fireEvent.click(menus[2] as HTMLElement);
+		expect(screen.getByRole('menuitemradio', { name: 'Sort ascending' })).toHaveAttribute('aria-checked', 'true');
+		await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Sort descending' }));
+		expect(columnTexts(2, 4)).toEqual(['Qty', '120', '85', '42']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(columnTexts(1, 4)).toEqual(['Item', 'Resistor kit', 'Capacitor set', 'Multimeter']);
+	});
+
+	it('closes the column menu with Escape and keeps header clicks off the selection', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const trigger = screen.getAllByRole('button', { name: 'Column menu' })[0] as HTMLElement;
+		await fireEvent.pointerDown(trigger);
+		await fireEvent.click(trigger);
+		expect(selectedRefs()).toEqual([]);
+		await fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+	});
+
+	it('reaches the column menu and column width from the grid, the one Tab stop', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		expect(grid.querySelectorAll('[tabindex]:not([tabindex="-1"]), button:not([tabindex="-1"])')).toHaveLength(0);
+		await fireEvent.click(cellAt(1, 2));
+		await fireEvent.keyDown(grid, { key: 'ArrowDown', altKey: true });
+		expect(screen.getByRole('menu')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Sort ascending' }));
+		expect(columnTexts(2, 4)).toEqual(['Qty', '42', '85', '120']);
+		expect(grid).toHaveFocus();
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', altKey: true, shiftKey: true });
+		expect(screen.getByRole('separator', { name: 'Resize column C' })).toHaveAttribute('aria-valuenow', '146');
+	});
+
+	it('adds ranges with Ctrl/Cmd+click and styles them all', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		await fireEvent.pointerDown(cellAt(1, 0));
+		await fireEvent.pointerDown(cellAt(2, 2), { ctrlKey: true });
+		await fireEvent.pointerDown(cellAt(3, 3), { metaKey: true });
+		expect(selectedRefs()).toEqual(['A2', 'C3', 'D4']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+		for (const [row, col] of [[1, 0], [2, 2], [3, 3]] as const) {
+			expect(cellAt(row, col).style.fontWeight).toBe('700');
+		}
+		expect(cellAt(1, 1).style.fontWeight).toBe('');
+		// Delete clears every range; a plain click starts over.
+		await fireEvent.keyDown(screen.getByRole('grid'), { key: 'Delete' });
+		expect(cellAt(2, 2)).toHaveTextContent('');
+		expect(cellAt(1, 0)).toHaveTextContent('');
+		await fireEvent.pointerDown(cellAt(0, 0));
+		expect(selectedRefs()).toEqual(['A1']);
+	});
+
+	it('repeats the selection with the fill handle, with formats, as one undo step', async () => {
+		render(XlsxEditor, { ...DARK, data: seriesBytes() });
+		await screen.findByRole('gridcell', { name: 'N' });
+		await fireEvent.pointerDown(cellAt(1, 0));
+		await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+		await fireEvent.pointerDown(cellAt(2, 0), { shiftKey: true });
+		await fireEvent.pointerUp(window);
+		await fireEvent.pointerDown(screen.getByTestId('fill-handle'));
+		await fireEvent.pointerEnter(cellAt(4, 1), { buttons: 1 });
+		await fireEvent.pointerEnter(cellAt(5, 0), { buttons: 1 });
+		expect(screen.getByTestId('fill-outline')).toHaveAttribute('data-range', 'A2:A6');
+		await fireEvent.pointerUp(window);
+		expect(columnTexts(0, 6)).toEqual(['N', '1', '2', '1', '2', '1']);
+		expect(cellAt(3, 0).style.fontWeight).toBe('700');
+		expect(selectedRefs()).toEqual(['A2', 'A3', 'A4', 'A5', 'A6']);
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(columnTexts(0, 6)).toEqual(['N', '1', '2', '', '', '']);
 	});
 });
 

@@ -6,11 +6,17 @@ export { default as XlsxEditor } from './XlsxEditor.svelte';
 /** Upstream React name. */
 export { default as XlsxEditorPreview } from './XlsxEditor.svelte';
 export { default } from './XlsxEditor.svelte';
+/** Upstream's surface; see the component header for how it differs. */
+export { default as XlsxEditorSurface } from './XlsxEditorSurface.svelte';
+
 export type XlsxEditorProps = ComponentProps<typeof XlsxEditor>;
 export type {
 	XlsxCellAlign,
+	XlsxCellBorderEdge,
 	XlsxCellChange,
-	XlsxCellStyle
+	XlsxCellStyle,
+	XlsxCellVerticalAlign,
+	XlsxEditorHeaderMenuProps
 } from './XlsxEditor.svelte';
 export {
 	columnIndexToLetter,

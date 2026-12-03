@@ -133,10 +133,13 @@ test('xlsx-editor grid keyboard: one Tab stop, navigation, type to edit, Delete'
 	await expect(kit).toBeVisible();
 	await expect(grid.getByTestId('virtual-viewport')).not.toHaveAttribute('tabindex');
 
-	// Only the grid is focusable inside it.
+	// Only the grid is in the Tab order inside it (the header's column menus and
+	// resize handles are reached from the grid with Alt+ArrowDown and Alt+Shift+arrows).
 	expect(
 		await grid.evaluate(
-			(el) => el.querySelectorAll('[tabindex]:not([tabindex="-1"]), input, button').length
+			(el) =>
+				el.querySelectorAll('[tabindex]:not([tabindex="-1"]), input, button:not([tabindex="-1"])')
+					.length
 		)
 	).toBe(0);
 	await expect(grid).toHaveAttribute('tabindex', '0');
@@ -510,4 +513,79 @@ test('xlsx-editor copies, cuts and pastes through the system clipboard', async (
 	await page.keyboard.press('ControlOrMeta+z');
 	await expect(cell(1, 3)).toHaveText('Reno');
 	await expect(cell(6, 3)).toHaveText('');
+});
+
+test('xlsx-editor frozen panes, drag auto-scroll, fill handle, column resize and sort menu', async ({
+	page
+}) => {
+	page.setDefaultTimeout(5000);
+	await page.goto('/xlsx-editor');
+	const editor = page.getByTestId('xlsx-editor').first();
+	// The simple workbook loads first; once it shows, the page is interactive.
+	await expect(editor.getByRole('gridcell', { name: 'Resistor kit' })).toBeVisible();
+	await page.getByRole('button', { name: 'Formatted revenue report' }).click();
+	const cell = (row: number, col: number) =>
+		editor.locator(`[data-testid="editor-cell"][data-row="${row}"][data-col="${col}"]`);
+	const viewport = editor.getByTestId('virtual-viewport');
+	const scrollRowsTo = (top: number) =>
+		viewport.evaluate((element, value) => {
+			element.scrollTop = value;
+			element.dispatchEvent(new Event('scroll'));
+		}, top);
+	await expect(editor.getByRole('gridcell', { name: 'North', exact: true })).toBeVisible();
+
+	// The header row is frozen above the scrolling rows.
+	await expect(editor.getByTestId('frozen-rows')).toBeVisible();
+	await scrollRowsTo(200);
+	await expect(cell(0, 1)).toBeVisible();
+	await scrollRowsTo(0);
+
+	// Holding a drag at the bottom of the rows scrolls them and extends the selection.
+	await viewport.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+	const start = (await cell(1, 1).boundingBox())!;
+	const rows = (await viewport.boundingBox())!;
+	await page.mouse.move(start.x + 10, start.y + 10);
+	await page.mouse.down();
+	await page.mouse.move(start.x + 10, rows.y + rows.height - 4, { steps: 5 });
+	await expect.poll(() => viewport.evaluate((element) => element.scrollTop)).toBeGreaterThan(150);
+	await page.mouse.up();
+	const range = (await editor.getByTestId('selection-outline').getAttribute('data-range')) ?? '';
+	expect(Number(/:B(\d+)$/.exec(range)?.[1])).toBeGreaterThan(15);
+
+	// The fill handle repeats B2 down to B4.
+	await scrollRowsTo(0);
+	await cell(1, 1).click();
+	const value = await cell(1, 1).innerText();
+	const handle = (await editor.getByTestId('fill-handle').boundingBox())!;
+	const target = (await cell(3, 1).boundingBox())!;
+	await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(target.x + 20, target.y + target.height / 2, { steps: 5 });
+	await page.mouse.up();
+	await expect(cell(2, 1)).toHaveText(value);
+	await expect(cell(3, 1)).toHaveText(value);
+
+	// Dragging a column's handle resizes it.
+	const resize = editor.getByRole('separator', { name: 'Resize column C' });
+	const before = Number(await resize.getAttribute('aria-valuenow'));
+	const grip = (await resize.boundingBox())!;
+	await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(grip.x + grip.width / 2 + 50, grip.y + grip.height / 2, { steps: 5 });
+	await page.mouse.up();
+	await expect(resize).toHaveAttribute('aria-valuenow', String(before + 50));
+
+	// The column menu opens over the grid and sorts.
+	await editor.getByRole('button', { name: 'Column menu' }).first().click();
+	await editor.getByRole('menuitemradio', { name: 'Sort descending' }).click();
+	await expect(editor.getByRole('menu')).toBeHidden();
+});
+
+test('xlsx-editor surface renders on the docs page and hands Upload to the page', async ({ page }) => {
+	await page.goto('/xlsx-editor');
+	const surface = page.getByTestId('xlsx-editor').nth(2);
+	await expect(surface.getByRole('gridcell', { name: 'Resistor kit', exact: true })).toBeVisible();
+	await expect(surface.getByRole('switch', { name: 'Toggle dark mode' })).toHaveCount(0);
+	await surface.getByRole('button', { name: 'Upload workbook' }).click();
+	await expect(page.getByTestId('surface-uploads')).toHaveText('Upload clicks: 1');
 });

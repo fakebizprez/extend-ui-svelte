@@ -3,6 +3,7 @@
 // SheetJS, plus a browser download trigger. SheetJS is loaded with a dynamic
 // import so it only loads on the client.
 import { XLSX_ERROR_CODES, XlsxCellError } from '../../engines/xlsx/xlsx.js';
+import type { XlsxMergeRange } from '../../engines/xlsx/formatting.js';
 import type { CellValue } from './formulas.js';
 
 /** One editable sheet: cell values plus its formula cells. */
@@ -15,6 +16,8 @@ export interface EditableSheet {
 	grid: CellValue[][];
 	/** Formula text without the leading `=`, keyed by zero-based `row:col`. */
 	formulas?: Record<string, string>;
+	/** Merged ranges, zero-based and inclusive. */
+	merges?: XlsxMergeRange[];
 }
 
 type SheetCell = { t: 'n' | 's' | 'b' | 'e'; v: number | string | boolean; w?: string; f?: string };
@@ -65,6 +68,12 @@ export async function sheetsToXlsxBytes(sheets: EditableSheet[]): Promise<Uint8A
 			}
 		}
 		worksheet['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: lastRow, c: lastCol } });
+		if (sheet.merges?.length) {
+			worksheet['!merges'] = sheet.merges.map((merge) => ({
+				s: { r: merge.startRow, c: merge.startCol },
+				e: { r: merge.endRow, c: merge.endCol }
+			}));
+		}
 		XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name);
 	}
 	return new Uint8Array(XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);

@@ -105,7 +105,7 @@ export {
 	SchemaBuilderPanel,
 	SchemaJsonView
 } from './components/schema-builder/index.js';
-export { XlsxEditor, XlsxEditorPreview } from './components/xlsx-editor/index.js';
+export { XlsxEditor, XlsxEditorPreview, XlsxEditorSurface } from './components/xlsx-editor/index.js';
 export {
 	renderXlsxScroller,
 	WorkbookSheetTabs,

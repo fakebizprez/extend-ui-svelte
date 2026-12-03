@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { docsTheme } from '../_shell/theme.svelte.js';
 	import XlsxEditor from '#lib/components/xlsx-editor/XlsxEditor.svelte';
+	import XlsxEditorSurface from '#lib/components/xlsx-editor/XlsxEditorSurface.svelte';
 
 	const FIXTURE_URL = '/fixtures/sample.xlsx';
 	const EXAMPLES = [
@@ -13,6 +14,8 @@
 	let isDark = $derived(docsTheme.isDark);
 	let darkPreview = $derived(docsTheme.isDark);
 	let emptyDark = $derived(docsTheme.isDark);
+	let surfaceDark = $derived(docsTheme.isDark);
+	let surfaceUploads = $state(0);
 	let lastChange = $state('');
 	let lastExport = $state('');
 	// Each reload hands the editor a new src, so it starts over like a new file.
@@ -68,6 +71,22 @@
 	onIsDarkChange={(value) => (darkPreview = value)}
 />
 
+<h2>Editor surface</h2>
+<p>
+	<code>XlsxEditorSurface</code> with an upload handler of the page's own and no dark-mode switch.
+</p>
+<XlsxEditorSurface
+	src={FIXTURE_URL}
+	fileName="sample.xlsx"
+	height={260}
+	workbookIdentity="sample"
+	isDark={surfaceDark}
+	onIsDarkChange={(value) => (surfaceDark = value)}
+	onUploadClick={() => (surfaceUploads += 1)}
+	showNightRenderToggle={false}
+/>
+<p data-testid="surface-uploads">Upload clicks: {surfaceUploads}</p>
+
 <h2>Empty state</h2>
 <XlsxEditor isDark={emptyDark} onIsDarkChange={(value) => (emptyDark = value)} />
 
@@ -91,44 +110,68 @@
 		<code>.xls</code>) are rewritten by SheetJS with values and formulas only.
 	</li>
 	<li>
-		Styling is limited to bold, horizontal alignment, and fill. Export writes them as new cell
-		formats copied from each cell's own, so its number format, borders and font stay. The grid
-		does not show the file's own formatting.
+		The toolbar follows upstream: font family and size, bold, italic, underline, strikethrough,
+		text and fill color, No fill, horizontal and vertical alignment, wrap text, number format,
+		borders (one side, all, outside, none, with a border color) and Merge &amp; Center, Merge
+		Across, Merge Cells and Unmerge Cells. The grid shows the file's own formats with the edits
+		on top, and export writes the edits as new cell formats copied from each cell's own, and
+		merges as the sheet's merged ranges. Pickers and menus are native selects and color inputs;
+		upstream's "Shrink to fit" items are not offered. Merging keeps only each merge's top-left
+		value, as Excel does.
 	</li>
 	<li>
 		Added props: <code>data</code>, <code>showToolbar</code>, <code>rowHeight</code>,
 		<code>height</code>, <code>overscan</code>, <code>onCellChange</code>,
-		<code>onExport</code>, plus an Export .xlsx button.
+		<code>onExport</code>, plus an Export .xlsx button; and upstream
+		<code>XlsxEditorSurface</code>'s <code>onUploadClick</code>,
+		<code>renderTableHeaderMenu</code> and <code>showNightRenderToggle</code>.
 	</li>
 	<li>
 		The dark-mode control is a toolbar switch instead of a workbook actions menu item. It only
 		calls <code>onIsDarkChange</code>.
 	</li>
 	<li>
-		Not ported: italic, underline, strikethrough, font family and size, text color, borders,
-		number formats, merge cells, wrap text, vertical alignment, add/remove sheet,
-		cell formatting from the file, frozen panes, column resize, zoom, the upload menu, and
-		read-only mode for files over 5 MB.
+		Workbook controls follow upstream: Add sheet, Remove active sheet (not the last one) and an
+		Active sheet select, each one undo step and written to the file; the file's frozen panes;
+		column widths from the file, resized by dragging or with the arrow keys on a column header's
+		handle and written on export (for <code>.xlsx</code> sources); zoom from 50% to 400%; and
+		files over 5 MB open read-only with a notice, where zoom and column resize still work.
+		Upload is a toolbar button next to Export .xlsx instead of a workbook actions menu; the
+		uploaded file replaces the source until <code>data</code> or <code>src</code> changes.
 	</li>
 	<li>
-		Exports: <code>XlsxEditorSurface</code> (a react-xlsx context surface) is not ported;
-		<code>XlsxEditor</code> is self-contained. Sheet tabs reuse the viewer's
-		<code>WorkbookSheetTabs</code>, as upstream does.
+		Exports: <code>XlsxEditorSurface</code> is the nearest equivalent of upstream's react-xlsx
+		context surface. Upstream renders it inside a provider that holds the workbook; the port has
+		none, so it takes <code>XlsxEditor</code>'s props (<code>src</code> or <code>data</code>)
+		beside upstream's <code>onUploadClick</code>, <code>renderTableHeaderMenu</code>,
+		<code>showNightRenderToggle</code> and <code>workbookIdentity</code> (a new value starts the
+		editor over). Upstream requires those four; here they are optional. Sheet tabs reuse the
+		viewer's <code>WorkbookSheetTabs</code>, as upstream does.
 	</li>
 	<li>
 		Keyboard follows upstream: the grid is one Tab stop; the arrows, Ctrl/Cmd+arrows, Home/End,
 		PageUp/PageDown, Tab/Shift+Tab, and Enter/Shift+Enter move the active cell; Shift with the
 		arrows, Home/End and PageUp/PageDown extends the selection; typing or F2 edits; Delete or
 		Backspace clears the selection. In the cell editor Enter commits and stays, Escape cancels,
-		and the arrows commit and move. Not ported: the column sort menu (upstream
-		<code>WorkbookTableHeaderMenu</code>).
+		and the arrows commit and move. The header's column menus and resize handles stay out of the
+		Tab order: Alt+ArrowDown opens the active column's menu and Alt+Shift+ArrowLeft/Right resize
+		its column (port additions).
+	</li>
+	<li>
+		Each column header has upstream's <code>WorkbookTableHeaderMenu</code> (Sort ascending, Sort
+		descending). Upstream shows it on the headers of the file's Excel tables; here every column
+		has it and sorts the rows under the frozen rows (or under the first row), moving whole rows
+		with their formulas (as written) and formats, as one undo step. It does not sort over merged
+		cells.
 	</li>
 	<li>
 		Range selection follows upstream: drag across cells, Shift+click, click or drag the row and
 		column headers, or click the corner to select a rectangle. The active cell follows the
-		moving corner, and bold, alignment and fill apply to the whole range. Ctrl/Cmd+A selects the
-		sheet (a port addition). Not ported: several ranges at once (Ctrl/Cmd+click), auto-scroll
-		while dragging, and the fill handle.
+		moving corner, and formatting applies to the whole range. Ctrl/Cmd+click or drag adds more
+		ranges, and formatting and Delete reach them all (merging needs one range). Dragging near an
+		edge scrolls the grid. The fill handle at the selection's corner repeats it down, up or
+		across (values, formulas as written, and formats) as one undo step. Ctrl/Cmd+A selects the
+		sheet (a port addition).
 	</li>
 	<li>
 		Undo and Redo follow upstream: the toolbar buttons, Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z and

@@ -78,6 +78,13 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 		upstream: 'XlsxEditorPreview',
 		props: ['className', 'fileName', 'isDark', 'onIsDarkChange', 'src']
 	},
+	'xlsx-editor/XlsxEditorSurface.svelte': {
+		upstream: 'XlsxEditorSurface',
+		props: [
+			'className', 'isDark', 'onIsDarkChange', 'onUploadClick', 'renderTableHeaderMenu',
+			'showNightRenderToggle', 'workbookIdentity'
+		]
+	},
 	'pptx-viewer/PptxViewer.svelte': {
 		upstream: 'PptxViewerPreview',
 		props: [

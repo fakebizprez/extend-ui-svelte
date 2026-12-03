@@ -37,6 +37,18 @@ describe('sheetsToXlsxBytes', () => {
 		expect(workbook.SheetNames).toEqual(['First', 'Second']);
 	});
 
+	it('writes merged ranges', async () => {
+		const bytes = await sheetsToXlsxBytes([
+			{
+				name: 'Merged',
+				grid: [['Title', null, null]],
+				merges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }]
+			}
+		]);
+		const sheet = read(bytes, { type: 'array' }).Sheets['Merged'];
+		expect(sheet?.['!merges']).toEqual([{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }]);
+	});
+
 	it('writes formula cells with their result, and =text as text', async () => {
 		const bytes = await sheetsToXlsxBytes([
 			{

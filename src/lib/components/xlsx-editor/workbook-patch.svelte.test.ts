@@ -238,6 +238,152 @@ describe('patchWorkbookBytes', () => {
 		expect(read(out, { type: 'array' }).Sheets.Revenue?.B2?.w).toBe('$10,000.50');
 	});
 
+	it('writes font, color, vertical alignment and wrap edits', async () => {
+		const original = fixture();
+		const out = await patchWorkbookBytes(original, [
+			{
+				name: 'Revenue',
+				cells: [
+					{
+						row: 1,
+						col: 1,
+						style: {
+							italic: true,
+							underline: true,
+							strike: true,
+							fontName: 'Georgia',
+							fontSize: 14,
+							color: '#ff0000',
+							vertical: 'top',
+							wrap: true
+						}
+					},
+					// Turning off what the file's own font has.
+					{ row: 32, col: 0, style: { italic: false, wrap: false } }
+				]
+			}
+		]);
+		const formatting = await readWorkbookFormatting(out);
+		const before = await readWorkbookFormatting(original);
+		const b2 = formatting.styles[formatting.sheets.Revenue?.cellStyles['1:1'] ?? 0];
+		expect(b2).toEqual({
+			...before.styles[2],
+			italic: true,
+			underline: 'single',
+			strike: true,
+			fontName: 'Georgia',
+			fontSize: 14,
+			color: '#FF0000',
+			vertical: 'top',
+			wrap: true
+		});
+		const a33 = formatting.styles[formatting.sheets.Revenue?.cellStyles['32:0'] ?? 0];
+		expect(a33?.italic).toBeUndefined();
+		expect(a33?.wrap).toBeUndefined();
+		expect(a33?.vertical).toBe('top');
+		expect(read(out, { type: 'array' }).Sheets.Revenue?.B2?.w).toBe('$10,000.50');
+	});
+
+	it('writes borders, removes fills and borders, and sets number formats', async () => {
+		const original = fixture();
+		const out = await patchWorkbookBytes(original, [
+			{
+				name: 'Revenue',
+				cells: [
+					{ row: 1, col: 1, style: { border: { top: { style: 'thin', color: '#111827' }, left: { style: 'thick' } } } },
+					// A1 has a fill and a bottom border in the file.
+					{ row: 0, col: 0, style: { fill: null, border: { bottom: null } } },
+					{ row: 2, col: 1, style: { numberFormat: '0.00%' } },
+					{ row: 3, col: 1, style: { numberFormat: 'General' } },
+					{ row: 4, col: 1, style: { numberFormat: '0.00%' } }
+				]
+			}
+		]);
+		const formatting = await readWorkbookFormatting(out);
+		const revenue = formatting.sheets.Revenue;
+		const b2 = formatting.styles[revenue?.cellStyles['1:1'] ?? 0];
+		expect(b2?.border).toEqual({ top: { style: 'thin', color: '#111827' }, left: { style: 'thick' } });
+		const a1 = formatting.styles[revenue?.cellStyles['0:0'] ?? 0];
+		expect(a1?.fill).toBeUndefined();
+		expect(a1?.border?.bottom).toBeUndefined();
+		expect(a1?.bold).toBe(true);
+		const sheet = read(out, { type: 'array', cellNF: true }).Sheets.Revenue;
+		expect(sheet?.B3?.z).toBe('0.00%');
+		expect(sheet?.B4?.z ?? 'General').toBe('General');
+		// One number format entry serves every cell that uses the code.
+		const styles = (await parts(out))['xl/styles.xml'] ?? '';
+		expect(styles.match(/formatCode="0\.00%"/g)).toHaveLength(1);
+	});
+
+	it('replaces the merged ranges of a sheet, in schema order', async () => {
+		const out = await patchWorkbookBytes(fixture(), [
+			{
+				name: 'Revenue',
+				cells: [],
+				merges: [
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 },
+					{ startRow: 32, startCol: 0, endRow: 32, endCol: 5 }
+				]
+			},
+			{ name: 'Notes', cells: [], merges: [{ startRow: 1, startCol: 1, endRow: 2, endCol: 1 }] }
+		]);
+		const formatting = await readWorkbookFormatting(out);
+		expect(formatting.sheets.Revenue?.merges).toEqual([
+			{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 },
+			{ startRow: 32, startCol: 0, endRow: 32, endCol: 5 }
+		]);
+		expect(formatting.sheets.Notes?.merges).toEqual([{ startRow: 1, startCol: 1, endRow: 2, endCol: 1 }]);
+		const notes = (await parts(out))[NOTES] ?? '';
+		// mergeCells follows sheetData and comes before pageMargins and the rest.
+		expect(notes.indexOf('<mergeCells')).toBeGreaterThan(notes.indexOf('</sheetData>'));
+		const after = /<(pageMargins|pageSetup|headerFooter|drawing|tableParts|extLst)\b/.exec(notes);
+		if (after) expect(notes.indexOf('<mergeCells')).toBeLessThan(after.index);
+
+		const unmerged = await patchWorkbookBytes(out, [{ name: 'Revenue', cells: [], merges: [] }]);
+		expect((await parts(unmerged))[REVENUE]).not.toContain('mergeCell');
+	});
+
+	it('adds and removes sheets to match the given sheet list', async () => {
+		const out = await patchWorkbookBytes(
+			fixture(),
+			[{ name: 'Plan', cells: [{ row: 0, col: 0, content: { value: 'Budget' } }, { row: 1, col: 1, content: { value: 5 } }] }],
+			{ sheetNames: ['Revenue', 'Plan'] }
+		);
+		const workbook = read(out, { type: 'array' });
+		expect(workbook.SheetNames).toEqual(['Revenue', 'Plan']);
+		expect(workbook.Sheets.Plan?.A1?.v).toBe('Budget');
+		expect(workbook.Sheets.Plan?.B2?.v).toBe(5);
+		expect(workbook.Sheets.Revenue?.B2?.v).toBe(10000.5);
+		const all = await parts(out);
+		// Notes is gone; Plan's new part reuses the free part name, with one content type and relationship.
+		expect(Object.values(all).some((xml) => xml.includes('Avery Chen'))).toBe(false);
+		const worksheets = Object.keys(all).filter((path) => /^xl\/worksheets\/[^/]+\.xml$/.test(path));
+		expect(worksheets).toHaveLength(2);
+		expect(all['[Content_Types].xml']?.match(/worksheet\+xml/g)).toHaveLength(2);
+		expect(all['xl/_rels/workbook.xml.rels']?.match(/\/worksheet"/g)).toHaveLength(2);
+		expect((await readWorkbookFormatting(out)).sheets.Revenue).toEqual(
+			(await readWorkbookFormatting(fixture())).sheets.Revenue
+		);
+	});
+
+	it('writes resized column widths, splitting the ranges they fall in', async () => {
+		const out = await patchWorkbookBytes(fixture(), [
+			// B sits in the file's B:I range; K has no width; L has its own.
+			{ name: 'Revenue', cells: [], columnWidths: { 1: 200, 10: 150, 11: 64 } }
+		]);
+		const before = (await readWorkbookFormatting(fixture())).sheets.Revenue?.columnWidths ?? {};
+		const after = (await readWorkbookFormatting(out)).sheets.Revenue?.columnWidths ?? {};
+		expect(after).toEqual({ ...before, 1: 200, 10: 150, 11: 64 });
+		const xml = (await parts(out))[REVENUE] ?? '';
+		expect(xml.indexOf('<cols>')).toBeLessThan(xml.indexOf('<sheetData'));
+
+		const notes = await patchWorkbookBytes(fixture(), [{ name: 'Notes', cells: [], columnWidths: { 0: 300 } }]);
+		const notesXml = (await parts(notes))[NOTES] ?? '';
+		expect(notesXml.indexOf('<cols>')).toBeGreaterThan(-1);
+		expect(notesXml.indexOf('<cols>')).toBeLessThan(notesXml.indexOf('<sheetData'));
+		expect((await readWorkbookFormatting(notes)).sheets.Notes?.columnWidths).toEqual({ 0: 300 });
+	});
+
 	it('gives a new cell the format of its row or column, as spreadsheets do', async () => {
 		const bytes = await minimalPackage(
 			'<row r="1"><c r="A1"><v>1</v></c></row><row r="2" s="1" customFormat="1"><c r="A2" s="1"><v>2</v></c></row>',

@@ -21,16 +21,42 @@ import {
 	parseXml,
 	readPart,
 	readWorkbookParts,
-	relsPath
+	relsPath,
+	SPREADSHEET_NS,
+	type WorkbookParts
 } from '../../engines/xlsx/package.js';
+import type { XlsxMergeRange } from '../../engines/xlsx/formatting.js';
 import type { CellValue } from './formulas.js';
 
-/** Style edits layered over a cell's own format; undefined keeps the file's. */
+/** One side of a cell border: a line style (thin, medium, thick, dashed, dotted, double, hair) and color. */
+export interface BorderEdgeEdit {
+	style: string;
+	/** `#rrggbb`; leave out for the automatic color. */
+	color?: string;
+}
+
+/**
+ * Style edits layered over a cell's own format; undefined keeps the file's.
+ * `null` removes what the file has (no fill, no border on that side).
+ */
 export interface CellStyleEdit {
 	bold?: boolean;
+	italic?: boolean;
+	underline?: boolean;
+	strike?: boolean;
+	fontName?: string;
+	/** Font size in points. */
+	fontSize?: number;
+	/** Font color as `#rrggbb`. */
+	color?: string;
+	/** Solid fill as `#rrggbb`, or null for no fill. */
+	fill?: string | null;
 	align?: 'left' | 'center' | 'right';
-	/** Solid fill as `#rrggbb`. */
-	fill?: string;
+	vertical?: 'top' | 'center' | 'bottom';
+	wrap?: boolean;
+	/** Number format code, e.g. `0.00%`; `General` for none. */
+	numberFormat?: string;
+	border?: Partial<Record<'top' | 'right' | 'bottom' | 'left', BorderEdgeEdit | null>>;
 }
 
 /** One edited cell, by zero-based row and column. */
@@ -56,6 +82,10 @@ export interface SheetPatch {
 	 * used to write out the cells of a shared formula whose first cell was edited.
 	 */
 	formulas?: Record<string, string>;
+	/** The sheet's merged ranges, zero-based and inclusive; replaces the file's when given. */
+	merges?: XlsxMergeRange[];
+	/** Resized columns: width in pixels at 100% zoom by zero-based column. */
+	columnWidths?: Record<number, number>;
 }
 
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
@@ -250,6 +280,59 @@ function widenDimension(root: Element, extent: { row: number; col: number }): vo
 	dimension.setAttribute('ref', `${encodeCellRef(from.row, from.col)}:${encodeCellRef(last.row, last.col)}`);
 }
 
+/** `#rrggbb` as a SpreadsheetML ARGB color. */
+function argb(hex: string): string {
+	return `FF${hex.replace('#', '').toUpperCase()}`;
+}
+
+const BORDER_ORDER = ['start', 'end', 'left', 'right', 'top', 'bottom', 'diagonal', 'vertical', 'horizontal'];
+
+// CT_Worksheet children that come after mergeCells, in schema order.
+const AFTER_MERGE_CELLS = [
+	'phoneticPr',
+	'conditionalFormatting',
+	'dataValidations',
+	'hyperlinks',
+	'printOptions',
+	'pageMargins',
+	'pageSetup',
+	'headerFooter',
+	'rowBreaks',
+	'colBreaks',
+	'customProperties',
+	'cellWatches',
+	'ignoredErrors',
+	'smartTags',
+	'drawing',
+	'legacyDrawing',
+	'legacyDrawingHF',
+	'drawingHF',
+	'picture',
+	'oleObjects',
+	'controls',
+	'webPublishItems',
+	'tableParts',
+	'extLst'
+];
+
+/** Replaces a worksheet's merged ranges. */
+function writeMerges(root: Element, merges: readonly XlsxMergeRange[]): void {
+	for (const old of children(root, 'mergeCells')) old.remove();
+	if (merges.length === 0) return;
+	const mergeCells = createLike(root, 'mergeCells');
+	mergeCells.setAttribute('count', String(merges.length));
+	for (const merge of merges) {
+		const cell = createLike(root, 'mergeCell');
+		cell.setAttribute(
+			'ref',
+			`${encodeCellRef(merge.startRow, merge.startCol)}:${encodeCellRef(merge.endRow, merge.endCol)}`
+		);
+		mergeCells.append(cell);
+	}
+	const next = Array.from(root.children).find((node) => AFTER_MERGE_CELLS.includes(node.localName));
+	root.insertBefore(mergeCells, next ?? null);
+}
+
 /** Appends cell formats for style edits to styles.xml, cloned from each cell's own format. */
 class StyleSheet {
 	private readonly created = new Map<string, number>();
@@ -267,30 +350,24 @@ class StyleSheet {
 		const formats = cellXfs ? children(cellXfs, 'xf') : [];
 		const source = formats[base] ?? formats[0];
 		if (!root || !cellXfs || !source) return base;
-		const key = `${base}|${edit.bold ?? ''}|${edit.align ?? ''}|${edit.fill ?? ''}`;
+		const key = `${base}|${JSON.stringify(Object.entries(edit).sort(([a], [b]) => (a < b ? -1 : 1)))}`;
 		const known = this.created.get(key);
 		if (known !== undefined) return known;
 
 		const xf = source.cloneNode(true) as Element;
-		if (edit.bold !== undefined) {
-			const fonts = child(root, 'fonts');
-			const font = fonts ? children(fonts, 'font')[numberAttr(xf, 'fontId') ?? 0] : undefined;
-			if (fonts) {
-				const next = (font?.cloneNode(true) as Element | undefined) ?? createLike(fonts, 'font');
-				for (const old of children(next, 'b')) old.remove();
-				if (edit.bold) next.insertBefore(createLike(next, 'b'), next.firstElementChild);
-				xf.setAttribute('fontId', String(this.append(fonts, next, 'font')));
-				xf.setAttribute('applyFont', '1');
-			}
-		}
+		this.editFont(root, xf, edit);
 		if (edit.fill !== undefined) {
 			const fills = child(root, 'fills');
-			if (fills && /^#[0-9a-f]{6}$/i.test(edit.fill)) {
+			if (edit.fill === null) {
+				// fills[0] is always the "none" pattern.
+				xf.setAttribute('fillId', '0');
+				xf.setAttribute('applyFill', '1');
+			} else if (fills && /^#[0-9a-f]{6}$/i.test(edit.fill)) {
 				const fill = createLike(fills, 'fill');
 				const pattern = createLike(fills, 'patternFill');
 				pattern.setAttribute('patternType', 'solid');
 				const fg = createLike(fills, 'fgColor');
-				fg.setAttribute('rgb', `FF${edit.fill.slice(1).toUpperCase()}`);
+				fg.setAttribute('rgb', argb(edit.fill));
 				const bg = createLike(fills, 'bgColor');
 				bg.setAttribute('indexed', '64');
 				pattern.append(fg, bg);
@@ -299,18 +376,118 @@ class StyleSheet {
 				xf.setAttribute('applyFill', '1');
 			}
 		}
-		if (edit.align !== undefined) {
+		if (edit.border) this.editBorder(root, xf, edit.border);
+		if (edit.numberFormat !== undefined) {
+			xf.setAttribute('numFmtId', String(this.numberFormatId(root, edit.numberFormat)));
+			xf.setAttribute('applyNumberFormat', '1');
+		}
+		if (edit.align !== undefined || edit.vertical !== undefined || edit.wrap !== undefined) {
 			let alignment = child(xf, 'alignment');
 			if (!alignment) {
 				alignment = createLike(xf, 'alignment');
 				xf.insertBefore(alignment, xf.firstElementChild);
 			}
-			alignment.setAttribute('horizontal', edit.align);
+			if (edit.align !== undefined) alignment.setAttribute('horizontal', edit.align);
+			if (edit.vertical !== undefined) alignment.setAttribute('vertical', edit.vertical);
+			if (edit.wrap) alignment.setAttribute('wrapText', '1');
+			else if (edit.wrap === false) alignment.removeAttribute('wrapText');
 			xf.setAttribute('applyAlignment', '1');
 		}
 		const index = this.append(cellXfs, xf, 'xf');
 		this.created.set(key, index);
 		return index;
+	}
+
+	/** A new font cloned from the format's own, with the edited properties. */
+	private editFont(root: Element, xf: Element, edit: CellStyleEdit): void {
+		const toggles = { b: edit.bold, i: edit.italic, strike: edit.strike, u: edit.underline };
+		const touched =
+			Object.values(toggles).some((value) => value !== undefined) ||
+			edit.fontName !== undefined ||
+			edit.fontSize !== undefined ||
+			edit.color !== undefined;
+		const fonts = child(root, 'fonts');
+		if (!touched || !fonts) return;
+		const font = children(fonts, 'font')[numberAttr(xf, 'fontId') ?? 0];
+		const next = (font?.cloneNode(true) as Element | undefined) ?? createLike(fonts, 'font');
+		// Toggles go first, in Excel's order (b, i, strike, u).
+		for (const [name, on] of Object.entries(toggles)) {
+			if (on === undefined) continue;
+			for (const old of children(next, name)) old.remove();
+		}
+		const first = next.firstElementChild;
+		for (const [name, on] of Object.entries(toggles)) {
+			if (on) next.insertBefore(createLike(next, name), first);
+		}
+		const setValue = (name: string, attr: string, value: string) => {
+			let element = child(next, name);
+			if (!element) {
+				element = createLike(next, name);
+				next.append(element);
+			}
+			for (const old of Array.from(element.attributes)) element.removeAttribute(old.name);
+			element.setAttribute(attr, value);
+		};
+		if (edit.fontSize !== undefined) setValue('sz', 'val', String(edit.fontSize));
+		if (edit.color !== undefined) setValue('color', 'rgb', argb(edit.color));
+		if (edit.fontName !== undefined) {
+			setValue('name', 'val', edit.fontName);
+			// A theme font scheme would override the name.
+			for (const old of children(next, 'scheme')) old.remove();
+		}
+		xf.setAttribute('fontId', String(this.append(fonts, next, 'font')));
+		xf.setAttribute('applyFont', '1');
+	}
+
+	/** A new border cloned from the format's own, with the edited sides. */
+	private editBorder(root: Element, xf: Element, edit: NonNullable<CellStyleEdit['border']>): void {
+		const borders = child(root, 'borders');
+		if (!borders) return;
+		const border = children(borders, 'border')[numberAttr(xf, 'borderId') ?? 0];
+		const next = (border?.cloneNode(true) as Element | undefined) ?? createLike(borders, 'border');
+		for (const [side, value] of Object.entries(edit)) {
+			if (value === undefined) continue;
+			let element = child(next, side);
+			if (!element) {
+				element = createLike(next, side);
+				const later = Array.from(next.children).find(
+					(node) => BORDER_ORDER.indexOf(node.localName) > BORDER_ORDER.indexOf(side)
+				);
+				next.insertBefore(element, later ?? null);
+			}
+			element.replaceChildren();
+			element.removeAttribute('style');
+			if (!value) continue;
+			element.setAttribute('style', value.style);
+			const color = createLike(next, 'color');
+			if (value.color) color.setAttribute('rgb', argb(value.color));
+			else color.setAttribute('auto', '1');
+			element.append(color);
+		}
+		xf.setAttribute('borderId', String(this.append(borders, next, 'border')));
+		xf.setAttribute('applyBorder', '1');
+	}
+
+	/** The id of a number format code: 0 for General, else a custom entry (reused when present). */
+	private numberFormatId(root: Element, code: string): number {
+		if (code === 'General') return 0;
+		let numFmts = child(root, 'numFmts');
+		if (!numFmts) {
+			numFmts = createLike(root, 'numFmts');
+			numFmts.setAttribute('count', '0');
+			// numFmts is the first child of styleSheet.
+			root.insertBefore(numFmts, root.firstElementChild);
+		}
+		const existing = children(numFmts, 'numFmt');
+		const same = existing.find((fmt) => fmt.getAttribute('formatCode') === code);
+		if (same) return numberAttr(same, 'numFmtId') ?? 0;
+		// Custom formats start at 164; lower ids are built in.
+		const id = Math.max(163, ...existing.map((fmt) => numberAttr(fmt, 'numFmtId') ?? 0)) + 1;
+		const fmt = createLike(numFmts, 'numFmt');
+		fmt.setAttribute('numFmtId', String(id));
+		fmt.setAttribute('formatCode', code);
+		this.append(numFmts, fmt, 'numFmt');
+		return id;
 	}
 
 	private append(container: Element, element: Element, name: string): number {
@@ -360,22 +537,180 @@ function requestRecalculation(workbook: Document): void {
 	calcPr.setAttribute('fullCalcOnLoad', '1');
 }
 
+const RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const WORKSHEET_TYPE = `${RELATIONSHIPS_NS}/worksheet`;
+const WORKSHEET_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
+
+/** Reads a part as a strict XML document, with its text for re-serializing. */
+async function readDoc(zip: JSZip, path: string): Promise<{ doc: Document; xml: string }> {
+	const xml = await readPart(zip, path);
+	if (!xml) throw new Error(`Cannot export: the workbook part ${path} is missing.`);
+	return { doc: parseStrict(xml, path), xml };
+}
+
+/**
+ * Makes the workbook's sheets exactly `names`, in that order: sheets not
+ * listed are removed (part, relationship, content type, and defined names
+ * scoped to them), and new names get an empty worksheet part.
+ */
+async function syncSheets(zip: JSZip, parts: WorkbookParts, names: readonly string[]): Promise<void> {
+	const workbook = parseStrict(parts.workbookXml, parts.workbookPath);
+	const relsPart = relsPath(parts.workbookPath);
+	const rels = await readDoc(zip, relsPart);
+	const types = await readDoc(zip, '[Content_Types].xml');
+	const relRoot = rels.doc.documentElement;
+	const sheetsEl = descendants(workbook, 'sheets')[0];
+	if (!sheetsEl) throw new Error('Cannot export: the workbook lists no sheets.');
+	const relId = (sheet: Element) =>
+		Array.from(sheet.attributes).find(
+			(attr) => attr.localName === 'id' && attr.namespaceURI === RELATIONSHIPS_NS
+		)?.value;
+	const sheetEls = children(sheetsEl, 'sheet');
+
+	// Removed sheets, last first so defined-name sheet indexes shift correctly.
+	for (let index = sheetEls.length - 1; index >= 0; index -= 1) {
+		const sheet = sheetEls[index] as Element;
+		if (names.includes(sheet.getAttribute('name') ?? '')) continue;
+		const id = relId(sheet);
+		const path = parts.sheets.find((part) => part.name === sheet.getAttribute('name'))?.path;
+		for (const rel of children(relRoot, 'Relationship')) if (rel.getAttribute('Id') === id) rel.remove();
+		if (path) {
+			zip.remove(path);
+			zip.remove(relsPath(path));
+			for (const override of descendants(types.doc, 'Override')) {
+				if (override.getAttribute('PartName') === `/${path}`) override.remove();
+			}
+		}
+		for (const name of descendants(workbook, 'definedName')) {
+			const local = numberAttr(name, 'localSheetId');
+			if (local === undefined) continue;
+			if (local === index) name.remove();
+			else if (local > index) name.setAttribute('localSheetId', String(local - 1));
+		}
+		sheet.remove();
+	}
+	for (const view of descendants(workbook, 'workbookView')) {
+		for (const attr of ['activeTab', 'firstSheet']) {
+			if ((numberAttr(view, attr) ?? 0) >= names.length) view.setAttribute(attr, '0');
+		}
+	}
+
+	// New sheets: an empty worksheet part each.
+	const folder = parts.workbookPath.slice(0, parts.workbookPath.lastIndexOf('/') + 1);
+	const existing = new Map(children(sheetsEl, 'sheet').map((sheet) => [sheet.getAttribute('name'), sheet]));
+	let sheetId = Math.max(0, ...children(sheetsEl, 'sheet').map((sheet) => numberAttr(sheet, 'sheetId') ?? 0));
+	for (const name of names) {
+		if (existing.has(name)) continue;
+		let n = 1;
+		while (zip.file(`${folder}worksheets/sheet${n}.xml`)) n += 1;
+		const path = `${folder}worksheets/sheet${n}.xml`;
+		zip.file(
+			path,
+			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="${SPREADSHEET_NS}" xmlns:r="${RELATIONSHIPS_NS}"><dimension ref="A1"/><sheetData/></worksheet>`
+		);
+		let r = 1;
+		const ids = new Set(children(relRoot, 'Relationship').map((rel) => rel.getAttribute('Id')));
+		while (ids.has(`rId${r}`)) r += 1;
+		const rel = createLike(relRoot, 'Relationship');
+		rel.setAttribute('Id', `rId${r}`);
+		rel.setAttribute('Type', WORKSHEET_TYPE);
+		rel.setAttribute('Target', `worksheets/sheet${n}.xml`);
+		relRoot.append(rel);
+		const override = createLike(types.doc.documentElement, 'Override');
+		override.setAttribute('PartName', `/${path}`);
+		override.setAttribute('ContentType', WORKSHEET_CONTENT_TYPE);
+		types.doc.documentElement.append(override);
+		const sheet = createLike(sheetsEl, 'sheet');
+		sheet.setAttribute('name', name);
+		sheetId += 1;
+		sheet.setAttribute('sheetId', String(sheetId));
+		sheet.setAttributeNS(RELATIONSHIPS_NS, 'r:id', `rId${r}`);
+		existing.set(name, sheet);
+	}
+	// Tab order follows `names`.
+	for (const name of names) sheetsEl.append(existing.get(name) as Element);
+
+	zip.file(parts.workbookPath, serialize(workbook, parts.workbookXml));
+	zip.file(relsPart, serialize(rels.doc, rels.xml));
+	zip.file('[Content_Types].xml', serialize(types.doc, types.xml));
+}
+
+/** Pixels at 100% zoom as a SpreadsheetML column width (characters of the default font). */
+function pixelsToColumnWidth(pixels: number): number {
+	return Number((pixels / 7).toFixed(4));
+}
+
+/** Sets column widths, splitting `<col>` ranges so only the given columns change. */
+function writeColumnWidths(root: Element, widths: Record<number, number>): void {
+	let cols = child(root, 'cols');
+	if (!cols) {
+		cols = createLike(root, 'cols');
+		// cols comes right before sheetData.
+		root.insertBefore(cols, child(root, 'sheetData') ?? null);
+	}
+	for (const [key, pixels] of Object.entries(widths)) {
+		const index = Number(key) + 1;
+		const existing = children(cols, 'col').find(
+			(col) => (numberAttr(col, 'min') ?? 0) <= index && index <= (numberAttr(col, 'max') ?? 0)
+		);
+		let target: Element;
+		if (existing) {
+			const min = numberAttr(existing, 'min') ?? index;
+			const max = numberAttr(existing, 'max') ?? index;
+			// Split the range around the column; the pieces keep its other settings.
+			for (const [from, to] of [
+				[min, index - 1],
+				[index + 1, max]
+			] as const) {
+				if (from > to) continue;
+				const piece = existing.cloneNode(true) as Element;
+				piece.setAttribute('min', String(from));
+				piece.setAttribute('max', String(to));
+				cols.insertBefore(piece, from < index ? existing : existing.nextSibling);
+			}
+			target = existing;
+		} else {
+			target = createLike(cols, 'col');
+			const next = children(cols, 'col').find((col) => (numberAttr(col, 'min') ?? 0) > index);
+			cols.insertBefore(target, next ?? null);
+		}
+		target.setAttribute('min', String(index));
+		target.setAttribute('max', String(index));
+		target.setAttribute('width', String(pixelsToColumnWidth(pixels)));
+		target.setAttribute('customWidth', '1');
+	}
+}
+
 /**
  * Writes sheet edits into the original .xlsx package and returns the new
- * bytes. Parts with no edits are kept as they were. Rejects when `original`
- * is not an .xlsx package (e.g. .xls or CSV bytes) or names an unknown sheet;
- * callers can fall back to a plain SheetJS export then.
+ * bytes. Parts with no edits are kept as they were. With `sheetNames`, the
+ * workbook's sheets become exactly those, in that order (sheets are added or
+ * removed). Rejects when `original` is not an .xlsx package (e.g. .xls or CSV
+ * bytes) or names an unknown sheet; callers can fall back to a plain SheetJS
+ * export then.
  */
 export async function patchWorkbookBytes(
 	original: ArrayBuffer | Uint8Array,
-	sheets: SheetPatch[]
+	sheets: SheetPatch[],
+	options: { sheetNames?: readonly string[] } = {}
 ): Promise<Uint8Array> {
 	const { default: JSZip } = await import('jszip');
 	const zip = await JSZip.loadAsync(original);
-	const parts = await readWorkbookParts(zip);
+	let parts = await readWorkbookParts(zip);
 	if (!parts) throw new Error('Cannot export: the source file is not an .xlsx workbook.');
-	const edits = sheets.filter((sheet) => sheet.cells.length > 0);
-	if (edits.length === 0) return new Uint8Array(original);
+	const names = options.sheetNames;
+	const sheetsChanged =
+		names !== undefined &&
+		(names.length !== parts.sheets.length || names.some((name, index) => parts?.sheets[index]?.name !== name));
+	const edits = sheets.filter(
+		(sheet) => sheet.cells.length > 0 || sheet.merges !== undefined || sheet.columnWidths !== undefined
+	);
+	if (edits.length === 0 && !sheetsChanged) return new Uint8Array(original);
+	if (sheetsChanged && names) {
+		if (names.length === 0) throw new Error('Cannot export a workbook without sheets.');
+		await syncSheets(zip, parts, names);
+		parts = (await readWorkbookParts(zip)) as WorkbookParts;
+	}
 
 	const stylesPath = parts.relOfType('/styles');
 	const stylesXml = await readPart(zip, stylesPath);
@@ -421,6 +756,8 @@ export async function patchWorkbookBytes(
 			extent.col = Math.max(extent.col, patch.col);
 		}
 		widenDimension(root, extent);
+		if (edit.merges) writeMerges(root, edit.merges);
+		if (edit.columnWidths) writeColumnWidths(root, edit.columnWidths);
 		zip.file(part.path, serialize(doc, xml));
 	}
 

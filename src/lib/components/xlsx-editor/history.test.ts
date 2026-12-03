@@ -80,4 +80,21 @@ describe('editor undo history', () => {
 		history = recordEdit(history, entry('text'));
 		expect(history.undo).toHaveLength(3);
 	});
+
+	it('records workbook-level changes without cell changes, and grouped steps keep the outer snapshots', () => {
+		let history = emptyHistory<string, string, number>();
+		const step = (before: number, after: number, group?: string) => ({
+			sheet: 'Sheet1',
+			changes: [],
+			selectionBefore: 'A1',
+			selectionAfter: 'A1',
+			group,
+			workbook: { before, after }
+		});
+		history = recordEdit(history, step(1, 2, 'resize'));
+		history = recordEdit(history, step(2, 3, 'resize'));
+		expect(history.undo).toHaveLength(1);
+		expect(history.undo[0]?.workbook).toEqual({ before: 1, after: 3 });
+		expect(undoEdit(history)?.entry.workbook?.before).toBe(1);
+	});
 });
