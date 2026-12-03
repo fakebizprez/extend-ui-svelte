@@ -3,7 +3,8 @@
 	Exported as XlsxEditor and under the upstream name XlsxEditorPreview.
 	Built on the XLSX engine: sheets load as A1-anchored grids (blank rows and
 	columns kept, so addresses match the file), formulas are kept and shown in
-	the formula bar, and export writes cells back at the same addresses.
+	the formula bar, and export writes the edited cells into the original
+	package (workbook-patch.ts), keeping the file's formatting.
 	Differences from upstream (keep in sync with the docs page,
 	src/routes/xlsx-editor/+page.svelte):
 	- Formulas show the file's saved value until they or an input is edited,
@@ -11,24 +12,52 @@
 	  argument rules, TRUE/FALSE, arithmetic over same-sheet A1 references)
 	  instead of through @extend-ai/react-xlsx. Other formulas (cross-sheet,
 	  other functions, comparisons) keep the saved value.
-	- Styling is limited to bold, horizontal alignment, and fill, kept as editor
-	  state; the community SheetJS writer drops styles on export.
+	- Export writes edits into the original file instead of through
+	  react-xlsx: only edited cells change (keeping their style index), and
+	  number formats, fonts, fills, borders, alignment, column widths, row
+	  heights, merges, frozen panes and sheet order/names are kept, because the
+	  community SheetJS writer drops styles. Formulas are saved with the value
+	  the grid shows, with fullCalcOnLoad set. Sources that are not .xlsx
+	  packages (e.g. .xls) are rewritten by SheetJS with values and formulas.
+	- Styling is limited to bold, horizontal alignment, and fill; export writes
+	  them as new cell formats cloned from each cell's own. The grid does not
+	  show the file's own formatting.
 	- Added props: data, showToolbar, rowHeight, height, overscan, onCellChange,
 	  onExport, plus an Export .xlsx button.
 	- The dark-mode control is a toolbar switch, not a workbook actions menu
 	  item; it only calls onIsDarkChange.
 	- Not ported: italic/underline/strikethrough, font family and size, text
 	  color, borders, number formats, merge cells, wrap text, vertical
-	  alignment, undo/redo, add/remove sheet, cell formatting from the file,
+	  alignment, add/remove sheet, cell formatting from the file,
 	  frozen panes, column resize, zoom, upload menu, and the read-only mode for
 	  files over 5 MB.
 	- Keyboard follows upstream react-xlsx: the grid is one Tab stop; arrows,
 	  Ctrl/Cmd+arrows, Home/End, PageUp/PageDown, Tab/Shift+Tab, and
-	  Enter/Shift+Enter move the active cell; typing or F2 edits; Delete or
-	  Backspace clears. In the cell editor Enter commits and stays, Escape
-	  cancels, and arrows commit and move. Not ported: range selection
-	  (Shift+arrows move instead of extending), undo/redo, copy/paste, and the
+	  Enter/Shift+Enter move the active cell; Shift with the arrows, Home/End
+	  and PageUp/PageDown extends the selection; typing or F2 edits; Delete or
+	  Backspace clears the selection. In the cell editor Enter commits and
+	  stays, Escape cancels, and arrows commit and move. Not ported: the
 	  column sort menu (upstream WorkbookTableHeaderMenu).
+	- Range selection follows upstream react-xlsx (selection.ts): dragging,
+	  Shift+click, row and column header clicks or drags, and the corner select
+	  one rectangle; the active cell follows the moving corner; bold,
+	  alignment and fill apply to the whole range. Ctrl/Cmd+A selects the
+	  sheet (a port addition). Not ported: several ranges at once
+	  (Ctrl/Cmd+click), auto-scroll while dragging, and the fill handle.
+	- Undo and Redo follow upstream react-xlsx (history.ts): toolbar buttons,
+	  Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y; each step holds the cells
+	  one edit changed (typing, clearing, styling) with the selection before
+	  and after, switches back to its sheet, and the last 100 are kept. One
+	  color-picker drag is one step. A new source clears the history.
+	- Copy and paste follow upstream react-xlsx (clipboard.ts): Ctrl/Cmd+C
+	  writes tab-separated text of the shown values, an HTML table, and a
+	  payload of the editor's own that keeps formulas; Ctrl/Cmd+V pastes that
+	  payload, or tab-separated text from other spreadsheet apps, at the
+	  active cell and selects the pasted range. Formulas paste as written
+	  (references do not shift) and styles are not copied, as upstream. Cut
+	  differs: upstream's context-menu Cut clears the cells at once and
+	  Ctrl/Cmd+X does nothing; here Ctrl/Cmd+X follows Excel, marking the
+	  cells and moving them on paste (Escape or another edit cancels).
 	- Exports: XlsxEditorSurface (a react-xlsx context surface) is not ported;
 	  XlsxEditor is self-contained. Sheet tabs reuse xlsx-viewer's
 	  WorkbookSheetTabs, as upstream does.
@@ -68,6 +97,41 @@
 		sheetsToXlsxBytes,
 		type EditableSheet
 	} from './workbook-export.js';
+	import { tick } from 'svelte';
+	import { patchWorkbookBytes, type CellPatch, type SheetPatch } from './workbook-patch.js';
+	import {
+		CLIPBOARD_MIME,
+		coercePastedText,
+		parseClipboardPayload,
+		parseClipboardText,
+		toClipboardHtml,
+		toClipboardText,
+		type ClipboardPayload,
+		type ClipboardValue
+	} from './clipboard.js';
+	import {
+		emptyHistory,
+		recordEdit,
+		redoEdit,
+		undoEdit,
+		type CellChange,
+		type EditHistory,
+		type HistoryEntry
+	} from './history.js';
+	import {
+		allSelection,
+		cellSelection,
+		columnsSelection,
+		extendSelection,
+		isSingleCell,
+		rangeCells,
+		rangeContains,
+		rangeToA1,
+		rowsSelection,
+		selectionRange,
+		type CellRange,
+		type GridSelection
+	} from './selection.js';
 
 	type EngineModule = typeof import('../../engines/xlsx/index.js');
 
@@ -123,8 +187,16 @@
 	let activeSheetIndex = $state(0);
 	// Raw state: parsed grids can be huge and need no deep reactivity. Mutations
 	// bump `revision` so the derived grid below recomputes.
-	let workbookCache = $state.raw<{ key: unknown; workbook: WorkBook } | null>(null);
+	let workbookCache = $state.raw<{ key: unknown; workbook: WorkBook; bytes: Uint8Array } | null>(
+		null
+	);
+	// Grids are replaced, never mutated, so `baseline` (the grids and formulas
+	// as loaded) can share rows with them; export diffs against it.
 	let grids = $state.raw<Record<string, CellValue[][]>>({});
+	let baseline = $state.raw<{
+		grids: Record<string, CellValue[][]>;
+		formulas: Record<string, Record<string, string>>;
+	}>({ grids: {}, formulas: {} });
 	let styles = $state.raw<Record<string, Record<string, XlsxCellStyle>>>({});
 	// Grids hold cell values; for a formula cell, the result saved in the file.
 	// Formulas live here (text without `=`, keyed by sheet then `row:col`), so
@@ -138,7 +210,24 @@
 	let exporting = $state(false);
 	let exportError = $state('');
 
-	let selected = $state<{ row: number; col: number } | null>(null);
+	// Anchor, moving focus, and active cell; see selection.ts.
+	let selection = $state.raw<GridSelection | null>(null);
+	const selected = $derived(selection?.active ?? null);
+	const selectedRange = $derived(selection ? selectionRange(selection) : null);
+	const multiCell = $derived(selectedRange !== null && !isSingleCell(selectedRange));
+	// Pointer drag in progress: which kind of selection it extends, and the
+	// row or column a header drag started from. Plain variables: not rendered.
+	let dragAxis: 'cell' | 'row' | 'column' | null = null;
+	let dragFrom = 0;
+	// Undo and redo steps (history.ts); cleared when the source changes.
+	let history = $state.raw<EditHistory<CellState, GridSelection | null>>(emptyHistory());
+	// Cells cut and not yet pasted, shown with a dashed outline. Like Excel,
+	// they clear when the cut is pasted; any other edit or Escape cancels it.
+	let cutSource = $state.raw<{ sheet: string; range: CellRange; id: string } | null>(null);
+	// The last copy or cut, so pasting its text keeps formulas when the
+	// browser drops the editor's own clipboard type. Not rendered.
+	let lastCopy: { text: string; payload: ClipboardPayload } | null = null;
+	let copyCount = 0;
 	let editing = $state(false);
 	let draft = $state('');
 	let draftInitial = '';
@@ -280,14 +369,290 @@
 		return text;
 	}
 
-	function setRaw(row: number, col: number, value: CellValue): void {
-		const grid = grids[activeSheetName] ?? [];
-		while (grid.length <= row) grid.push([]);
-		const gridRow = grid[row] as CellValue[];
-		while (gridRow.length <= col) gridRow.push(null);
-		gridRow[col] = value;
-		grids = { ...grids, [activeSheetName]: grid };
+	/** Everything the editor keeps for one cell. */
+	interface CellState {
+		/** The value; for a formula cell, the result saved in the file (null once retyped). */
+		value: CellValue;
+		formula?: string;
+		/** Edited since load: formulas keep the file's saved value until they or an input are. */
+		edited: boolean;
+		style?: XlsxCellStyle;
+	}
+
+	interface CellWrite {
+		/** The sheet of the cell, when it is not the edit's own (a cut from another sheet). */
+		sheet?: string;
+		row: number;
+		col: number;
+		state: CellState;
+	}
+
+	function readCell(sheet: string, row: number, col: number): CellState {
+		const key = styleKey(row, col);
+		return {
+			value: grids[sheet]?.[row]?.[col] ?? null,
+			formula: formulas[sheet]?.[key],
+			edited: edited[sheet]?.has(key) ?? false,
+			style: styles[sheet]?.[key]
+		};
+	}
+
+	function hasStyle(style: XlsxCellStyle | undefined): style is XlsxCellStyle {
+		return style !== undefined && Object.values(style).some((value) => value !== undefined);
+	}
+
+	function sameStyle(a: XlsxCellStyle | undefined, b: XlsxCellStyle | undefined): boolean {
+		return (
+			(a?.bold ?? false) === (b?.bold ?? false) && a?.align === b?.align && a?.fill === b?.fill
+		);
+	}
+
+	function sameContent(a: CellState, b: CellState): boolean {
+		return a.formula === b.formula && sameValue(a.value, b.value);
+	}
+
+	function sameState(a: CellState, b: CellState): boolean {
+		return sameContent(a, b) && a.edited === b.edited && sameStyle(a.style, b.style);
+	}
+
+	/**
+	 * Writes cell states in one pass. Rows and per-sheet maps are copied, never
+	 * mutated, so `baseline` keeps the values as loaded.
+	 */
+	function writeCells(sheet: string, writes: readonly CellWrite[]): void {
+		if (writes.length === 0) return;
+		const grid = [...(grids[sheet] ?? [])];
+		const copiedRows = new Set<number>();
+		const sheetFormulas = { ...(formulas[sheet] ?? {}) };
+		const sheetStyles = { ...(styles[sheet] ?? {}) };
+		const sheetEdited = new Set(edited[sheet]);
+		for (const { row, col, state } of writes) {
+			while (grid.length <= row) grid.push([]);
+			if (!copiedRows.has(row)) {
+				grid[row] = [...(grid[row] ?? [])];
+				copiedRows.add(row);
+			}
+			const cells = grid[row] as CellValue[];
+			while (cells.length <= col) cells.push(null);
+			cells[col] = state.value;
+			const key = styleKey(row, col);
+			if (state.formula !== undefined) sheetFormulas[key] = state.formula;
+			else delete sheetFormulas[key];
+			if (hasStyle(state.style)) sheetStyles[key] = state.style;
+			else delete sheetStyles[key];
+			if (state.edited) sheetEdited.add(key);
+			else sheetEdited.delete(key);
+		}
+		grids = { ...grids, [sheet]: grid };
+		formulas = { ...formulas, [sheet]: sheetFormulas };
+		styles = { ...styles, [sheet]: sheetStyles };
+		edited = { ...edited, [sheet]: sheetEdited };
 		touch();
+	}
+
+	/** Reports a content change the way commits always have: formulas as `=text`. */
+	function notifyCell(sheet: string, row: number, col: number, state: CellState): void {
+		onCellChange?.({
+			sheet,
+			row,
+			col,
+			value: state.formula !== undefined ? `=${state.formula}` : state.value
+		});
+	}
+
+	interface EditOptions {
+		/** The selection once the edit is done; the current one by default. */
+		selectionAfter?: GridSelection | null;
+		/** Consecutive edits of one group undo as one step. */
+		group?: string;
+	}
+
+	/**
+	 * Writes the cells that change, records them as one undo step, and reports
+	 * those whose content changed. Every edit goes through here.
+	 */
+	function applyWrites(sheet: string, writes: readonly CellWrite[], options: EditOptions = {}): void {
+		const changes: CellChange<CellState>[] = [];
+		for (const write of writes) {
+			const cellSheet = write.sheet ?? sheet;
+			const before = readCell(cellSheet, write.row, write.col);
+			if (!sameState(before, write.state)) {
+				changes.push({ sheet: cellSheet, row: write.row, col: write.col, before, after: write.state });
+			}
+		}
+		const selectionBefore = selection;
+		const selectionAfter = options.selectionAfter === undefined ? selection : options.selectionAfter;
+		writeChanges(changes, 'after');
+		selection = selectionAfter;
+		// Any edit cancels a pending cut, as in Excel; a paste of it has used it.
+		cutSource = null;
+		history = recordEdit(history, {
+			sheet,
+			changes,
+			selectionBefore,
+			selectionAfter,
+			group: options.group
+		});
+	}
+
+	/** Writes one side of some changes, sheet by sheet, and reports content changes. */
+	function writeChanges(changes: readonly CellChange<CellState>[], side: 'before' | 'after'): void {
+		for (const sheet of new Set(changes.map((change) => change.sheet))) {
+			writeCells(
+				sheet,
+				changes
+					.filter((change) => change.sheet === sheet)
+					.map((change) => ({ row: change.row, col: change.col, state: change[side] }))
+			);
+		}
+		for (const change of changes) {
+			if (!sameContent(change.before, change.after)) {
+				notifyCell(change.sheet, change.row, change.col, change[side]);
+			}
+		}
+	}
+
+	/** Puts back the cells of an undo or redo step, its sheet, and its selection. */
+	function replayEntry(entry: HistoryEntry<CellState, GridSelection | null>, direction: 'undo' | 'redo'): void {
+		if (editing) cancelEdit();
+		const sheetIndex = sheetNames.indexOf(entry.sheet);
+		if (sheetIndex >= 0) activeSheetIndex = sheetIndex;
+		writeChanges(entry.changes, direction === 'undo' ? 'before' : 'after');
+		selection = direction === 'undo' ? entry.selectionBefore : entry.selectionAfter;
+		cutSource = null;
+		// The grid re-renders when the sheet changes; scroll once it has.
+		void tick().then(() => {
+			if (selected) scrollToCell(selected);
+		});
+	}
+
+	function toClipboardValue(value: CellValue | undefined): ClipboardValue {
+		if (value instanceof XlsxCellError) return { error: value.code };
+		return value ?? null;
+	}
+
+	function fromClipboardValue(value: ClipboardValue): CellValue {
+		return value !== null && typeof value === 'object' ? new XlsxCellError(value.error) : value;
+	}
+
+	/**
+	 * Copy and cut, as upstream's onCopy: tab-separated text of the values the
+	 * grid shows, an HTML table, and a payload of its own that keeps formulas.
+	 * Cut only marks the cells; they clear when the cut is pasted.
+	 */
+	function handleCopy(event: ClipboardEvent, cut: boolean): void {
+		if (editing || status !== 'ready' || !selectedRange || !event.clipboardData) return;
+		event.preventDefault();
+		const range = selectedRange;
+		const sheet = activeSheetName;
+		const rows: string[][] = [];
+		const cells: ClipboardPayload['cells'] = [];
+		for (let row = range.start.row; row <= range.end.row; row += 1) {
+			const texts: string[] = [];
+			for (let col = range.start.col; col <= range.end.col; col += 1) {
+				const value = activeEvaluator(row, col);
+				const formula = formulas[sheet]?.[styleKey(row, col)];
+				texts.push(valueText(value ?? null));
+				cells.push({
+					rowOffset: row - range.start.row,
+					colOffset: col - range.start.col,
+					value: toClipboardValue(value),
+					...(formula !== undefined ? { formula } : {})
+				});
+			}
+			rows.push(texts);
+		}
+		copyCount += 1;
+		const payload: ClipboardPayload = {
+			id: `${uid}-${copyCount}`,
+			rows: rows.length,
+			cols: range.end.col - range.start.col + 1,
+			cells
+		};
+		const text = toClipboardText(rows);
+		event.clipboardData.setData('text/plain', text);
+		event.clipboardData.setData('text/html', toClipboardHtml(rows));
+		event.clipboardData.setData(CLIPBOARD_MIME, JSON.stringify(payload));
+		lastCopy = { text, payload };
+		cutSource = cut ? { sheet, range, id: payload.id } : null;
+	}
+
+	/**
+	 * Paste at the active cell, as upstream's pasteFromClipboard: the editor's
+	 * own payload keeps formulas; other text (from Excel, Sheets, or a text
+	 * editor) is read as tab-separated rows. The pasted range is selected, and
+	 * a pasted cut clears its cells outside the destination. One undo step.
+	 */
+	function handlePaste(event: ClipboardEvent): void {
+		if (editing || status !== 'ready' || !event.clipboardData) return;
+		const text = event.clipboardData.getData('text/plain');
+		let payload = parseClipboardPayload(event.clipboardData.getData(CLIPBOARD_MIME));
+		if (!payload && lastCopy && text === lastCopy.text) payload = lastCopy.payload;
+		const contents: { rowOffset: number; colOffset: number; value: CellValue; formula?: string }[] = [];
+		let rows: number;
+		let cols: number;
+		if (payload) {
+			for (const cell of payload.cells) {
+				contents.push({ ...cell, value: fromClipboardValue(cell.value) });
+			}
+			rows = payload.rows;
+			cols = payload.cols;
+		} else {
+			const fields = parseClipboardText(text);
+			fields.forEach((line, rowOffset) =>
+				line.forEach((field, colOffset) => contents.push({ rowOffset, colOffset, ...coercePastedText(field) }))
+			);
+			rows = fields.length;
+			cols = Math.max(0, ...fields.map((line) => line.length));
+		}
+		if (contents.length === 0 || rows === 0 || cols === 0) return;
+		event.preventDefault();
+		const sheet = activeSheetName;
+		const target = selected ?? { row: 0, col: 0 };
+		const writes: CellWrite[] = [];
+		const covered = new Set<string>();
+		for (const { rowOffset, colOffset, value, formula } of contents) {
+			const row = target.row + rowOffset;
+			const col = target.col + colOffset;
+			covered.add(styleKey(row, col));
+			writes.push({ row, col, state: { ...readCell(sheet, row, col), value, formula, edited: true } });
+		}
+		const cut = cutSource;
+		if (cut && payload && cut.id === payload.id) {
+			for (const { row, col } of rangeCells(cut.range)) {
+				if (cut.sheet === sheet && covered.has(styleKey(row, col))) continue;
+				const before = readCell(cut.sheet, row, col);
+				if (before.value === null && before.formula === undefined) continue;
+				const cleared = { ...before, value: null, formula: undefined, edited: true };
+				writes.push({ sheet: cut.sheet, row, col, state: cleared });
+			}
+		}
+		const end = { row: target.row + rows - 1, col: target.col + cols - 1 };
+		applyWrites(sheet, writes, { selectionAfter: { anchor: target, focus: end, active: target } });
+		scrollToCell(target);
+	}
+
+	/** Absolute position of a range over the rows, for its outline. */
+	function rangeBoxStyle(range: CellRange): string {
+		const top = range.start.row * rowHeight;
+		const left = ROWNUM_WIDTH + range.start.col * COLUMN_WIDTH;
+		const width = (range.end.col - range.start.col + 1) * COLUMN_WIDTH;
+		const boxHeight = (range.end.row - range.start.row + 1) * rowHeight;
+		return `top: ${top}px; left: ${left}px; width: ${width}px; height: ${boxHeight}px;`;
+	}
+
+	function undo(): void {
+		const step = undoEdit(history);
+		if (!step) return;
+		history = step.history;
+		replayEntry(step.entry, 'undo');
+	}
+
+	function redo(): void {
+		const step = redoEdit(history);
+		if (!step) return;
+		history = step.history;
+		replayEntry(step.entry, 'redo');
 	}
 
 	/**
@@ -298,27 +663,94 @@
 	function commitText(row: number, col: number, text: string, initial: string): void {
 		if (text === initial) return;
 		const sheet = activeSheetName;
-		const key = styleKey(row, col);
-		const sheetFormulas = { ...(formulas[sheet] ?? {}) };
-		let value: CellValue;
-		if (text.trim().startsWith('=')) {
-			value = text.trim();
-			sheetFormulas[key] = value.slice(1);
-			setRaw(row, col, null);
-		} else {
-			value = coerceDraft(text);
-			delete sheetFormulas[key];
-			setRaw(row, col, value);
+		const trimmed = text.trim();
+		const content = trimmed.startsWith('=')
+			? { value: null, formula: trimmed.slice(1) }
+			: { value: coerceDraft(text), formula: undefined };
+		applyWrites(sheet, [{ row, col, state: { ...readCell(sheet, row, col), ...content, edited: true } }]);
+	}
+
+	/** Clears the values and formulas of a range, keeping styles, as upstream's clearSelectedCells does. */
+	function clearRange(range: CellRange): void {
+		const sheet = activeSheetName;
+		const writes: CellWrite[] = [];
+		for (const { row, col } of rangeCells(range)) {
+			const before = readCell(sheet, row, col);
+			if (before.value === null && before.formula === undefined) continue;
+			writes.push({ row, col, state: { ...before, value: null, formula: undefined, edited: true } });
 		}
-		formulas = { ...formulas, [sheet]: sheetFormulas };
-		edited = { ...edited, [sheet]: new Set(edited[sheet]).add(key) };
-		touch();
-		onCellChange?.({ sheet, row, col, value });
+		applyWrites(sheet, writes);
 	}
 
 	function selectCell(row: number, col: number): void {
 		if (editing) commitEdit();
-		selected = { row, col };
+		selection = cellSelection({ row, col });
+	}
+
+	/** Shift+click, or a drag from the cell where the pointer went down. */
+	function extendToCell(row: number, col: number): void {
+		if (editing) commitEdit();
+		selection = extendSelection(selection ?? cellSelection({ row, col }), { row, col });
+	}
+
+	function lastRowIndex(): number {
+		return Math.max(0, activeGrid.length - 1);
+	}
+
+	function lastColIndex(): number {
+		return Math.max(0, columnCount - 1);
+	}
+
+	function selectAll(): void {
+		if (editing) commitEdit();
+		selection = allSelection(lastRowIndex(), lastColIndex());
+	}
+
+	function handleCellPointerDown(event: PointerEvent, row: number, col: number): void {
+		if (event.button > 0 || event.target !== event.currentTarget) return;
+		if (event.shiftKey && selection) extendToCell(row, col);
+		else selectCell(row, col);
+		dragAxis = 'cell';
+		focusGrid();
+	}
+
+	function handleCellPointerEnter(event: PointerEvent, row: number, col: number): void {
+		if (!dragAxis || !selection) return;
+		// The button was released outside the window: the drag is over.
+		if ((event.buttons & 1) === 0) {
+			dragAxis = null;
+			return;
+		}
+		if (dragAxis === 'row') selection = rowsSelection(dragFrom, row, lastColIndex());
+		else if (dragAxis === 'column') selection = columnsSelection(dragFrom, col, lastRowIndex());
+		else selection = extendSelection(selection, { row, col });
+	}
+
+	/** Row and column headers select whole rows and columns, like upstream's header selection. */
+	function handleHeaderPointerDown(event: PointerEvent, axis: 'row' | 'column', index: number): void {
+		if (event.button > 0 || status !== 'ready') return;
+		event.preventDefault();
+		if (editing) commitEdit();
+		if (axis === 'row') {
+			const from = event.shiftKey && selection ? selection.anchor.row : index;
+			selection = rowsSelection(from, index, lastColIndex());
+			dragFrom = from;
+		} else {
+			const from = event.shiftKey && selection ? selection.anchor.col : index;
+			selection = columnsSelection(from, index, lastRowIndex());
+			dragFrom = from;
+		}
+		dragAxis = axis;
+		focusGrid();
+	}
+
+	function handleHeaderPointerEnter(event: PointerEvent, axis: 'row' | 'column', index: number): void {
+		if (dragAxis !== axis) return;
+		handleCellPointerEnter(event, axis === 'row' ? index : 0, axis === 'column' ? index : 0);
+	}
+
+	function endDrag(): void {
+		dragAxis = null;
 	}
 
 	/** Edits the active cell; `initial` replaces its text (typing to edit). */
@@ -337,16 +769,19 @@
 		gridEl?.focus({ preventScroll: true });
 	}
 
-	function moveTo(next: GridPosition): void {
-		selected = next;
-		if (scrollEl) {
-			scrollCellIntoView(scrollEl, next, {
-				rowHeight,
-				height,
-				rowHeaderWidth: ROWNUM_WIDTH,
-				columnWidth: COLUMN_WIDTH
-			});
-		}
+	function scrollToCell(cell: GridPosition): void {
+		if (!scrollEl) return;
+		scrollCellIntoView(scrollEl, cell, {
+			rowHeight,
+			height,
+			rowHeaderWidth: ROWNUM_WIDTH,
+			columnWidth: COLUMN_WIDTH
+		});
+	}
+
+	function moveTo(next: GridPosition, extend = false): void {
+		selection = extend && selection ? extendSelection(selection, next) : cellSelection(next);
+		scrollToCell(next);
 	}
 
 	function gridBounds() {
@@ -359,34 +794,66 @@
 		};
 	}
 
-	/** Upstream react-xlsx grid keys: navigate, type to edit, F2, Delete/Backspace. */
+	// Keys that extend the selection with Shift, as upstream's moveSelection(..., event.shiftKey).
+	const EXTENDING_KEYS = new Set([
+		'ArrowDown',
+		'ArrowUp',
+		'ArrowLeft',
+		'ArrowRight',
+		'Home',
+		'End',
+		'PageDown',
+		'PageUp'
+	]);
+
+	/** Upstream react-xlsx grid keys: navigate, Shift to extend, type to edit, F2, Delete/Backspace. */
 	function handleGridKeydown(event: KeyboardEvent): void {
 		if (event.target !== gridEl || editing || status !== 'ready') return;
 		if (activeGrid.length === 0 || columnCount === 0) return;
+		const command = (event.ctrlKey || event.metaKey) && !event.altKey;
+		const commandKey = command ? event.key.toLowerCase() : '';
+		if (commandKey === 'a') {
+			event.preventDefault();
+			selectAll();
+			return;
+		}
+		// Upstream's shortcuts: Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y redo.
+		if (commandKey === 'z' || commandKey === 'y') {
+			event.preventDefault();
+			if (commandKey === 'z' && !event.shiftKey) undo();
+			else redo();
+			return;
+		}
+		if (event.key === 'Escape' && cutSource) {
+			event.preventDefault();
+			cutSource = null;
+			return;
+		}
 		// With no active cell, keys act from A1, as upstream does.
 		const current = selected ?? { row: 0, col: 0 };
 		if (isPrintableKey(event)) {
 			event.preventDefault();
-			selected = current;
+			selection = cellSelection(current);
 			startEdit(event.key);
 			return;
 		}
 		if (event.key === 'F2') {
 			event.preventDefault();
-			selected = current;
+			selection = cellSelection(current);
 			startEdit();
 			return;
 		}
 		if (event.key === 'Delete' || event.key === 'Backspace') {
 			event.preventDefault();
-			selected = current;
-			commitText(current.row, current.col, '', cellText(current.row, current.col));
+			selection ??= cellSelection(current);
+			clearRange(selectionRange(selection));
 			return;
 		}
-		const next = navigateGrid(event, current, gridBounds());
+		const extend = event.shiftKey && EXTENDING_KEYS.has(event.key) && selection !== null;
+		const next = navigateGrid(event, extend && selection ? selection.focus : current, gridBounds());
 		if (!next) return;
 		event.preventDefault();
-		moveTo(next);
+		moveTo(next, extend);
 	}
 
 	/** Keys inside the cell editor, as upstream: Enter commits, Escape cancels, arrows commit and move. */
@@ -437,22 +904,41 @@
 		input.setSelectionRange(input.value.length, input.value.length);
 	}
 
+	/** Moves the range outline into the scrolling rows so it scrolls with them. */
+	function mountInRows(outline: HTMLElement): void {
+		scrollEl?.querySelector('[data-testid="virtual-spacer"]')?.appendChild(outline);
+	}
+
 	function commitFormulaBar(value: string): void {
 		if (!selected) return;
 		commitText(selected.row, selected.col, value, cellText(selected.row, selected.col));
 	}
 
-	function updateSelectedStyle(mutator: (style: XlsxCellStyle) => XlsxCellStyle): void {
-		if (!selected) return;
-		const key = styleKey(selected.row, selected.col);
-		const sheetStyles = styles[activeSheetName] ?? {};
-		const updated = mutator({ ...(sheetStyles[key] ?? {}) });
-		styles = { ...styles, [activeSheetName]: { ...sheetStyles, [key]: updated } };
-		touch();
+	/** Restyles every cell of the selection, as upstream's setRangeStyle does. */
+	function updateSelectedStyle(
+		mutator: (style: XlsxCellStyle) => XlsxCellStyle,
+		group?: string
+	): void {
+		if (!selectedRange) return;
+		const sheet = activeSheetName;
+		applyWrites(
+			sheet,
+			rangeCells(selectedRange).map(({ row, col }) => {
+				const before = readCell(sheet, row, col);
+				return { row, col, state: { ...before, style: mutator({ ...(before.style ?? {}) }) } };
+			}),
+			{ group }
+		);
 	}
 
+	// The color picker fires input while it is dragged and change when it
+	// closes; the inputs in between undo as one step.
+	let fillGesture = 0;
+
+	/** Bold follows the active cell: bolds the range unless that cell is already bold. */
 	function toggleBold(): void {
-		updateSelectedStyle((style) => ({ ...style, bold: !style.bold }));
+		const bold = !selectedStyle.bold;
+		updateSelectedStyle((style) => ({ ...style, bold }));
 	}
 
 	function setAlign(align: XlsxCellAlign): void {
@@ -460,7 +946,8 @@
 	}
 
 	function setFill(fill: string): void {
-		updateSelectedStyle((style) => ({ ...style, fill }));
+		const range = selectedRange ? rangeToA1(selectedRange) : '';
+		updateSelectedStyle((style) => ({ ...style, fill }), `fill:${fillGesture}:${activeSheetName}!${range}`);
 	}
 
 	function clearFill(): void {
@@ -474,7 +961,83 @@
 	function selectSheet(index: number): void {
 		if (editing) commitEdit();
 		activeSheetIndex = index;
-		selected = null;
+		selection = null;
+	}
+
+	function sameValue(a: CellValue, b: CellValue): boolean {
+		if (a instanceof XlsxCellError || b instanceof XlsxCellError) {
+			return a instanceof XlsxCellError && b instanceof XlsxCellError && a.code === b.code;
+		}
+		return Object.is(a, b);
+	}
+
+	/**
+	 * The cells of a sheet that differ from the file: edited values and
+	 * formulas, formulas whose result changed, and toolbar styles.
+	 */
+	function sheetPatch(name: string): SheetPatch {
+		const evaluate = evaluatorFor(name);
+		const grid = grids[name] ?? [];
+		const sheetFormulas = formulas[name] ?? {};
+		const loadedGrid = baseline.grids[name] ?? [];
+		const loadedFormulas = baseline.formulas[name] ?? {};
+		const sheetStyles = styles[name] ?? {};
+		const keys = new Set([
+			...(edited[name] ?? []),
+			...Object.keys(sheetFormulas),
+			...Object.keys(loadedFormulas),
+			...Object.keys(sheetStyles)
+		]);
+		const cells: CellPatch[] = [];
+		for (const key of keys) {
+			const [row, col] = key.split(':').map(Number) as [number, number];
+			const formula = sheetFormulas[key];
+			// Formula cells are saved with the value the grid shows.
+			const value = formula !== undefined ? evaluate(row, col) : (grid[row]?.[col] ?? null);
+			const changed =
+				formula !== loadedFormulas[key] || !sameValue(value, loadedGrid[row]?.[col] ?? null);
+			const style = sheetStyles[key];
+			const styled = style !== undefined && Object.keys(style).length > 0;
+			if (!changed && !styled) continue;
+			cells.push({
+				row,
+				col,
+				content: changed ? { value, formula } : undefined,
+				style: styled ? style : undefined
+			});
+		}
+		return { name, cells, formulas: sheetFormulas };
+	}
+
+	/** Every sheet in full, for the SheetJS writer (sources that are not .xlsx packages). */
+	function editableSheets(): EditableSheet[] {
+		return sheetNames.map((name) => {
+			const evaluate = evaluatorFor(name);
+			const sheetFormulas = formulas[name] ?? {};
+			const grid = (grids[name] ?? []).map((row) => [...row]);
+			for (const key of Object.keys(sheetFormulas)) {
+				const [row, col] = key.split(':').map(Number) as [number, number];
+				(grid[row] ??= [])[col] = evaluate(row, col);
+			}
+			return { name, grid, formulas: sheetFormulas };
+		});
+	}
+
+	/**
+	 * Writes the edits into the original package so the file keeps its
+	 * formatting; SheetJS rewrites the workbook (values and formulas only)
+	 * when the source is not an .xlsx package, e.g. .xls or .ods.
+	 */
+	async function exportBytes(): Promise<Uint8Array> {
+		const source = workbookCache?.bytes;
+		if (source) {
+			try {
+				return await patchWorkbookBytes(source, sheetNames.map(sheetPatch));
+			} catch {
+				// Fall through to the SheetJS writer.
+			}
+		}
+		return sheetsToXlsxBytes(editableSheets());
 	}
 
 	async function handleExport(): Promise<void> {
@@ -482,18 +1045,7 @@
 		exporting = true;
 		exportError = '';
 		try {
-			const sheets: EditableSheet[] = sheetNames.map((name) => {
-				// Formula cells are saved with the value the grid shows.
-				const evaluate = evaluatorFor(name);
-				const sheetFormulas = formulas[name] ?? {};
-				const grid = (grids[name] ?? []).map((row) => [...row]);
-				for (const key of Object.keys(sheetFormulas)) {
-					const [row, col] = key.split(':').map(Number) as [number, number];
-					(grid[row] ??= [])[col] = evaluate(row, col);
-				}
-				return { name, grid, formulas: sheetFormulas };
-			});
-			const bytes = await sheetsToXlsxBytes(sheets);
+			const bytes = await exportBytes();
 			downloadXlsxBytes(bytes, exportFileName);
 			onExport?.(bytes, exportFileName);
 		} catch (failure) {
@@ -512,10 +1064,13 @@
 		sheetNames = [];
 		activeSheetIndex = 0;
 		grids = {};
+		baseline = { grids: {}, formulas: {} };
 		formulas = {};
 		edited = {};
 		styles = {};
-		selected = null;
+		history = emptyHistory();
+		cutSource = null;
+		selection = null;
 		editing = false;
 		errorMessage = '';
 		if (sourceKey === null || sourceKey === undefined) {
@@ -530,20 +1085,24 @@
 			try {
 				const engine: EngineModule = await import('../../engines/xlsx/index.js');
 				if (cancelled) return;
-				let workbook = workbookCache?.key === sourceKey ? workbookCache.workbook : null;
-				if (!workbook) {
-					workbook =
+				let cached = workbookCache?.key === sourceKey ? workbookCache : null;
+				if (!cached) {
+					// Keep the bytes: export writes the edits into this package.
+					const bytes =
 						data !== undefined && data !== null
-							? await engine.loadWorkbookFromBytes(data)
-							: await engine.loadWorkbookFromUrl(src as string);
+							? new Uint8Array(data)
+							: await engine.fetchWorkbookBytes(src as string);
 					if (cancelled) return;
-					workbookCache = { key: sourceKey, workbook };
+					const workbook = await engine.loadWorkbookFromBytes(bytes);
+					if (cancelled) return;
+					cached = { key: sourceKey, workbook, bytes };
+					workbookCache = cached;
 				}
-				const names = engine.listSheetNames(workbook);
+				const names = engine.listSheetNames(cached.workbook);
 				if (cancelled) return;
 				sheetNames = names;
 				activeSheetIndex = 0;
-				selected = null;
+				selection = null;
 				editing = false;
 				status = 'ready';
 			} catch (failure) {
@@ -583,6 +1142,7 @@
 				if (cancelled) return;
 				formulas = nextFormulas;
 				grids = next;
+				baseline = { grids: next, formulas: nextFormulas };
 				touch();
 			} catch (failure) {
 				if (cancelled) return;
@@ -599,6 +1159,9 @@
 		};
 	});
 </script>
+
+<!-- A drag ends wherever the button is released. -->
+<svelte:window onpointerup={endDrag} onpointercancel={endDrag} />
 
 <div
 	class={['xlsx-editor', isDark ? 'dark' : '', classProp, className].filter(Boolean).join(' ')}
@@ -636,6 +1199,27 @@
 		{/if}
 		{#if status === 'ready'}
 			<div class="xlsx-editbar">
+				<!-- Upstream puts Undo and Redo first in the formatting toolbar. -->
+				<div class="xlsx-styles" role="group" aria-label="Edit history">
+					<button
+						type="button"
+						aria-label="Undo"
+						title="Undo (Ctrl/Cmd+Z)"
+						disabled={history.undo.length === 0}
+						onclick={undo}
+					>
+						↶
+					</button>
+					<button
+						type="button"
+						aria-label="Redo"
+						title="Redo (Ctrl/Cmd+Shift+Z)"
+						disabled={history.redo.length === 0}
+						onclick={redo}
+					>
+						↷
+					</button>
+				</div>
 				<span class="xlsx-address" data-testid="active-cell-address">{selectedAddress}</span>
 				<input
 					class="xlsx-formula"
@@ -694,6 +1278,7 @@
 						value={selectedStyle.fill ?? '#ffffff'}
 						disabled={!selected}
 						oninput={(event) => setFill(event.currentTarget.value)}
+						onchange={() => (fillGesture += 1)}
 					/>
 					<button
 						type="button"
@@ -730,15 +1315,43 @@
 				role="grid"
 				tabindex="0"
 				aria-label={activeSheetName}
+				aria-multiselectable="true"
 				aria-activedescendant={selected ? cellId(selected.row, selected.col) : undefined}
 				style={`min-width: ${gridMinWidth}px;`}
 				bind:this={gridEl}
 				onkeydown={handleGridKeydown}
+				oncopy={(event) => handleCopy(event, false)}
+				oncut={(event) => handleCopy(event, true)}
+				onpaste={handlePaste}
 			>
+				<!-- Header pointer selection mirrors the keyboard: Ctrl/Cmd+A and Shift+arrows. -->
 				<div role="row" class="xlsx-header-row" style={`grid-template-columns: ${gridTemplate};`}>
-					<div role="columnheader" class="xlsx-rownum" aria-label="Row numbers"></div>
-					{#each columnLetters as letter (letter)}
-						<div role="columnheader" class="xlsx-header-cell">{letter}</div>
+					<!-- svelte-ignore a11y_interactive_supports_focus -->
+					<div
+						role="columnheader"
+						class="xlsx-rownum xlsx-corner"
+						aria-label="Row numbers"
+						title="Select all"
+						onpointerdown={(event) => {
+							if (event.button > 0) return;
+							event.preventDefault();
+							selectAll();
+							focusGrid();
+						}}
+					></div>
+					{#each columnLetters as letter, col (letter)}
+						<!-- svelte-ignore a11y_interactive_supports_focus -->
+						<div
+							role="columnheader"
+							class="xlsx-header-cell"
+							class:in-range={selectedRange !== null &&
+								col >= selectedRange.start.col &&
+								col <= selectedRange.end.col}
+							onpointerdown={(event) => handleHeaderPointerDown(event, 'column', col)}
+							onpointerenter={(event) => handleHeaderPointerEnter(event, 'column', col)}
+						>
+							{letter}
+						</div>
 					{/each}
 				</div>
 				{#key activeSheetName}
@@ -750,10 +1363,23 @@
 								data-row-index={index}
 								style={`grid-template-columns: ${gridTemplate}; height: 100%;`}
 							>
-								<div role="rowheader" class="xlsx-rownum">{index + 1}</div>
+								<!-- svelte-ignore a11y_interactive_supports_focus -->
+								<div
+									role="rowheader"
+									class="xlsx-rownum"
+									class:in-range={selectedRange !== null &&
+										index >= selectedRange.start.row &&
+										index <= selectedRange.end.row}
+									onpointerdown={(event) => handleHeaderPointerDown(event, 'row', index)}
+									onpointerenter={(event) => handleHeaderPointerEnter(event, 'row', index)}
+								>
+									{index + 1}
+								</div>
 								{#each columnLetters as _letter, col (col)}
 									{@const isSelected =
 										selected !== null && selected.row === index && selected.col === col}
+									{@const inRange =
+										selectedRange !== null && rangeContains(selectedRange, index, col)}
 									{@const isEditing = isSelected && editing}
 									<!-- Keyboard use goes through the grid, the single Tab stop, which
 										points at the active cell with aria-activedescendant. -->
@@ -763,15 +1389,19 @@
 										id={cellId(index, col)}
 										class="xlsx-cell"
 										class:selected={isSelected}
+										class:in-range={inRange && multiCell && !isSelected}
 										data-testid="editor-cell"
 										data-row={index}
 										data-col={col}
-										aria-selected={isSelected}
+										aria-selected={inRange}
 										style={cellStyleAttr(styleAt(index, col))}
+										onpointerdown={(event) => handleCellPointerDown(event, index, col)}
+										onpointerenter={(event) => handleCellPointerEnter(event, index, col)}
 										onclick={(event) => {
 											// Ignore events bubbling up from the edit input.
 											if (event.target !== event.currentTarget) return;
-											selectCell(index, col);
+											if (event.shiftKey && selection) extendToCell(index, col);
+											else selectCell(index, col);
 											focusGrid();
 										}}
 										ondblclick={(event) => {
@@ -788,6 +1418,26 @@
 							</div>
 						{/snippet}
 					</VirtualList>
+					{#if selectedRange && multiCell}
+						<div
+							class="xlsx-selection-outline"
+							data-testid="selection-outline"
+							data-range={rangeToA1(selectedRange)}
+							aria-hidden="true"
+							style={rangeBoxStyle(selectedRange)}
+							{@attach mountInRows}
+						></div>
+					{/if}
+					{#if cutSource && cutSource.sheet === activeSheetName}
+						<div
+							class="xlsx-cut-outline"
+							data-testid="cut-outline"
+							data-range={rangeToA1(cutSource.range)}
+							aria-hidden="true"
+							style={rangeBoxStyle(cutSource.range)}
+							{@attach mountInRows}
+						></div>
+					{/if}
 				{/key}
 				{#if editing && selected}
 					<input
@@ -828,6 +1478,7 @@
 		--xlsx-tab-active: #171717;
 		--xlsx-selected: #dbeafe;
 		--xlsx-selected-border: #2563eb;
+		--xlsx-range: #eff6ff;
 		display: flex;
 		flex-direction: column;
 		width: 100%;
@@ -854,6 +1505,7 @@
 		--xlsx-tab-active: #ffffff;
 		--xlsx-selected: #1e3a8a;
 		--xlsx-selected-border: #60a5fa;
+		--xlsx-range: #172554;
 	}
 
 	.xlsx-toolbar {
@@ -1060,6 +1712,43 @@
 		outline: 2px solid var(--xlsx-selected-border);
 	}
 
+	.xlsx-cell.in-range {
+		background: var(--xlsx-range);
+	}
+
+	.xlsx-header-cell,
+	.xlsx-row > .xlsx-rownum,
+	.xlsx-corner {
+		cursor: default;
+	}
+
+	.xlsx-header-cell.in-range,
+	.xlsx-rownum.in-range {
+		background: var(--xlsx-range);
+		color: var(--xlsx-fg);
+	}
+
+	.xlsx-selection-outline {
+		position: absolute;
+		z-index: 1;
+		box-sizing: border-box;
+		border: 2px solid var(--xlsx-selected-border);
+		pointer-events: none;
+	}
+
+	.xlsx-cut-outline {
+		position: absolute;
+		z-index: 1;
+		box-sizing: border-box;
+		border: 2px dashed var(--xlsx-selected-border);
+		pointer-events: none;
+	}
+
+	.xlsx-grid {
+		/* Dragging selects cells, not text. */
+		user-select: none;
+	}
+
 	.xlsx-grid:focus {
 		outline: none;
 	}
@@ -1079,5 +1768,6 @@
 		background: var(--xlsx-bg);
 		color: var(--xlsx-fg);
 		font: inherit;
+		user-select: text;
 	}
 </style>

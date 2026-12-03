@@ -1,8 +1,11 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
+import { readFileSync } from 'node:fs';
+import { tick } from 'svelte';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { read, utils, write } from 'xlsx';
+import { readWorkbookFormatting } from '../../engines/xlsx/formatting.js';
 import XlsxEditor from './XlsxEditor.svelte';
 import { XlsxEditorPreview, type XlsxEditorProps } from './index.js';
 
@@ -103,12 +106,18 @@ async function editCell(target: string | [number, number], value: string): Promi
 	await fireEvent.keyDown(input, { key: 'Enter' });
 }
 
-async function exportedWorkbook(onExport: ReturnType<typeof vi.fn>) {
+async function exportedBytes(onExport: ReturnType<typeof vi.fn>): Promise<Uint8Array> {
 	await fireEvent.click(screen.getByTestId('export-button'));
 	await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
-	const [bytes] = onExport.mock.calls[0] as [Uint8Array, string];
-	return read(bytes, { type: 'array' });
+	return (onExport.mock.calls[0] as [Uint8Array, string])[0];
 }
+
+async function exportedWorkbook(onExport: ReturnType<typeof vi.fn>) {
+	return read(await exportedBytes(onExport), { type: 'array' });
+}
+
+/** tests/fixtures/formatted.xlsx: Revenue (formats, frozen panes, widths, a merge) and Notes. */
+const formattedBytes = () => new Uint8Array(readFileSync('tests/fixtures/formatted.xlsx'));
 
 async function gridLoaded(): Promise<HTMLElement> {
 	const editor = await screen.findByTestId('xlsx-editor');
@@ -118,6 +127,47 @@ async function gridLoaded(): Promise<HTMLElement> {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+});
+
+describe('XlsxEditor export keeps the file', () => {
+	it("keeps the file's formatting, layout and sheet order around the edits", async () => {
+		const onExport = vi.fn();
+		const original = formattedBytes();
+		render(XlsxEditor, { ...DARK, data: original, onExport });
+		await screen.findByRole('gridcell', { name: 'North' });
+
+		await editCell([1, 1], '12345.25');
+		const bytes = await exportedBytes(onExport);
+
+		// Fonts, fills, borders, number formats, widths, merges and frozen panes all read back the same.
+		expect(await readWorkbookFormatting(bytes)).toEqual(await readWorkbookFormatting(original));
+		const workbook = read(bytes, { type: 'array' });
+		expect(workbook.SheetNames).toEqual(['Revenue', 'Notes']);
+		const revenue = workbook.Sheets['Revenue'] as Record<string, { v?: unknown; w?: string; f?: string }>;
+		expect(revenue['B2']).toMatchObject({ v: 12345.25, w: '$12,345.25' });
+		// The total that depends on B2 is saved recalculated, keeping its formula and format.
+		expect(revenue['J2']).toMatchObject({ v: 94108.75, f: 'SUM(B2:I2)', w: '$94,108.75' });
+		expect(revenue['C2']).toMatchObject({ v: 10420.5, w: '$10,420.50' });
+	});
+
+	it('writes bold, alignment and fill made in the editor into the file', async () => {
+		const onExport = vi.fn();
+		const original = formattedBytes();
+		render(XlsxEditor, { ...DARK, data: original, onExport });
+		const north = await screen.findByRole('gridcell', { name: 'North' });
+
+		await fireEvent.click(north);
+		await fireEvent.click(screen.getByRole('button', { name: 'Align center' }));
+		await fireEvent.input(screen.getByTestId('fill-color'), { target: { value: '#ff0000' } });
+		const bytes = await exportedBytes(onExport);
+
+		const before = await readWorkbookFormatting(original);
+		const after = await readWorkbookFormatting(bytes);
+		const index = after.sheets['Revenue']?.cellStyles['1:0'] ?? 0;
+		// A2 keeps its bold font from the file and gains the edits.
+		expect(after.styles[index]).toEqual({ ...before.styles[7], horizontal: 'center', fill: '#FF0000' });
+		expect(after.styles.slice(0, before.styles.length)).toEqual(before.styles);
+	});
 });
 
 describe('XlsxEditor', () => {
@@ -745,5 +795,380 @@ describe('XlsxEditor', () => {
 
 		render(XlsxEditor, { ...DARK, data: inventoryBytes(), isDark: true });
 		expect(await screen.findByTestId('xlsx-editor')).toHaveAttribute('data-dark', 'true');
+	});
+});
+
+/** The cell at [row, col] (zero-based). */
+function cellAt(row: number, col: number): HTMLElement {
+	return document.querySelector(
+		`[data-testid="editor-cell"][data-row="${row}"][data-col="${col}"]`
+	) as HTMLElement;
+}
+
+/** A1 references of the cells marked aria-selected, row by row. */
+function selectedRefs(): string[] {
+	return [...document.querySelectorAll<HTMLElement>('[data-testid="editor-cell"][aria-selected="true"]')].map(
+		(cell) => `${String.fromCharCode(65 + Number(cell.dataset.col))}${Number(cell.dataset.row) + 1}`
+	);
+}
+
+describe('XlsxEditor range selection', () => {
+	it('extends the selection with Shift+arrows and collapses it with a plain arrow', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+		await fireEvent.keyDown(grid, { key: 'ArrowDown', shiftKey: true });
+
+		expect(selectedRefs()).toEqual(['B2', 'C2', 'B3', 'C3']);
+		const outline = screen.getByTestId('selection-outline');
+		expect(outline).toHaveAttribute('data-range', 'B2:C3');
+		// The active cell follows the moving corner, as upstream's selectCell({ extend }) does.
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('C3');
+		expect(grid).toHaveAttribute('aria-activedescendant', cellAt(2, 2).id);
+		expect(grid).toHaveAttribute('aria-multiselectable', 'true');
+
+		await fireEvent.keyDown(grid, { key: 'End', shiftKey: true });
+		expect(outline).toHaveAttribute('data-range', 'B2:D3');
+
+		await fireEvent.keyDown(grid, { key: 'ArrowLeft' });
+		expect(selectedRefs()).toEqual(['C3']);
+		expect(screen.queryByTestId('selection-outline')).not.toBeInTheDocument();
+	});
+
+	it('selects a rectangle with Shift+click and with a pointer drag', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+
+		await fireEvent.click(cellAt(3, 2));
+		await fireEvent.pointerDown(cellAt(1, 0), { shiftKey: true });
+		await fireEvent.click(cellAt(1, 0), { shiftKey: true });
+		expect(screen.getByTestId('selection-outline')).toHaveAttribute('data-range', 'A2:C4');
+
+		await fireEvent.pointerDown(cellAt(0, 1));
+		await fireEvent.pointerEnter(cellAt(1, 2), { buttons: 1 });
+		await fireEvent.pointerEnter(cellAt(2, 3), { buttons: 1 });
+		await fireEvent.pointerUp(cellAt(2, 3));
+		expect(selectedRefs()).toEqual(['B1', 'C1', 'D1', 'B2', 'C2', 'D2', 'B3', 'C3', 'D3']);
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('D3');
+
+		// Moving over cells after the button is released does not extend.
+		await fireEvent.pointerEnter(cellAt(3, 3), { buttons: 0 });
+		expect(screen.getByTestId('selection-outline')).toHaveAttribute('data-range', 'B1:D3');
+	});
+
+	it('selects whole columns, rows, and the sheet from the headers and Ctrl/Cmd+A', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		const outline = () => screen.getByTestId('selection-outline');
+
+		await fireEvent.pointerDown(screen.getByRole('columnheader', { name: 'B' }));
+		expect(outline()).toHaveAttribute('data-range', 'B1:B4');
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('B1');
+		await fireEvent.pointerDown(screen.getByRole('columnheader', { name: 'C' }), { shiftKey: true });
+		expect(outline()).toHaveAttribute('data-range', 'B1:C4');
+
+		await fireEvent.pointerDown(screen.getByRole('rowheader', { name: '3' }));
+		expect(outline()).toHaveAttribute('data-range', 'A3:D3');
+		await fireEvent.pointerEnter(screen.getByRole('rowheader', { name: '2' }), { buttons: 1 });
+		expect(outline()).toHaveAttribute('data-range', 'A2:D3');
+		await fireEvent.pointerUp(screen.getByRole('rowheader', { name: '2' }));
+
+		await fireEvent.pointerDown(screen.getByRole('columnheader', { name: 'Row numbers' }));
+		expect(outline()).toHaveAttribute('data-range', 'A1:D4');
+
+		await fireEvent.click(cellAt(1, 1));
+		expect(screen.queryByTestId('selection-outline')).not.toBeInTheDocument();
+		await fireEvent.keyDown(grid, { key: 'a', ctrlKey: true });
+		expect(outline()).toHaveAttribute('data-range', 'A1:D4');
+		expect(screen.queryByTestId('cell-input')).not.toBeInTheDocument();
+	});
+
+	it('clears every cell of the range with Delete', async () => {
+		const onCellChange = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onCellChange });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.keyDown(grid, { key: 'ArrowDown', shiftKey: true });
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+
+		await fireEvent.keyDown(grid, { key: 'Delete' });
+
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', '', '', 'Reno']);
+		expect(rowTexts(document.body, 2)).toEqual(['A-9002', '', '', 'Austin']);
+		expect(rowTexts(document.body, 3)).toEqual(['A-9005', 'Multimeter', '42', 'Reno']);
+		expect(onCellChange).toHaveBeenCalledTimes(4);
+		expect(onCellChange).toHaveBeenCalledWith({ sheet: 'Inventory', row: 2, col: 2, value: null });
+	});
+
+	it('applies bold, alignment and fill to the whole range', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Align right' }));
+		await fireEvent.input(screen.getByTestId('fill-color'), { target: { value: '#00ff00' } });
+
+		for (const cell of [cellAt(1, 1), cellAt(1, 2)]) {
+			expect(cell).toHaveStyle('font-weight: 700');
+			expect(cell.style.textAlign).toBe('right');
+			expect(cell.style.backgroundColor).toBe('rgb(0, 255, 0)');
+		}
+		expect(cellAt(1, 3).style.fontWeight).not.toBe('700');
+	});
+});
+
+describe('XlsxEditor undo and redo', () => {
+	it('undoes and redoes a typed edit from the toolbar, restoring the selection', async () => {
+		const onCellChange = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onCellChange });
+		await gridLoaded();
+		const undo = screen.getByRole('button', { name: 'Undo' });
+		const redo = screen.getByRole('button', { name: 'Redo' });
+		expect(undo).toBeDisabled();
+		expect(redo).toBeDisabled();
+
+		await editCell('Resistor kit', 'Fuse kit');
+		await fireEvent.click(cellAt(3, 3));
+		expect(undo).toBeEnabled();
+
+		await fireEvent.click(undo);
+		expect(rowTexts(document.body, 1)[1]).toBe('Resistor kit');
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('B2');
+		expect(onCellChange).toHaveBeenLastCalledWith({ sheet: 'Inventory', row: 1, col: 1, value: 'Resistor kit' });
+		expect(undo).toBeDisabled();
+		expect(redo).toBeEnabled();
+
+		await fireEvent.click(redo);
+		expect(rowTexts(document.body, 1)[1]).toBe('Fuse kit');
+		expect(redo).toBeDisabled();
+	});
+
+	it('undoes with Ctrl/Cmd+Z and redoes with Ctrl/Cmd+Shift+Z and Ctrl+Y', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await editCell('120', '7');
+		await editCell('85', '8');
+
+		await fireEvent.keyDown(grid, { key: 'z', ctrlKey: true });
+		expect(rowTexts(document.body, 2)[2]).toBe('85');
+		await fireEvent.keyDown(grid, { key: 'z', metaKey: true });
+		expect(rowTexts(document.body, 1)[2]).toBe('120');
+
+		await fireEvent.keyDown(grid, { key: 'Z', ctrlKey: true, shiftKey: true });
+		expect(rowTexts(document.body, 1)[2]).toBe('7');
+		await fireEvent.keyDown(grid, { key: 'y', ctrlKey: true });
+		expect(rowTexts(document.body, 2)[2]).toBe('8');
+		expect(screen.queryByTestId('cell-input')).not.toBeInTheDocument();
+	});
+
+	it('undoes a range clear and a range style as single steps', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+		await fireEvent.click(screen.getByRole('button', { name: 'Bold' }));
+		await fireEvent.keyDown(grid, { key: 'Delete' });
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', '', '', 'Reno']);
+
+		await fireEvent.keyDown(grid, { key: 'z', ctrlKey: true });
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', 'Resistor kit', '120', 'Reno']);
+		expect(cellAt(1, 2)).toHaveStyle('font-weight: 700');
+		expect(screen.getByTestId('selection-outline')).toHaveAttribute('data-range', 'B2:C2');
+
+		await fireEvent.keyDown(grid, { key: 'z', ctrlKey: true });
+		expect(cellAt(1, 1).style.fontWeight).not.toBe('700');
+		expect(cellAt(1, 2).style.fontWeight).not.toBe('700');
+	});
+
+	it('merges one color-picker drag into one step', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		await fireEvent.click(cellAt(1, 1));
+		const fill = screen.getByTestId('fill-color');
+		await fireEvent.input(fill, { target: { value: '#ff0000' } });
+		await fireEvent.input(fill, { target: { value: '#00ff00' } });
+		await fireEvent.change(fill, { target: { value: '#00ff00' } });
+		await fireEvent.input(fill, { target: { value: '#0000ff' } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(cellAt(1, 1).style.backgroundColor).toBe('rgb(0, 255, 0)');
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(cellAt(1, 1).style.backgroundColor).toBe('');
+	});
+
+	it('restores formula results and switches back to the sheet of the edit', async () => {
+		render(XlsxEditor, { ...DARK, data: lanesBytes() });
+		const lanes = await screen.findByRole('gridcell', { name: 'Reno-Austin' });
+		expect(lanes).toBeVisible();
+		await editCell('4', '10');
+		expect(rowTexts(document.body, 5)).toEqual(['', 'Total', '13', '3300']);
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Totals' }));
+		expect(await screen.findByRole('gridcell', { name: '787' })).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+
+		expect(await screen.findByRole('gridcell', { name: 'Reno-Austin' })).toBeVisible();
+		expect(screen.getByRole('tab', { name: 'Lanes' })).toHaveAttribute('aria-selected', 'true');
+		expect(rowTexts(document.body, 5)).toEqual(['', 'Total', '7', '3300']);
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('C3');
+	});
+
+	it('forgets the history when the source changes', async () => {
+		const { rerender } = render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		await editCell('Resistor kit', 'Fuse kit');
+		expect(screen.getByRole('button', { name: 'Undo' })).toBeEnabled();
+
+		await rerender({ ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		expect(screen.getByRole('button', { name: 'Undo' })).toBeDisabled();
+	});
+});
+
+/** jsdom has no DataTransfer or ClipboardEvent: a map-backed stand-in. */
+function clipboardData(initial: Record<string, string> = {}) {
+	const data = new Map(Object.entries(initial));
+	return {
+		data,
+		getData: (type: string) => data.get(type) ?? '',
+		setData: (type: string, value: string) => void data.set(type, value),
+		get types() {
+			return [...data.keys()];
+		}
+	};
+}
+
+async function dispatchClipboard(
+	target: Element,
+	type: 'copy' | 'cut' | 'paste',
+	data: ReturnType<typeof clipboardData>
+): Promise<Event> {
+	const event = new Event(type, { bubbles: true, cancelable: true });
+	Object.defineProperty(event, 'clipboardData', { value: data });
+	target.dispatchEvent(event);
+	await tick();
+	return event;
+}
+
+describe('XlsxEditor copy and paste', () => {
+	it('copies the range as tab-separated text, an HTML table, and its own payload', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.keyDown(grid, { key: 'ArrowDown', shiftKey: true });
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+
+		const data = clipboardData();
+		const event = await dispatchClipboard(grid, 'copy', data);
+
+		expect(event.defaultPrevented).toBe(true);
+		expect(data.data.get('text/plain')).toBe('Resistor kit\t120\nCapacitor set\t85');
+		expect(data.data.get('text/html')).toContain('<td>Capacitor set</td><td>85</td>');
+		const payload = JSON.parse(data.data.get('application/x-extend-xlsx-range+json') ?? '{}');
+		expect(payload).toMatchObject({ rows: 2, cols: 2 });
+		expect(payload.cells[1]).toEqual({ rowOffset: 0, colOffset: 1, value: 120 });
+	});
+
+	it('pastes rows copied from another spreadsheet at the active cell, as one undo step', async () => {
+		const onCellChange = vi.fn();
+		render(XlsxEditor, { ...DARK, data: inventoryBytes(), onCellChange });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(2, 2));
+
+		const event = await dispatchClipboard(
+			grid,
+			'paste',
+			clipboardData({ 'text/plain': '7\tTRUE\tnew bin\r\n=C3*2\t"two\nlines"\t\r\n' })
+		);
+
+		expect(event.defaultPrevented).toBe(true);
+		expect(rowTexts(document.body, 2)).toEqual(['A-9002', 'Capacitor set', '7', 'TRUE', 'new bin']);
+		expect(rowTexts(document.body, 3)).toEqual(['A-9005', 'Multimeter', '14', 'two\nlines', '']);
+		expect(screen.getByTestId('selection-outline')).toHaveAttribute('data-range', 'C3:E4');
+		expect(screen.getByTestId('active-cell-address')).toHaveTextContent('C3');
+		expect(onCellChange).toHaveBeenCalledWith({ sheet: 'Inventory', row: 3, col: 2, value: '=C3*2' });
+
+		await fireEvent.keyDown(grid, { key: 'z', ctrlKey: true });
+		expect(rowTexts(document.body, 2).slice(0, 4)).toEqual(['A-9002', 'Capacitor set', '85', 'Austin']);
+		expect(rowTexts(document.body, 3).slice(0, 4)).toEqual(['A-9005', 'Multimeter', '42', 'Reno']);
+	});
+
+	it('keeps formulas when pasting its own copy, with or without the payload', async () => {
+		render(XlsxEditor, { ...DARK, data: lanesBytes() });
+		expect(await screen.findByRole('gridcell', { name: 'Reno-Austin' })).toBeVisible();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(5, 2));
+		const copied = clipboardData();
+		await dispatchClipboard(grid, 'copy', copied);
+		expect(copied.data.get('text/plain')).toBe('7');
+
+		await fireEvent.click(cellAt(1, 0));
+		await dispatchClipboard(grid, 'paste', copied);
+		expect(screen.getByTestId('formula-bar')).toHaveValue('=SUM(C3:C5)');
+		expect(cellAt(1, 0)).toHaveTextContent('7');
+
+		// Some browsers drop custom types: the text alone still matches the copy.
+		await fireEvent.click(cellAt(0, 0));
+		await dispatchClipboard(grid, 'paste', clipboardData({ 'text/plain': '7' }));
+		expect(screen.getByTestId('formula-bar')).toHaveValue('=SUM(C3:C5)');
+	});
+
+	it('moves cut cells when they are pasted, and Escape cancels the cut', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		const grid = screen.getByRole('grid');
+		await fireEvent.click(cellAt(1, 1));
+		await fireEvent.keyDown(grid, { key: 'ArrowRight', shiftKey: true });
+
+		const cut = clipboardData();
+		await dispatchClipboard(grid, 'cut', cut);
+		// Like Excel, nothing moves until the paste.
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', 'Resistor kit', '120', 'Reno']);
+		expect(screen.getByTestId('cut-outline')).toHaveAttribute('data-range', 'B2:C2');
+
+		await fireEvent.click(cellAt(3, 2));
+		await dispatchClipboard(grid, 'paste', cut);
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', '', '', 'Reno']);
+		expect(rowTexts(document.body, 3)).toEqual(['A-9005', 'Multimeter', 'Resistor kit', '120']);
+		expect(screen.queryByTestId('cut-outline')).not.toBeInTheDocument();
+
+		// One undo puts both the source and the destination back.
+		await fireEvent.keyDown(grid, { key: 'z', ctrlKey: true });
+		expect(rowTexts(document.body, 1)).toEqual(['A-9001', 'Resistor kit', '120', 'Reno']);
+		expect(rowTexts(document.body, 3)).toEqual(['A-9005', 'Multimeter', '42', 'Reno']);
+
+		// After Escape, pasting the same clipboard copies instead of moving.
+		await fireEvent.click(cellAt(1, 1));
+		await dispatchClipboard(grid, 'cut', cut);
+		await fireEvent.keyDown(grid, { key: 'Escape' });
+		expect(screen.queryByTestId('cut-outline')).not.toBeInTheDocument();
+		await fireEvent.click(cellAt(3, 3));
+		await dispatchClipboard(grid, 'paste', cut);
+		expect(rowTexts(document.body, 1)[1]).toBe('Resistor kit');
+		expect(rowTexts(document.body, 3)[3]).toBe('Resistor kit');
+	});
+
+	it('leaves clipboard events in the cell editor to the input', async () => {
+		render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+		await gridLoaded();
+		await fireEvent.dblClick(cellAt(1, 1));
+		const input = await screen.findByTestId('cell-input');
+
+		const event = await dispatchClipboard(input, 'paste', clipboardData({ 'text/plain': 'x\ty' }));
+
+		expect(event.defaultPrevented).toBe(false);
+		expect(rowTexts(document.body, 1)[2]).toBe('120');
 	});
 });

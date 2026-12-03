@@ -6,6 +6,18 @@
 // each sheet's sheetViews, cols, merges and cell style indexes itself.
 // Browser-only like the rest of the engine: it uses DOMParser, and jszip is
 // loaded with a dynamic import.
+import {
+	child,
+	children,
+	decodeCellRef,
+	descendants,
+	numberAttr,
+	parseXml,
+	readPart,
+	readWorkbookParts
+} from './package.js';
+
+export { decodeCellRef };
 
 /** One side of a cell border. */
 export interface XlsxBorderSide {
@@ -101,15 +113,6 @@ export function columnWidthToPixels(width: number): number {
 	);
 }
 
-/** Zero-based position of an A1 reference such as `AB12`, or null. */
-export function decodeCellRef(ref: string): { row: number; col: number } | null {
-	const match = /^\$?([A-Z]+)\$?(\d+)$/i.exec(ref.trim());
-	if (!match) return null;
-	let col = 0;
-	for (const char of (match[1] as string).toUpperCase()) col = col * 26 + (char.charCodeAt(0) - 64);
-	return { row: Number(match[2]) - 1, col: col - 1 };
-}
-
 // The legacy 64-color palette that `indexed` colors refer to.
 const DEFAULT_INDEXED_COLORS = [
 	'000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
@@ -135,30 +138,6 @@ const THEME_INDEX_ORDER = [
 interface ColorContext {
 	theme: string[];
 	indexed: string[];
-}
-
-function parseXml(text: string): Document {
-	return new DOMParser().parseFromString(text, 'application/xml');
-}
-
-/** Direct children with a local name, in any namespace. */
-function children(parent: Element, name: string): Element[] {
-	return Array.from(parent.children).filter((child) => child.localName === name);
-}
-
-function child(parent: Element, name: string): Element | undefined {
-	return children(parent, name)[0];
-}
-
-function descendants(root: Document | Element, name: string): Element[] {
-	return Array.from(root.getElementsByTagNameNS('*', name));
-}
-
-function numberAttr(element: Element | undefined, name: string): number | undefined {
-	const raw = element?.getAttribute(name);
-	if (raw === null || raw === undefined || raw === '') return undefined;
-	const value = Number(raw);
-	return Number.isFinite(value) ? value : undefined;
 }
 
 /** A boolean element such as `<b/>` or `<b val="0"/>`. */
@@ -414,44 +393,6 @@ export function cellStyleIndex(sheet: XlsxSheetFormatting, row: number, col: num
 	return sheet.cellStyles[`${row}:${col}`] ?? sheet.rowStyles[row] ?? sheet.columnStyles[col] ?? 0;
 }
 
-const RELATIONSHIP_NS_SUFFIX = '/relationships';
-
-/** Resolves a relationship target against the folder of the part that owns it. */
-function resolveTarget(ownerPath: string, target: string): string {
-	if (target.startsWith('/')) return target.slice(1);
-	const parts = ownerPath.split('/').slice(0, -1);
-	for (const segment of target.split('/')) {
-		if (segment === '..') parts.pop();
-		else if (segment && segment !== '.') parts.push(segment);
-	}
-	return parts.join('/');
-}
-
-function relsPath(partPath: string): string {
-	const slash = partPath.lastIndexOf('/');
-	return `${partPath.slice(0, slash + 1)}_rels/${partPath.slice(slash + 1)}.rels`;
-}
-
-interface Relationship {
-	type: string;
-	target: string;
-}
-
-function parseRels(xml: string | null, ownerPath: string): Map<string, Relationship> {
-	const rels = new Map<string, Relationship>();
-	if (!xml) return rels;
-	for (const rel of descendants(parseXml(xml), 'Relationship')) {
-		const id = rel.getAttribute('Id');
-		const target = rel.getAttribute('Target');
-		if (!id || !target || rel.getAttribute('TargetMode') === 'External') continue;
-		rels.set(id, {
-			type: rel.getAttribute('Type') ?? '',
-			target: resolveTarget(ownerPath, target)
-		});
-	}
-	return rels;
-}
-
 /**
  * Reads cell formatting, column widths, merges and frozen panes from .xlsx
  * bytes. Never rejects: files without SpreadsheetML parts (.xls, .ods, CSV)
@@ -463,29 +404,15 @@ export async function readWorkbookFormatting(
 	try {
 		const { default: JSZip } = await import('jszip');
 		const zip = await JSZip.loadAsync(data);
-		const read = async (path: string | undefined) =>
-			path ? ((await zip.file(path)?.async('string')) ?? null) : null;
-
-		const rootRels = parseRels(await read('_rels/.rels'), '');
-		const workbookPath =
-			[...rootRels.values()].find((rel) => rel.type.endsWith('/officeDocument'))?.target ??
-			'xl/workbook.xml';
-		const workbookXml = await read(workbookPath);
-		if (!workbookXml) return EMPTY_XLSX_FORMATTING;
-		const workbookRels = parseRels(await read(relsPath(workbookPath)), workbookPath);
-		const relOfType = (suffix: string) =>
-			[...workbookRels.values()].find((rel) => rel.type.endsWith(suffix))?.target;
-
-		const styles = parseStylesXml(await read(relOfType('/styles')), await read(relOfType('/theme')));
+		const parts = await readWorkbookParts(zip);
+		if (!parts) return EMPTY_XLSX_FORMATTING;
+		const styles = parseStylesXml(
+			await readPart(zip, parts.relOfType('/styles')),
+			await readPart(zip, parts.relOfType('/theme'))
+		);
 		const sheets: Record<string, XlsxSheetFormatting> = {};
-		for (const sheet of descendants(parseXml(workbookXml), 'sheet')) {
-			const name = sheet.getAttribute('name');
-			const idAttr = Array.from(sheet.attributes).find(
-				(attr) => attr.localName === 'id' && attr.namespaceURI?.endsWith(RELATIONSHIP_NS_SUFFIX)
-			);
-			const target = idAttr ? workbookRels.get(idAttr.value)?.target : undefined;
-			if (!name || !target) continue;
-			sheets[name] = parseSheetFormatting(await read(target));
+		for (const sheet of parts.sheets) {
+			sheets[sheet.name] = parseSheetFormatting(await readPart(zip, sheet.path));
 		}
 		return { styles, sheets };
 	} catch {

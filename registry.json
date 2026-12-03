@@ -42,6 +42,7 @@
 				{ "path": "src/lib/engines/xlsx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/xlsx.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/formatting.ts", "type": "registry:lib" },
+				{ "path": "src/lib/engines/xlsx/package.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/pptx.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/pptx-browser.d.ts", "type": "registry:lib" }
@@ -218,15 +219,19 @@
 			"name": "xlsx-editor",
 			"type": "registry:component",
 			"title": "XLSX Editor",
-			"description": "Built on the XLSX viewer: formulas, cell styling, export. Svelte 5 port of Extend UI xlsx-editor.",
+			"description": "Built on the XLSX viewer: formulas, range selection, copy and paste, undo and redo, cell styling, and export that writes edits into the original file and keeps its formatting. Svelte 5 port of Extend UI xlsx-editor.",
 			"files": [
 				{ "path": "src/lib/components/xlsx-editor/XlsxEditor.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/xlsx-editor/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/xlsx-editor/formulas.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/xlsx-editor/workbook-export.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/xlsx-editor/workbook-export.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/xlsx-editor/workbook-patch.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/xlsx-editor/selection.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/xlsx-editor/history.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/xlsx-editor/clipboard.ts", "type": "registry:lib" }
 			],
 			"registryDependencies": ["dark-mode", "engines", "virtual-list", "xlsx-viewer"],
-			"dependencies": ["xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"]
+			"dependencies": ["jszip@^3.10.2", "xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"]
 		},
 		{
 			"name": "file-system",
