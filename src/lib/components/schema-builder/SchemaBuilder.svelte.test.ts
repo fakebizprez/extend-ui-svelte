@@ -412,6 +412,100 @@ describe('SchemaBuilder', () => {
 		expect(afterRemove.properties['tags'].items?.enum).toEqual(['billing']);
 	});
 
+	const ENUM_SCHEMA: SchemaBuilderSchema = {
+		properties: [
+			{
+				id: 'e',
+				key: 'status',
+				type: 'enum',
+				description: '',
+				enumValues: ['a', 'b', 'c'].map((value) => ({ id: value, value, description: '' }))
+			}
+		]
+	};
+
+	function emittedEnum(onSchemaChange: ReturnType<typeof vi.fn>): string[] {
+		const emitted = onSchemaChange.mock.calls.at(-1)![0] as SchemaBuilderSchema;
+		return emitted.properties[0].enumValues!.map((value) => value.value);
+	}
+
+	it('keyboard: reorders enum values with Space, arrows, and Space; Escape cancels', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: ENUM_SCHEMA, onSchemaChange });
+
+		const handle = screen.getByRole('button', { name: 'Drag enum value a' });
+		await fireEvent.keyDown(handle, { key: ' ' });
+		expect(screen.getByTestId('schema-builder-announcer')).toHaveTextContent(
+			'Picked up draggable item a.'
+		);
+		await fireEvent.keyDown(handle, { key: 'ArrowDown' });
+		await fireEvent.keyDown(handle, { key: 'ArrowDown' });
+		expect(screen.getByTestId('schema-builder-announcer')).toHaveTextContent(
+			'Draggable item a was moved over droppable area c.'
+		);
+		await fireEvent.keyDown(handle, { key: ' ' });
+		expect(emittedEnum(onSchemaChange)).toEqual(['b', 'c', 'a']);
+
+		const moved = screen.getByRole('button', { name: 'Drag enum value a' });
+		await fireEvent.keyDown(moved, { key: 'Enter' });
+		await fireEvent.keyDown(moved, { key: 'ArrowUp' });
+		await fireEvent.keyDown(moved, { key: 'Escape' });
+		expect(onSchemaChange).toHaveBeenCalledTimes(1);
+		expect(screen.getByTestId('schema-builder-announcer')).toHaveTextContent(
+			'Dragging was cancelled.'
+		);
+	});
+
+	it('pointer: drags an enum value onto the row closest to the pointer', async () => {
+		const onSchemaChange = vi.fn();
+		render(SchemaBuilder, { defaultSchema: ENUM_SCHEMA, onSchemaChange });
+		// Enum rows stacked 20px apart: a 0..20, b 20..40, c 40..60.
+		screen.getAllByTestId('schema-builder-enum-value').forEach((row, index) => {
+			row.getBoundingClientRect = () => box(0, index * 20, 400, 20);
+		});
+
+		const handle = screen.getByRole('button', { name: 'Drag enum value a' });
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 5, clientY: 10 });
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 5, clientY: 12 });
+		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 5, clientY: 12 });
+		expect(onSchemaChange).not.toHaveBeenCalled();
+
+		await fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientX: 5, clientY: 10 });
+		await fireEvent.pointerMove(window, { pointerId: 2, clientX: 5, clientY: 55 });
+		expect(screen.getAllByTestId('schema-builder-enum-value')[0]).toHaveClass('is-dragging');
+		await fireEvent.pointerUp(window, { pointerId: 2, clientX: 5, clientY: 55 });
+		expect(emittedEnum(onSchemaChange)).toEqual(['b', 'c', 'a']);
+	});
+
+	it('collapses and expands nested editors, open by default like upstream', async () => {
+		render(SchemaBuilder, {
+			defaultSchema: {
+				properties: [
+					...NESTED_SCHEMA.properties,
+					{ ...ENUM_SCHEMA.properties[0] }
+				]
+			}
+		});
+
+		const objectToggle = screen.getByRole('button', { name: 'Configure schema for group' });
+		expect(objectToggle).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.getByRole('list', { name: 'group fields' })).toBeInTheDocument();
+		await fireEvent.click(objectToggle);
+		expect(objectToggle).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.queryByRole('list', { name: 'group fields' })).not.toBeInTheDocument();
+		await fireEvent.click(objectToggle);
+		expect(screen.getByRole('list', { name: 'group fields' })).toBeInTheDocument();
+
+		const enumToggle = screen.getByRole('button', { name: 'Configure enums for status' });
+		await fireEvent.click(enumToggle);
+		expect(screen.queryByTestId('schema-builder-enum-editor')).not.toBeInTheDocument();
+
+		// The array item type stays in the toggle row, outside the collapsed panel.
+		await fireEvent.click(screen.getByRole('button', { name: 'Configure schema for empty_array' }));
+		expect(screen.queryByRole('list', { name: 'empty_array item fields' })).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Array item type')).toBeInTheDocument();
+	});
+
 	it('shows a live JSON preview of the serialized schema', async () => {
 		render(SchemaBuilder, { defaultSchema: EMPTY_SCHEMA });
 

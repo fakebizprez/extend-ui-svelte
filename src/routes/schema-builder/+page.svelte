@@ -47,6 +47,12 @@
 	<kbd>Space</kbd> or <kbd>Enter</kbd> to drop it, or <kbd>Escape</kbd> to cancel. Each step is
 	announced to screen readers.
 </p>
+<p>
+	Enum values have handles too: set a field's type to <code>enum</code>, add a few values, and drag
+	(or pick up with <kbd>Space</kbd>) a value to reorder it. Click
+	<b>Configure schema for remit_to</b> (or any <b>Configure …</b> row) to collapse or expand a nested
+	editor.
+</p>
 
 <p>
 	<label>
@@ -98,7 +104,10 @@
 			position in document order, and announcements use dnd-kit's default wording with field keys
 			and positions instead of internal ids.
 		</li>
-		<li>Reordering enum values and collapsing nested editors are not ported.</li>
+		<li>
+			Enum values reorder with the same pointer and keyboard rules within their list; a drop line
+			marks the target row instead of the rows sliding apart.
+		</li>
 		<li>
 			The add buttons read <code>Add field</code> and <code>Add nested field</code> instead of
 			upstream's <code>Add property</code>.

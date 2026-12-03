@@ -53,14 +53,54 @@ test('array fields with enum items accept enum values that reach the emitted sch
 
 	const editor = row.getByTestId('schema-builder-enum-editor');
 	await expect(editor).toBeVisible();
-	await expect(editor.getByLabel('Enum value')).toHaveCount(1);
-	await editor.getByLabel('Enum value').first().fill('urgent');
+	await expect(editor.getByLabel('Enum value', { exact: true })).toHaveCount(1);
+	await editor.getByLabel('Enum value', { exact: true }).first().fill('urgent');
 
 	const output = page.getByTestId('schema-builder-output');
 	await expect(output).toContainText('"labels"');
 	await expect(output).toContainText('"enum": [');
 	await expect(output).toContainText('"urgent"');
 	await expect(page.getByTestId('schema-builder-docs-output')).toContainText('"urgent"');
+});
+
+test('enum values reorder by dragging their handles', async ({ page }) => {
+	await openBuilder(page);
+
+	await page.getByRole('button', { name: 'Add field' }).click();
+	const row = page.getByTestId('schema-builder-field').nth(3);
+	await row.getByLabel('Field key').fill('status');
+	await row.getByLabel('Field type').selectOption('enum');
+	const editor = row.getByTestId('schema-builder-enum-editor');
+	await editor.getByLabel('Enum value', { exact: true }).first().fill('first');
+	await editor.getByRole('button', { name: 'Add enum value' }).click();
+	await editor.getByLabel('Enum value', { exact: true }).nth(1).fill('second');
+
+	const handle = editor.getByRole('button', { name: 'Drag enum value first' });
+	const target = editor.getByTestId('schema-builder-enum-value').nth(1);
+	const from = (await handle.boundingBox())!;
+	const to = (await target.boundingBox())!;
+	await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(from.x + from.width / 2, to.y + to.height / 2, { steps: 5 });
+	await page.mouse.up();
+
+	await expect(editor.getByLabel('Enum value', { exact: true }).first()).toHaveValue('second');
+	await expect(page.getByTestId('schema-builder-output')).toContainText(
+		/"enum": \[\s*"second",\s*"first"\s*\]/
+	);
+});
+
+test('nested editors collapse and expand', async ({ page }) => {
+	await openBuilder(page);
+
+	const toggle = page.getByRole('button', { name: 'Configure schema for remit_to' });
+	const nested = page.getByRole('list', { name: 'remit_to fields' });
+	await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	await expect(nested).toBeVisible();
+	await toggle.click();
+	await expect(nested).toHaveCount(0);
+	await toggle.click();
+	await expect(nested).toBeVisible();
 });
 
 test('has no theme toggle of its own; the page toggles dark mode from outside', async ({ page }) => {
