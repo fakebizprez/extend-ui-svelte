@@ -35,6 +35,23 @@ describe('DocumentViewerThumbnailSidebar', () => {
 		expect(sidebar(container)).toHaveAttribute('data-sidebar-open', 'false');
 	});
 
+	it('defaults to a 10rem width', () => {
+		const { container } = render(DocumentViewerThumbnailSidebar, { inline: true, open: true, children });
+
+		expect(sidebar(container).style.getPropertyValue('--sidebar-width')).toBe('10rem');
+	});
+
+	it('accepts a custom width', () => {
+		const { container } = render(DocumentViewerThumbnailSidebar, {
+			inline: true,
+			open: false,
+			width: '14rem',
+			children
+		});
+
+		expect(sidebar(container).style.getPropertyValue('--sidebar-width')).toBe('14rem');
+	});
+
 	it('merges className and class onto the root', () => {
 		const { container } = render(DocumentViewerThumbnailSidebar, {
 			inline: true,
