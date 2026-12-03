@@ -1,0 +1,385 @@
+{
+	"chunks": [
+		{
+			"blocks": [
+				{
+					"id": "p1-header",
+					"type": "header",
+					"content": "Extend UI Svelte · layout blocks sample",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Header",
+						"avgOcrConfidence": 0.98
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 55,
+						"right": 483,
+						"bottom": 86
+					}
+				},
+				{
+					"id": "p1-title",
+					"type": "heading",
+					"content": "# Attention Is All You Need",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Heading",
+						"avgOcrConfidence": 0.994
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 148,
+						"right": 743,
+						"bottom": 210
+					}
+				},
+				{
+					"id": "p1-authors",
+					"type": "text",
+					"content": "Ashish Vaswani, Noam Shazeer, Niki Parmar, and colleagues.",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Text",
+						"avgOcrConfidence": 0.992
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 231,
+						"right": 782,
+						"bottom": 266
+					}
+				},
+				{
+					"id": "p1-abstract-heading",
+					"type": "section_heading",
+					"content": "### Abstract",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Subheading",
+						"avgOcrConfidence": 0.995
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 301,
+						"right": 275,
+						"bottom": 343
+					}
+				},
+				{
+					"id": "p1-abstract",
+					"type": "text",
+					"content": "The dominant sequence transduction models are based on complex recurrent or convolutional neural networks. We propose a new simple network architecture, the **Transformer**, based solely on attention mechanisms, dispensing with recurrence and convolutions entirely.",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Text",
+						"avgOcrConfidence": 0.995
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 356,
+						"right": 969,
+						"bottom": 485
+					}
+				},
+				{
+					"id": "p1-list",
+					"type": "text",
+					"content": "- dispenses with recurrence\n- dispenses with convolutions",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "List Item",
+						"avgOcrConfidence": 0.99
+					},
+					"boundingBox": {
+						"left": 169,
+						"top": 510,
+						"right": 485,
+						"bottom": 579
+					}
+				},
+				{
+					"id": "p1-table",
+					"type": "table",
+					"content": "| Model | BLEU |\n|---|---|\n| Transformer (base) | 27.3 |\n| Transformer (big) | 28.4 |",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Table",
+						"avgOcrConfidence": 0.97
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 631,
+						"right": 740,
+						"bottom": 769
+					}
+				},
+				{
+					"id": "p1-footer",
+					"type": "footer",
+					"content": "31st Conference on Neural Information Processing Systems (NIPS 2017).",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Footer",
+						"avgOcrConfidence": 0.993
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 1523,
+						"right": 699,
+						"bottom": 1552
+					}
+				},
+				{
+					"id": "p1-page-number",
+					"type": "page_number",
+					"content": "1",
+					"metadata": {
+						"page": {
+							"number": 1,
+							"width": 1275,
+							"height": 1650
+						},
+						"avgOcrConfidence": 0.999
+					},
+					"boundingBox": {
+						"left": 625,
+						"top": 1566,
+						"right": 649,
+						"bottom": 1599
+					}
+				},
+				{
+					"id": "p2-header",
+					"type": "header",
+					"content": "Extend UI Svelte · layout blocks sample",
+					"metadata": {
+						"page": {
+							"number": 2,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Header",
+						"avgOcrConfidence": 0.98
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 55,
+						"right": 483,
+						"bottom": 86
+					}
+				},
+				{
+					"id": "p2-heading",
+					"type": "section_heading",
+					"content": "## Model Architecture",
+					"metadata": {
+						"page": {
+							"number": 2,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Subheading",
+						"avgOcrConfidence": 0.995
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 157,
+						"right": 495,
+						"bottom": 207
+					}
+				},
+				{
+					"id": "p2-paragraph",
+					"type": "text",
+					"content": "Most competitive neural sequence transduction models have an encoder-decoder structure. The Transformer follows this overall architecture using stacked self-attention and point-wise, fully connected layers for both the encoder and decoder.",
+					"metadata": {
+						"page": {
+							"number": 2,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Text",
+						"avgOcrConfidence": 0.991
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 227,
+						"right": 981,
+						"bottom": 356
+					}
+				},
+				{
+					"id": "p2-figure",
+					"type": "figure",
+					"content": "<figure>Model architecture diagram<caption>Figure 1: The Transformer - model architecture.</caption></figure>",
+					"metadata": {
+						"page": {
+							"number": 2,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Figure",
+						"avgOcrConfidence": 0.96
+					},
+					"boundingBox": {
+						"left": 319,
+						"top": 435,
+						"right": 956,
+						"bottom": 1011
+					}
+				},
+				{
+					"id": "p2-page-number",
+					"type": "page_number",
+					"content": "2",
+					"metadata": {
+						"page": {
+							"number": 2,
+							"width": 1275,
+							"height": 1650
+						},
+						"avgOcrConfidence": 0.999
+					},
+					"boundingBox": {
+						"left": 625,
+						"top": 1566,
+						"right": 649,
+						"bottom": 1599
+					}
+				},
+				{
+					"id": "p3-header",
+					"type": "header",
+					"content": "Extend UI Svelte · layout blocks sample",
+					"metadata": {
+						"page": {
+							"number": 3,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Header",
+						"avgOcrConfidence": 0.98
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 55,
+						"right": 483,
+						"bottom": 86
+					}
+				},
+				{
+					"id": "p3-heading",
+					"type": "section_heading",
+					"content": "## Results",
+					"metadata": {
+						"page": {
+							"number": 3,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Subheading",
+						"avgOcrConfidence": 0.995
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 157,
+						"right": 292,
+						"bottom": 207
+					}
+				},
+				{
+					"id": "p3-paragraph",
+					"type": "text",
+					"content": "On the WMT 2014 English-to-German translation task, the big transformer model outperforms the best previously reported models by more than 2.0 BLEU.",
+					"metadata": {
+						"page": {
+							"number": 3,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Text",
+						"avgOcrConfidence": 0.99
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 227,
+						"right": 976,
+						"bottom": 293
+					}
+				},
+				{
+					"id": "p3-table",
+					"type": "table",
+					"content": "| Model | EN-DE | EN-FR |\n|---|---|---|\n| ConvS2S | 25.16 | 40.46 |\n| Transformer (big) | 28.4 | 41.8 |",
+					"metadata": {
+						"page": {
+							"number": 3,
+							"width": 1275,
+							"height": 1650
+						},
+						"layoutClass": "Table",
+						"avgOcrConfidence": 0.97
+					},
+					"boundingBox": {
+						"left": 144,
+						"top": 352,
+						"right": 906,
+						"bottom": 490
+					}
+				},
+				{
+					"id": "p3-page-number",
+					"type": "page_number",
+					"content": "3",
+					"metadata": {
+						"page": {
+							"number": 3,
+							"width": 1275,
+							"height": 1650
+						},
+						"avgOcrConfidence": 0.999
+					},
+					"boundingBox": {
+						"left": 625,
+						"top": 1566,
+						"right": 649,
+						"bottom": 1599
+					}
+				}
+			]
+		}
+	]
+}

@@ -97,6 +97,108 @@ export const OCR_BLOCK_TYPE_LABELS: Record<OcrBlockType, string> = {
 	page_number: 'Page number'
 };
 
+/**
+ * Base color per block type as comma-separated RGB, from upstream BLOCK_STYLES
+ * (Tailwind violet, blue, emerald, amber, rose, cyan, slate, zinc at 500).
+ */
+export const OCR_BLOCK_TYPE_RGB: Record<OcrBlockType, string> = {
+	heading: '139, 92, 246',
+	paragraph: '59, 130, 246',
+	list: '16, 185, 129',
+	table: '245, 158, 11',
+	figure: '244, 63, 94',
+	header: '6, 182, 212',
+	footer: '100, 116, 139',
+	page_number: '113, 113, 122'
+};
+
+/**
+ * Outline colors of a block's box on the PDF page, matching upstream
+ * BLOCK_STYLES: `overlay` (border /70, fill /10) for the active block and
+ * `mutedOverlay` (border /35, fill /5) for the others.
+ */
+export function getOcrBlockOverlayColors(
+	type: OcrBlockType,
+	isActive: boolean
+): { borderColor: string; backgroundColor: string } {
+	const rgb = OCR_BLOCK_TYPE_RGB[type];
+	return isActive
+		? { borderColor: `rgba(${rgb}, 0.7)`, backgroundColor: `rgba(${rgb}, 0.1)` }
+		: { borderColor: `rgba(${rgb}, 0.35)`, backgroundColor: `rgba(${rgb}, 0.05)` };
+}
+
+/** Blocks drawn on one page, in list order (upstream's renderPageOverlay filter). */
+export function blocksForPage(blocks: OcrBlock[], pageNumber: number): OcrBlock[] {
+	return blocks.filter((block) => block.page === pageNumber);
+}
+
+/**
+ * Scroll position that brings a rendered page area into view like upstream's
+ * scrollToPageArea (EmbedPDF scrollToPage with alignY 25): the area's top
+ * lands 25% down the viewport and its left edge is centred horizontally.
+ * Positions are client coordinates (getBoundingClientRect).
+ */
+export function pageAreaScrollTarget(options: {
+	viewport: {
+		top: number;
+		left: number;
+		scrollTop: number;
+		scrollLeft: number;
+		clientWidth: number;
+		clientHeight: number;
+	};
+	area: { top: number; left: number };
+	alignY?: number;
+	alignX?: number;
+}): { top: number; left: number } {
+	const { viewport, area, alignY = 0.25, alignX = 0.5 } = options;
+	return {
+		top: Math.max(0, viewport.scrollTop + area.top - viewport.top - viewport.clientHeight * alignY),
+		left: Math.max(
+			0,
+			viewport.scrollLeft + area.left - viewport.left - viewport.clientWidth * alignX
+		)
+	};
+}
+
+/** scrollTop that shows a row with the least movement, or null when it is already in view. */
+export function revealScrollTop(options: {
+	itemTop: number;
+	itemHeight: number;
+	scrollTop: number;
+	viewportHeight: number;
+}): number | null {
+	const { itemTop, itemHeight, scrollTop, viewportHeight } = options;
+	const itemBottom = itemTop + itemHeight;
+	if (itemTop >= scrollTop && itemBottom <= scrollTop + viewportHeight) return null;
+	if (itemTop < scrollTop || itemHeight > viewportHeight) return itemTop;
+	return Math.max(0, itemBottom - viewportHeight);
+}
+
+/**
+ * Where an unrendered virtual row starts, measured from the closest rendered
+ * row and the size estimates in between (rows above index 0 start at 0).
+ */
+export function estimateRowTop(
+	anchors: { index: number; top: number }[],
+	index: number,
+	estimate: (index: number) => number
+): number {
+	let anchor = { index: 0, top: 0 };
+	let distance = index;
+	for (const candidate of anchors) {
+		const candidateDistance = Math.abs(candidate.index - index);
+		if (candidateDistance < distance) {
+			anchor = candidate;
+			distance = candidateDistance;
+		}
+	}
+	let top = anchor.top;
+	for (let row = anchor.index; row < index; row += 1) top += estimate(row);
+	for (let row = index; row < anchor.index; row += 1) top -= estimate(row);
+	return top;
+}
+
 const OCR_MARKDOWN_FIGURE_CAPTION_PATTERN = /<\/?caption>/gi;
 
 // Row-size estimate constants, matching upstream layout-blocks.tsx.

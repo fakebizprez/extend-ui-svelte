@@ -9,9 +9,12 @@
 	- Adds `height` (viewport px, default 420 like upstream's h-[420px]) and
 	  `overscan` (default 6 like upstream) props.
 	- Exported as LayoutBlocks and as the upstream name OcrBlocksPanel. Not
-	  ported: the sample data ATTENTION_OCR_OUTPUT and PDF_URL, the OcrBlocks
-	  demo built on them, and OcrBlockOverlay (overlays on the rendered PDF
-	  page); blockToArea/blockToHighlightArea are exported for that.
+	  ported: the sample data ATTENTION_OCR_OUTPUT and PDF_URL and the
+	  OcrBlocks demo built on them. OcrBlockOverlay and OcrBlocksBlock are in
+	  OcrBlockOverlay.svelte and LayoutBlocksBlock.svelte.
+	- Port addition: when the parent sets activeBlockId to a block the panel
+	  did not report itself (a box clicked on the PDF page), the list scrolls
+	  to it, including rows outside the virtual window.
 	- Port-only exports: DEFAULT_LAYOUT_BLOCKS_HEIGHT/_OVERSCAN,
 	  estimateOcrBlockRowHeight, OCR_BLOCK_TYPE_LABELS, renderBlockMarkdown,
 	  and a default export (listed under Differences on the docs page).
@@ -29,14 +32,17 @@
 	  renders no theme switcher of its own.
 -->
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { VirtualList } from '../../virtual-list/index.js';
 	import type { DarkModeProps } from '../../dark-mode.js';
 	import {
 		DEFAULT_LAYOUT_BLOCKS_HEIGHT,
 		DEFAULT_LAYOUT_BLOCKS_OVERSCAN,
 		estimateOcrBlockRowHeight,
+		estimateRowTop,
 		OCR_BLOCK_TYPE_LABELS,
 		renderBlockMarkdown,
+		revealScrollTop,
 		type OcrBlock
 	} from './layout-blocks.js';
 
@@ -93,15 +99,67 @@
 		focusedBlockIdRef = focusedBlockId;
 	});
 
+	// Port addition: when the parent focuses a block the panel did not report
+	// itself (a click on its box on the PDF page), scroll the list to it.
+	let root = $state<HTMLElement>();
+	let selfFocusedBlockId: string | undefined;
+
 	function focusBlock(block: OcrBlock): void {
 		if (block.id === focusedBlockIdRef) return;
 		focusedBlockIdRef = block.id;
+		selfFocusedBlockId = block.id;
 		localActiveBlockId = block.id;
 		onBlockFocus?.(block);
 	}
+
+	function estimateRow(index: number): number {
+		const block = blocks[index];
+		return block ? estimateOcrBlockRowHeight(block) : 92;
+	}
+
+	/** Brings a row into view; rows outside the virtual window are reached from size estimates. */
+	function revealBlock(index: number, retry = true): void {
+		const viewport = root?.querySelector<HTMLElement>('[data-testid="virtual-viewport"]');
+		if (!viewport) return;
+		const viewportHeight = viewport.clientHeight || height;
+		const row = viewport.querySelector<HTMLElement>(`[data-virtual-index="${index}"]`);
+		if (row) {
+			const next = revealScrollTop({
+				itemTop: Number.parseFloat(row.style.top) || row.offsetTop,
+				itemHeight: row.offsetHeight || estimateRow(index),
+				scrollTop: viewport.scrollTop,
+				viewportHeight
+			});
+			if (next !== null) viewport.scrollTop = next;
+			return;
+		}
+		if (!retry) return;
+		const anchors = [...viewport.querySelectorAll<HTMLElement>('[data-virtual-index]')].map(
+			(element) => ({
+				index: Number(element.dataset.virtualIndex),
+				top: Number.parseFloat(element.style.top) || 0
+			})
+		);
+		const top = estimateRowTop(anchors, index, estimateRow);
+		viewport.scrollTop = Math.max(0, top + estimateRow(index) / 2 - viewportHeight / 2);
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(() => requestAnimationFrame(() => revealBlock(index, false)));
+		}
+	}
+
+	$effect(() => {
+		const id = activeBlockId;
+		if (!id) return;
+		untrack(() => {
+			if (id === selfFocusedBlockId) return;
+			const index = blocks.findIndex((block) => block.id === id);
+			if (index >= 0) revealBlock(index);
+		});
+	});
 </script>
 
 <aside
+	bind:this={root}
 	data-testid="layout-blocks"
 	class={['layout-blocks', classProp, className]}
 	class:dark={isDark}

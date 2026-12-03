@@ -271,16 +271,24 @@
 			"name": "layout-blocks",
 			"type": "registry:component",
 			"title": "Layout Blocks",
-			"description": "Document layout blocks. Svelte 5 port of Extend UI layout-blocks.",
+			"description": "Document layout blocks, and the PDF block that highlights each block's bounding box on its page and syncs focus between the page and the list. Svelte 5 port of Extend UI layout-blocks.",
 			"files": [
 				{
 					"path": "src/lib/components/layout-blocks/LayoutBlocks.svelte",
 					"type": "registry:component"
 				},
+				{
+					"path": "src/lib/components/layout-blocks/LayoutBlocksBlock.svelte",
+					"type": "registry:component"
+				},
+				{
+					"path": "src/lib/components/layout-blocks/OcrBlockOverlay.svelte",
+					"type": "registry:component"
+				},
 				{ "path": "src/lib/components/layout-blocks/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/layout-blocks/layout-blocks.ts", "type": "registry:lib" }
 			],
-			"registryDependencies": ["dark-mode", "virtual-list"],
+			"registryDependencies": ["dark-mode", "pdf-viewer", "virtual-list"],
 			"dependencies": [
 				"marked@^18.1.0",
 				"hast-util-sanitize@^5.0.2",
