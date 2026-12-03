@@ -38,6 +38,7 @@
 				{ "path": "src/lib/engines/pdf/pdf-engine.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pdf/worker-url.d.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/docx/index.ts", "type": "registry:lib" },
+				{ "path": "src/lib/engines/docx/annotations.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/xlsx.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/index.ts", "type": "registry:lib" },
@@ -47,6 +48,7 @@
 			"dependencies": [
 				"pdfjs-dist@^6.4.299",
 				"docx-preview@^0.4.1",
+				"jszip@^3.10.2",
 				"xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
 				"pptx-browser@^4.1.5"
 			]
@@ -133,7 +135,7 @@
 			"name": "docx-viewer",
 			"type": "registry:component",
 			"title": "DOCX Viewer",
-			"description": "Preview with thumbnail sidebar and dark mode. Svelte 5 port of Extend UI docx-viewer.",
+			"description": "Preview with thumbnail sidebar, outline, comments, tracked changes and dark mode. Svelte 5 port of Extend UI docx-viewer.",
 			"files": [
 				{ "path": "src/lib/components/docx-viewer/DocxViewer.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/docx-viewer/index.ts", "type": "registry:lib" }

@@ -444,3 +444,142 @@ test('a new upload shows only the loading surface until it is ready, like upstre
 	await expect(documentEl).toContainText(uploaded);
 	await expect(page.getByRole('status')).toHaveCount(0);
 });
+
+/** Opens the docs demo's annotated contract (tests/fixtures/annotated.docx). */
+async function openReviewedContract(page: Page): Promise<void> {
+	await page.goto('/docx-viewer');
+	// The first document means the page has hydrated and handlers are live.
+	await expect(page.getByTestId('docx-container')).toContainText(EXPECTED_TEXT, {
+		timeout: 20000
+	});
+	await page.getByRole('button', { name: 'Contract with comments and edits' }).click();
+	await expect(page.getByTestId('docx-container')).toContainText('Master Services Agreement', {
+		timeout: 20000
+	});
+}
+
+test('shows comments and tracked changes from a reviewed document', async ({ page }) => {
+	await openReviewedContract(page);
+
+	const cards = page.getByTestId('docx-annotation-card');
+	await expect(cards).toHaveCount(5);
+	await expect(page.locator('[data-testid="docx-annotation-card"] .docx-annotation-badge')).toHaveText([
+		'Comment',
+		'Reply',
+		'Removed',
+		'Inserted',
+		'Resolved'
+	]);
+	await expect(cards.first()).toContainText('Avery Chen');
+	await expect(cards.first()).toContainText('payment terms');
+	await expect(cards.first()).toContainText('Confirm net 30 with finance.');
+
+	const container = page.getByTestId('docx-container');
+	const deleted = container.locator('del');
+	await expect(deleted).toHaveText('promptly');
+	expect(await deleted.evaluate((node) => getComputedStyle(node).textDecorationLine)).toBe(
+		'line-through'
+	);
+	const anchor = container.locator('.docx-comment-anchor').first();
+	await expect(anchor).toHaveText('payment terms');
+	expect(await anchor.evaluate((node) => getComputedStyle(node).backgroundColor)).not.toBe(
+		'rgba(0, 0, 0, 0)'
+	);
+});
+
+test('switches comments and tracked changes off and on', async ({ page }) => {
+	await openReviewedContract(page);
+	const container = page.getByTestId('docx-container');
+
+	await page.getByRole('switch', { name: 'Show tracked changes' }).click();
+	await expect(container.locator('del')).toBeHidden();
+	await expect(container.locator('ins')).toHaveText('within 30 days');
+	expect(
+		await container.locator('ins').evaluate((node) => getComputedStyle(node).textDecorationLine)
+	).toBe('none');
+	await expect(page.getByTestId('docx-annotation-card')).toHaveCount(3);
+
+	await page.getByRole('switch', { name: 'Show comments' }).click();
+	await expect(page.getByTestId('docx-annotations')).toHaveCount(0);
+	expect(
+		await container
+			.locator('.docx-comment-anchor')
+			.first()
+			.evaluate((node) => getComputedStyle(node).backgroundColor)
+	).toBe('rgba(0, 0, 0, 0)');
+
+	await page.getByRole('switch', { name: 'Show tracked changes' }).click();
+	await expect(container.locator('del')).toBeVisible();
+	await expect(page.getByTestId('docx-annotation-card')).toHaveCount(2);
+});
+
+test('a card scrolls to its text and document text selects its card', async ({ page }) => {
+	await openReviewedContract(page);
+	await page.getByRole('combobox', { name: 'Zoom level' }).selectOption('100');
+	const viewport = page.getByTestId('docx-viewport');
+	const resolved = page.getByTestId('docx-annotation-card').last();
+
+	await resolved.click();
+
+	const anchor = page.getByTestId('docx-container').locator('[data-docx-comment="2"]');
+	await expect(anchor).toHaveAttribute('data-active', 'true');
+	await expect(resolved).toHaveAttribute('aria-current', 'true');
+	await expect(anchor).toBeInViewport();
+	await expect(page.getByTestId('docx-page-indicator')).toContainText('Page 2 of 2');
+	expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+
+	await viewport.evaluate((node) => node.scrollTo({ top: 0 }));
+	await page.getByTestId('docx-container').locator('ins').click();
+	await expect(page.getByTestId('docx-annotation-card').nth(3)).toHaveAttribute(
+		'aria-current',
+		'true'
+	);
+});
+
+test('the outline and in-document links jump to headings', async ({ page }) => {
+	await openReviewedContract(page);
+	await page.getByRole('combobox', { name: 'Zoom level' }).selectOption('100');
+	const url = page.url();
+
+	await page.getByRole('button', { name: 'Toggle outline' }).click();
+	const outline = page.getByTestId('docx-outline');
+	await expect(outline.getByRole('button')).toHaveText([
+		'Master Services Agreement',
+		'Payment',
+		'Termination'
+	]);
+	await outline.getByRole('button', { name: 'Termination' }).click();
+
+	const heading = page.getByTestId('docx-container').locator('[data-docx-outline]').last();
+	await expect(heading).toBeInViewport();
+	await expect(outline.getByRole('button', { name: 'Termination' })).toHaveAttribute(
+		'aria-current',
+		'location'
+	);
+	await expect(page.getByTestId('docx-page-indicator')).toContainText('Page 2 of 2');
+
+	await outline.getByRole('button', { name: 'Master Services Agreement' }).click();
+	await expect(page.getByTestId('docx-page-indicator')).toContainText('Page 1 of 2');
+	await page.getByTestId('docx-container').getByRole('link', { name: 'Termination' }).click();
+	await expect(heading).toBeInViewport();
+	await expect(page.getByTestId('docx-page-indicator')).toContainText('Page 2 of 2');
+	expect(page.url()).toBe(url);
+});
+
+test('a zoomed page wider than the viewport scrolls instead of being cut off on the left', async ({
+	page
+}) => {
+	await page.setViewportSize({ width: 900, height: 800 });
+	await page.goto('/docx-viewer');
+	await expect(page.getByTestId('docx-container')).toContainText(EXPECTED_TEXT, {
+		timeout: 20000
+	});
+	await page.getByRole('combobox', { name: 'Zoom level' }).selectOption('200');
+
+	const viewport = page.getByTestId('docx-viewport');
+	const section = page.getByTestId('docx-container').locator('section').first();
+	const viewportBox = await viewport.boundingBox();
+	const sectionBox = await section.boundingBox();
+	expect(sectionBox!.x).toBeGreaterThanOrEqual(viewportBox!.x);
+	expect(await viewport.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+});
