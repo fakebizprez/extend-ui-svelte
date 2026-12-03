@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { loadDeck, type PptxDeck } from './pptx.js';
+import { loadDeck, naturalSlideSize, type PptxDeck } from './pptx.js';
 
 const fixturePath = join(
 	dirname(fileURLToPath(import.meta.url)),
@@ -27,6 +27,8 @@ describe('loadDeck', () => {
 		const deck: PptxDeck = await loadDeck(fixtureBytes());
 
 		expect(deck.slideCount).toBe(2);
+		// 9144000 x 5143500 EMU is 960 x 540 CSS px.
+		expect(deck.slideSize).toEqual({ width: 960, height: 540 });
 		expect(typeof deck.renderSlide).toBe('function');
 		expect(typeof deck.destroy).toBe('function');
 		deck.destroy();
@@ -54,6 +56,15 @@ describe('loadDeck', () => {
 
 	it('rejects bytes that are not a ZIP archive', async () => {
 		await expect(loadDeck(new Uint8Array([1, 2, 3, 4]))).rejects.toThrow();
+	});
+});
+
+describe('naturalSlideSize', () => {
+	it('converts EMU to CSS pixels and falls back for broken sizes', () => {
+		expect(naturalSlideSize({ cx: 12192000, cy: 6858000 })).toEqual({ width: 1280, height: 720 });
+		expect(naturalSlideSize({ cx: 0, cy: 6858000 })).toEqual({ width: 960, height: 540 });
+		expect(naturalSlideSize({ cx: Number.NaN, cy: 1 })).toEqual({ width: 960, height: 540 });
+		expect(naturalSlideSize(undefined)).toEqual({ width: 960, height: 540 });
 	});
 });
 

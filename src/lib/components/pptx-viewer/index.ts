@@ -7,6 +7,7 @@ export { default as PptxViewer } from './PptxViewer.svelte';
 export { default as PptxViewerPreview } from './PptxViewer.svelte';
 export { default } from './PptxViewer.svelte';
 export { default as PptxSlide } from './PptxSlide.svelte';
+export type { PptxZoomLevel, PptxZoomMode } from './slide-layout.js';
 export type PptxViewerProps = ComponentProps<typeof PptxViewer>;
 /** Upstream React props type name. */
 export type PptxViewerPreviewProps = PptxViewerProps;
