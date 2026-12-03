@@ -1,7 +1,8 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { utils, write } from 'xlsx';
 import XlsxViewer from './XlsxViewer.svelte';
 import XlsxEditor from '../xlsx-editor/XlsxEditor.svelte';
@@ -227,7 +228,7 @@ describe('XlsxViewer', () => {
 		await fireEvent.keyDown(grid, { key: 'End', ctrlKey: true });
 		const last = await screen.findByRole('gridcell', { name: 'value-999' });
 		expect(last).toHaveAttribute('aria-selected', 'true');
-		expect(screen.getByTestId('virtual-viewport').scrollTop).toBe(1001 * 34 - 340);
+		expect(screen.getByTestId('xlsx-viewport').scrollTop).toBe(1001 * 34 - 340);
 	});
 
 	it('reports the same row count as the editor for the same file', async () => {
@@ -285,7 +286,7 @@ describe('XlsxViewer', () => {
 		expect(rendered.length).toBeLessThan(100);
 		expect(screen.queryByRole('gridcell', { name: 'row-999' })).not.toBeInTheDocument();
 
-		const viewport = screen.getByTestId('virtual-viewport');
+		const viewport = screen.getByTestId('xlsx-viewport');
 		viewport.scrollTop = 1001 * 34;
 		await fireEvent.scroll(viewport);
 
@@ -342,5 +343,221 @@ describe('XlsxViewer', () => {
 
 		expect(onIsDarkChange).toHaveBeenCalledTimes(1);
 		expect(onIsDarkChange).toHaveBeenCalledWith(true);
+	});
+});
+
+describe('XlsxViewer formatting, frozen panes, zoom and search', () => {
+	/** Two sheets (Revenue, Notes); Revenue freezes row 1 and column A and merges A33:F33. */
+	const formatted = () => new Uint8Array(readFileSync('tests/fixtures/formatted.xlsx'));
+	const cell = (container: HTMLElement, ref: string) =>
+		container.querySelector<HTMLElement>(`[data-cell="${ref}"]`);
+	/** One inline style property of a cell (jsdom writes colors as rgb()). */
+	const prop = (container: HTMLElement, ref: string, name: string) =>
+		cell(container, ref)?.style.getPropertyValue(name) ?? '';
+	const rgb = (hex: string) =>
+		`rgb(${[1, 3, 5].map((index) => parseInt(hex.slice(index, index + 2), 16)).join(', ')})`;
+
+	async function renderFormatted() {
+		const result = render(XlsxViewer, { ...DARK, data: formatted() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		return result;
+	}
+
+	async function openSearch() {
+		await fireEvent.click(screen.getByRole('button', { name: 'Search workbook' }));
+		return screen.getByRole('searchbox', { name: 'Search workbook' });
+	}
+
+	it("shows number-format text and the file's fonts, fills, borders and alignment", async () => {
+		const { container } = await renderFormatted();
+
+		expect(cell(container, 'B2')).toHaveTextContent('$10,000.50');
+		expect(cell(container, 'K2')).toHaveTextContent('15.8%');
+		expect(cell(container, 'L2')).toHaveTextContent('Jan 15, 2026');
+		expect(prop(container, 'A1', 'background')).toBe(rgb('#1F4E79'));
+		expect(prop(container, 'A1', 'color')).toBe(rgb('#FFFFFF'));
+		expect(prop(container, 'A1', 'font-weight')).toBe('700');
+		expect(prop(container, 'A1', 'justify-content')).toBe('center');
+		// General alignment: numbers right, text left.
+		expect(prop(container, 'B2', 'justify-content')).toBe('flex-end');
+		expect(prop(container, 'A2', 'justify-content')).toBe('flex-start');
+		expect(prop(container, 'J2', 'background')).toBe(rgb('#DAE3F3'));
+		expect(prop(container, 'J2', 'border-bottom')).toBe(`3px double ${rgb('#1F4E79')}`);
+		expect(prop(container, 'K5', 'color')).toBe(rgb('#C00000'));
+
+		// Row 34 renders once the windowed body scrolls to it.
+		const viewport = screen.getByTestId('xlsx-viewport');
+		viewport.scrollTop = 2000;
+		await fireEvent.scroll(viewport);
+		expect(prop(container, 'A34', 'text-decoration-line')).toBe('underline');
+		expect(prop(container, 'B34', 'text-decoration-line')).toBe('line-through');
+		expect(prop(container, 'C34', 'background')).toBe(rgb('#FFF2CC'));
+		expect(prop(container, 'C34', 'justify-content')).toBe('flex-end');
+		expect(prop(container, 'D34', 'color')).toBe(rgb('#4472C4'));
+	});
+
+	it('sizes columns from the file and freezes the header row and first column', async () => {
+		const { container } = await renderFormatted();
+
+		const headerRow = screen.getAllByRole('row')[0] as HTMLElement;
+		expect(headerRow.getAttribute('style')).toContain(
+			'grid-template-columns: 48px 131px 96px 96px 96px 96px 96px 96px 96px 96px 110px 100px 103px;'
+		);
+		const firstRow = container.querySelector('[data-row-index="0"]') as HTMLElement;
+		expect(firstRow).toHaveClass('xlsx-frozen-row');
+		expect(firstRow.getAttribute('style')).toContain('top: 28px');
+		// The frozen row sits outside the windowed body, so it always renders.
+		expect(firstRow.parentElement).toBe(screen.getByRole('grid'));
+		expect(cell(container, 'A2')).toHaveClass('frozen');
+		expect(prop(container, 'A2', 'left')).toBe('48px');
+		expect(cell(container, 'B2')).not.toHaveClass('frozen');
+		expect(screen.getByRole('columnheader', { name: 'A' })).toHaveClass('frozen');
+		expect(screen.getByRole('columnheader', { name: 'B' })).not.toHaveClass('frozen');
+	});
+
+	it('spans merged cells across their columns', async () => {
+		const { container } = await renderFormatted();
+		const viewport = screen.getByTestId('xlsx-viewport');
+		viewport.scrollTop = 2000;
+		await fireEvent.scroll(viewport);
+
+		const note = cell(container, 'A33') as HTMLElement;
+		expect(note).toHaveTextContent('Figures are unaudited and rounded to the cent.');
+		expect(note).toHaveAttribute('aria-colspan', '6');
+		expect(note.style.getPropertyValue('grid-column')).toBe('span 6');
+		// The merge crosses the frozen column edge, so it is not pinned.
+		expect(note).not.toHaveClass('frozen');
+		for (const ref of ['B33', 'C33', 'F33']) expect(cell(container, ref)).toBeNull();
+		expect(cell(container, 'G33')).not.toBeNull();
+	});
+
+	it('keeps the selected cell clear of the frozen panes when scrolling to it', async () => {
+		const { container } = await renderFormatted();
+		const grid = screen.getByRole('grid');
+		const viewport = screen.getByTestId('xlsx-viewport');
+		grid.focus();
+
+		await fireEvent.keyDown(grid, { key: 'End', ctrlKey: true });
+		expect(cell(container, 'L34')).toHaveAttribute('aria-selected', 'true');
+		// Row 34's bottom edge meets the viewport's (480 + the 28px header row).
+		expect(viewport.scrollTop).toBe(28 + 33 * 34 + 34 - 508);
+
+		await fireEvent.keyDown(grid, { key: 'Home', ctrlKey: true });
+		await fireEvent.keyDown(grid, { key: 'ArrowDown' });
+		// Row 2 lands just below the frozen header row.
+		expect(viewport.scrollTop).toBe(0);
+		expect(screen.getByRole('gridcell', { name: 'North' })).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('zooms in steps, limits the range, and resets for a new workbook', async () => {
+		const { container, rerender } = await renderFormatted();
+		const grid = screen.getByRole('grid');
+		const select = screen.getByRole('combobox', { name: 'Zoom level' });
+		expect(select).toHaveValue('100');
+		expect(
+			within(select).getAllByRole('option').map((option) => option.textContent)
+		).toEqual(['10%', '25%', '50%', '75%', '100%', '125%', '150%', '175%', '200%', '400%']);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+		expect(select).toHaveValue('125');
+		expect(grid).toHaveAttribute('data-zoom', '125');
+		expect(screen.getAllByRole('row')[0]?.getAttribute('style')).toContain(
+			'grid-template-columns: 60px 163.75px 120px'
+		);
+		expect(container.querySelector('[data-row-index="1"]')?.getAttribute('style')).toContain(
+			'height: 42.5px'
+		);
+
+		await fireEvent.change(select, { target: { value: '10' } });
+		expect(grid).toHaveAttribute('data-zoom', '10');
+		expect(screen.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+		await fireEvent.change(select, { target: { value: '400' } });
+		expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
+		expect(select).toHaveValue('200');
+
+		await rerender({ data: inventoryBytes() });
+		await screen.findByRole('gridcell', { name: 'Resistor kit' });
+		expect(screen.getByRole('combobox', { name: 'Zoom level' })).toHaveValue('100');
+	});
+
+	it("searches every sheet's shown values and steps through results with wrap-around", async () => {
+		await renderFormatted();
+		const input = await openSearch();
+		const status = screen.getByTestId('search-status');
+		expect(input).toHaveFocus();
+		expect(status).toHaveTextContent('No search');
+
+		await fireEvent.input(input, { target: { value: 'north' } });
+		expect(status).toHaveTextContent('Searching');
+		await waitFor(() => expect(status).toHaveTextContent('1 / 2'));
+		expect(screen.getByTestId('search-location')).toHaveTextContent('Revenue!A2');
+		await waitFor(() =>
+			expect(screen.getByRole('gridcell', { name: 'North' })).toHaveAttribute('aria-selected', 'true')
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next result' }));
+		expect(screen.getByTestId('search-location')).toHaveTextContent('Notes!A2');
+		await waitFor(() =>
+			expect(screen.getByRole('gridcell', { name: 'North region target raised' })).toHaveAttribute(
+				'aria-selected',
+				'true'
+			)
+		);
+		expect(screen.getByRole('tab', { name: 'Notes' })).toHaveAttribute('aria-selected', 'true');
+
+		// Enter wraps past the last result; Shift+Enter goes back.
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(screen.getByTestId('search-location')).toHaveTextContent('Revenue!A2');
+		await waitFor(() =>
+			expect(screen.getByRole('gridcell', { name: 'North' })).toHaveAttribute('aria-selected', 'true')
+		);
+		await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+		expect(screen.getByTestId('search-location')).toHaveTextContent('Notes!A2');
+
+		// Switching sheets by hand stays put once a result has been shown.
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Revenue' }));
+		await screen.findByRole('gridcell', { name: 'North' });
+		expect(screen.getByRole('tab', { name: 'Revenue' })).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('matches formulas, reports no results, and clears the search and selection', async () => {
+		const { container } = await renderFormatted();
+		const input = await openSearch();
+		const status = screen.getByTestId('search-status');
+
+		await fireEvent.input(input, { target: { value: 'sum(b2:i2)' } });
+		await waitFor(() => expect(status).toHaveTextContent('1 / 1'));
+		expect(screen.getByTestId('search-location')).toHaveTextContent('Revenue!J2');
+		await waitFor(() => expect(cell(container, 'J2')).toHaveAttribute('aria-selected', 'true'));
+
+		await fireEvent.input(input, { target: { value: 'zzz' } });
+		await waitFor(() => expect(status).toHaveTextContent('No results'));
+		expect(screen.getByRole('button', { name: 'Previous result' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Next result' })).toBeDisabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+		expect(input).toHaveValue('');
+		expect(status).toHaveTextContent('No search');
+		expect(container.querySelector('[role="gridcell"][aria-selected="true"]')).toBeNull();
+	});
+
+	it('closes the search popover with Escape and returns focus to its button', async () => {
+		await renderFormatted();
+		const input = await openSearch();
+		const toggle = screen.getByRole('button', { name: 'Search workbook' });
+		expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(screen.queryByRole('dialog', { name: 'Search workbook' })).not.toBeInTheDocument();
+		expect(toggle).toHaveAttribute('aria-expanded', 'false');
+		expect(toggle).toHaveFocus();
+	});
+
+	it('disables zoom and search until a workbook is ready', () => {
+		render(XlsxViewer, { ...DARK });
+		expect(screen.getByRole('button', { name: 'Search workbook' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+		expect(screen.getByRole('combobox', { name: 'Zoom level' })).toBeDisabled();
 	});
 });

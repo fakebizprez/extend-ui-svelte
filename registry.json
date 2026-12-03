@@ -41,6 +41,7 @@
 				{ "path": "src/lib/engines/docx/annotations.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/xlsx/xlsx.ts", "type": "registry:lib" },
+				{ "path": "src/lib/engines/xlsx/formatting.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/pptx.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pptx/pptx-browser.d.ts", "type": "registry:lib" }
@@ -146,7 +147,7 @@
 			"name": "xlsx-viewer",
 			"type": "registry:component",
 			"title": "XLSX Viewer",
-			"description": "Sheet tabs, virtual rows, dark mode. Svelte 5 port of Extend UI xlsx-viewer.",
+			"description": "Sheet tabs, virtual rows, cell formatting, frozen panes, zoom, search, dark mode. Svelte 5 port of Extend UI xlsx-viewer.",
 			"files": [
 				{ "path": "src/lib/components/xlsx-viewer/XlsxViewer.svelte", "type": "registry:component" },
 				{
@@ -156,6 +157,10 @@
 				{ "path": "src/lib/components/xlsx-viewer/index.ts", "type": "registry:lib" },
 				{
 					"path": "src/lib/components/xlsx-viewer/grid-navigation.ts",
+					"type": "registry:lib"
+				},
+				{
+					"path": "src/lib/components/xlsx-viewer/cell-format.ts",
 					"type": "registry:lib"
 				}
 			],

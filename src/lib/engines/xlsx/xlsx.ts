@@ -39,13 +39,21 @@ export async function loadWorkbookFromBytes(
  * such as `/fixtures/sample.xlsx` as well as absolute URLs.
  */
 export async function loadWorkbookFromUrl(url: string): Promise<WorkBook> {
+	return loadWorkbookFromBytes(await fetchWorkbookBytes(url));
+}
+
+/**
+ * Fetches a workbook URL's bytes, for callers that parse them more than once
+ * (the viewer reads values with SheetJS and formatting with readWorkbookFormatting).
+ */
+export async function fetchWorkbookBytes(url: string): Promise<Uint8Array> {
 	const response = await fetch(url);
 	if (!response.ok) {
 		throw new Error(
 			`Cannot load workbook from "${url}": ${response.status} ${response.statusText}`.trim()
 		);
 	}
-	return loadWorkbookFromBytes(await response.arrayBuffer());
+	return new Uint8Array(await response.arrayBuffer());
 }
 
 /** Returns the workbook's sheet names in order. Pure and synchronous. */
@@ -106,6 +114,12 @@ export interface XlsxSheetGrid {
 	values: unknown[][];
 	/** Formula text without the leading `=`, keyed by zero-based `row:col`. */
 	formulas: Record<string, string>;
+	/**
+	 * Number-format text (what spreadsheet apps show, such as `$1,250.00` or
+	 * `Jan 15, 2026`) for number and date cells whose text differs from the
+	 * raw value, keyed by zero-based `row:col`.
+	 */
+	formatted: Record<string, string>;
 }
 
 function unknownSheetError(workbook: WorkBook, sheetName: string): Error {
@@ -122,7 +136,7 @@ function unknownSheetError(workbook: WorkBook, sheetName: string): Error {
 export async function sheetToGrid(workbook: WorkBook, sheetName: string): Promise<XlsxSheetGrid> {
 	const worksheet = workbook.Sheets?.[sheetName];
 	if (!worksheet) throw unknownSheetError(workbook, sheetName);
-	if (!worksheet['!ref']) return { values: [], formulas: {} };
+	if (!worksheet['!ref']) return { values: [], formulas: {}, formatted: {} };
 
 	const XLSX = await loadSheetJs();
 	// The sheet's own range starts at its first used cell; widen it to A1.
@@ -135,10 +149,18 @@ export async function sheetToGrid(workbook: WorkBook, sheetName: string): Promis
 		range
 	});
 	const formulas: Record<string, string> = {};
+	const formatted: Record<string, string> = {};
 	for (let r = used.s.r; r <= used.e.r; r += 1) {
 		for (let c = used.s.c; c <= used.e.c; c += 1) {
 			const cell = worksheet[XLSX.utils.encode_cell({ r, c })];
 			if (typeof cell?.f === 'string' && cell.f) formulas[`${r}:${c}`] = cell.f;
+			if (
+				(cell?.t === 'n' || cell?.t === 'd') &&
+				typeof cell.w === 'string' &&
+				cell.w !== String(cell.v)
+			) {
+				formatted[`${r}:${c}`] = cell.w;
+			}
 			// sheet_to_json reads error cells as blank; keep the error instead.
 			if (cell?.t === 'e') {
 				const code =
@@ -150,7 +172,7 @@ export async function sheetToGrid(workbook: WorkBook, sheetName: string): Promis
 			}
 		}
 	}
-	return { values, formulas };
+	return { values, formulas, formatted };
 }
 
 /** Returns the number of data rows `sheetToRows` would return for a sheet. */

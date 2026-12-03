@@ -126,7 +126,8 @@ test('xlsx-viewer selects cells and navigates by keyboard, read-only like upstre
 	const grid = viewer.getByRole('grid');
 	const kit = viewer.getByRole('gridcell', { name: 'Resistor kit' });
 	await expect(kit).toBeVisible();
-	await expect(grid.getByTestId('virtual-viewport')).not.toHaveAttribute('tabindex');
+	// One Tab stop: the scroller around the grid is not a second one.
+	await expect(viewer.getByTestId('xlsx-viewport')).not.toHaveAttribute('tabindex');
 	await expect(grid).toHaveAttribute('tabindex', '0');
 
 	await kit.click();
@@ -146,4 +147,126 @@ test('xlsx-viewer selects cells and navigates by keyboard, read-only like upstre
 	await page.keyboard.type('9');
 	await expect(viewer.locator('input')).toHaveCount(0);
 	await expect(viewer.getByRole('gridcell', { name: '85', exact: true })).toBeVisible();
+});
+
+async function openFormattedReport(page: import('@playwright/test').Page) {
+	// Tall enough for the whole viewer, so cells in its scroller are in the page viewport.
+	await page.setViewportSize({ width: 1280, height: 1400 });
+	await page.goto('/xlsx-viewer');
+	const viewer = page.getByTestId('xlsx-viewer').first();
+	// The simple workbook loads first; once it shows, the page is interactive.
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+	await page.getByRole('button', { name: 'Formatted revenue report' }).click();
+	await expect(viewer.getByRole('gridcell', { name: 'North', exact: true })).toBeVisible();
+	await viewer.scrollIntoViewIfNeeded();
+	return viewer;
+}
+
+/** The data-cell address of the element painted on top at a cell's center. */
+async function cellOnTop(locator: import('@playwright/test').Locator): Promise<string | undefined> {
+	const box = await locator.boundingBox();
+	if (!box) return undefined;
+	return locator.page().evaluate(
+		([x, y]) =>
+			(document.elementFromPoint(x, y)?.closest('[data-cell]') as HTMLElement | null)?.dataset.cell,
+		[box.x + box.width / 2, box.y + box.height / 2]
+	);
+}
+
+test('xlsx-viewer shows number formats, fonts and fills from the file', async ({ page }) => {
+	const viewer = await openFormattedReport(page);
+	const cell = (ref: string) => viewer.locator(`[data-cell="${ref}"]`);
+
+	await expect(cell('B2')).toHaveText('$10,000.50');
+	await expect(cell('K2')).toHaveText('15.8%');
+	await expect(cell('L2')).toHaveText('Jan 15, 2026');
+	await expect(cell('A1')).toHaveCSS('background-color', 'rgb(31, 78, 121)');
+	await expect(cell('A1')).toHaveCSS('color', 'rgb(255, 255, 255)');
+	await expect(cell('A1')).toHaveCSS('font-weight', '700');
+	await expect(cell('K5')).toHaveCSS('color', 'rgb(192, 0, 0)');
+	// Column A is 131px wide in the file; B is 96px.
+	expect((await cell('A2').boundingBox())?.width).toBeCloseTo(131, 0);
+	expect((await cell('B2').boundingBox())?.width).toBeCloseTo(96, 0);
+	// Numbers sit at the right edge of their cell, text at the left.
+	const number = await cell('B2').locator('.xlsx-cell-text').boundingBox();
+	const box = await cell('B2').boundingBox();
+	expect(number && box && box.x + box.width - (number.x + number.width)).toBeLessThan(12);
+});
+
+test('xlsx-viewer keeps frozen rows and columns in place while scrolling', async ({ page }) => {
+	const viewer = await openFormattedReport(page);
+	const viewport = viewer.getByTestId('xlsx-viewport');
+	const header = viewer.locator('[data-cell="G1"]');
+	const region = viewer.locator('[data-cell="A12"]');
+	const quarter = viewer.locator('[data-cell="B12"]');
+	const headerBefore = await header.boundingBox();
+	const regionBefore = await region.boundingBox();
+
+	await viewport.evaluate((element) => element.scrollBy(400, 200));
+	await expect.poll(() => viewport.evaluate((element) => element.scrollTop)).toBe(200);
+
+	// The frozen header row keeps its top; the frozen first column keeps its left.
+	expect((await header.boundingBox())?.y).toBeCloseTo(headerBefore?.y ?? 0, 0);
+	expect((await region.boundingBox())?.x).toBeCloseTo(regionBefore?.x ?? 0, 0);
+	expect(await cellOnTop(region)).toBe('A12');
+	expect(await cellOnTop(header)).toBe('G1');
+	// Column B scrolled under the frozen column A.
+	const quarterBox = await quarter.boundingBox();
+	const regionBox = await region.boundingBox();
+	expect((quarterBox?.x ?? 0) + (quarterBox?.width ?? 0)).toBeLessThan(
+		(regionBox?.x ?? 0) + (regionBox?.width ?? 0)
+	);
+});
+
+test('xlsx-viewer zooms the grid with the toolbar', async ({ page }) => {
+	const viewer = await openFormattedReport(page);
+	const cell = viewer.locator('[data-cell="B2"]');
+	const before = await cell.boundingBox();
+
+	await viewer.getByRole('button', { name: 'Zoom in' }).click();
+	await expect(viewer.getByRole('combobox', { name: 'Zoom level' })).toHaveValue('125');
+	await expect
+		.poll(async () => Math.abs(((await cell.boundingBox())?.width ?? 0) - (before?.width ?? 0) * 1.25))
+		.toBeLessThan(1);
+
+	await viewer.getByRole('combobox', { name: 'Zoom level' }).selectOption('50');
+	// Rows are 34px with a 1px border: 33px tall at 100%, 16px at 50%.
+	await expect
+		.poll(async () => Math.abs(((await cell.boundingBox())?.height ?? 0) - (before?.height ?? 0) * 0.5))
+		.toBeLessThan(1);
+	await expect(viewer.getByRole('gridcell', { name: 'Islands' })).toBeVisible();
+});
+
+test('xlsx-viewer searches across sheets and selects each result', async ({ page }) => {
+	const viewer = await openFormattedReport(page);
+	await viewer.getByRole('button', { name: 'Search workbook' }).click();
+	const input = viewer.getByRole('searchbox', { name: 'Search workbook' });
+	await expect(input).toBeFocused();
+
+	await input.fill('north');
+	await expect(viewer.getByTestId('search-status')).toContainText('1 / 2');
+	await expect(viewer.getByTestId('search-location')).toHaveText('Revenue!A2');
+	await expect(viewer.getByRole('gridcell', { name: 'North', exact: true })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+
+	await input.press('Enter');
+	await expect(viewer.getByTestId('search-location')).toHaveText('Notes!A2');
+	await expect(viewer.getByRole('tab', { name: 'Notes' })).toHaveAttribute('aria-selected', 'true');
+	await expect(viewer.getByRole('gridcell', { name: 'North region target raised' })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+
+	// A result far down the sheet scrolls into view below the frozen header.
+	await input.fill('islands');
+	await expect(viewer.getByTestId('search-location')).toHaveText('Revenue!A31');
+	const islands = viewer.getByRole('gridcell', { name: 'Islands' });
+	await expect(islands).toBeInViewport();
+	await expect.poll(() => cellOnTop(islands)).toBe('A31');
+
+	await input.press('Escape');
+	await expect(viewer.getByRole('dialog', { name: 'Search workbook' })).toHaveCount(0);
+	await expect(viewer.getByRole('button', { name: 'Search workbook' })).toBeFocused();
 });

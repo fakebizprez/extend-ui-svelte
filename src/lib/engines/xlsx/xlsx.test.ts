@@ -112,7 +112,7 @@ describe('xlsx engine', () => {
 		const workbook = await loadWorkbookFromBytes(fixtureBytes());
 		workbook.Sheets['Inventory'] = {};
 
-		expect(await sheetToGrid(workbook, 'Inventory')).toEqual({ values: [], formulas: {} });
+		expect(await sheetToGrid(workbook, 'Inventory')).toEqual({ values: [], formulas: {}, formatted: {} });
 		await expect(sheetToGrid(workbook, 'Missing')).rejects.toThrow('Unknown sheet: "Missing"');
 	});
 
