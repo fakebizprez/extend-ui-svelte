@@ -5,9 +5,16 @@ import {
 	clampColumnWidth,
 	COLUMN_RESIZE_STEP,
 	estimateTextWidth,
+	clampRowHeight,
 	keyboardColumnWidth,
+	keyboardRowHeight,
 	MAX_COLUMN_WIDTH,
-	MIN_COLUMN_WIDTH
+	MAX_ROW_HEIGHT,
+	MIN_COLUMN_WIDTH,
+	MIN_ROW_HEIGHT,
+	ROW_RESIZE_STEP,
+	wrappedLineCount,
+	wrappedRowHeight
 } from './column-sizing.js';
 import { cellFont, cellTextInset } from './cell-format.js';
 
@@ -48,6 +55,37 @@ describe('column sizing', () => {
 		expect(autofitColumnWidth([{ text: 'x'.repeat(400), font: '13px a', extra: 0 }], measure)).toBe(
 			MAX_COLUMN_WIDTH
 		);
+	});
+
+	it('clamps row heights between 16px and 409pt and steps them with the arrow keys', () => {
+		expect(MIN_ROW_HEIGHT).toBe(16);
+		expect(MAX_ROW_HEIGHT).toBe(546);
+		expect(clampRowHeight(3)).toBe(MIN_ROW_HEIGHT);
+		expect(clampRowHeight(900)).toBe(MAX_ROW_HEIGHT);
+		expect(clampRowHeight(Number.NaN)).toBe(MIN_ROW_HEIGHT);
+		expect(ROW_RESIZE_STEP).toBe(4);
+		expect(keyboardRowHeight('ArrowDown', false, 20)).toBe(24);
+		expect(keyboardRowHeight('ArrowUp', false, 20)).toBe(16);
+		expect(keyboardRowHeight('ArrowDown', true, 20)).toBe(36);
+		expect(keyboardRowHeight('End', false, 20)).toBe(MAX_ROW_HEIGHT);
+		expect(keyboardRowHeight('Home', false, 20)).toBe(MIN_ROW_HEIGHT);
+		expect(keyboardRowHeight('ArrowRight', false, 20)).toBeNull();
+	});
+
+	it('counts wrapped lines word by word, breaking long words and line breaks', () => {
+		// Each character is 10px wide.
+		const measure = (text: string) => text.length * 10;
+		expect(wrappedLineCount('', 100, '13px x', measure)).toBe(1);
+		expect(wrappedLineCount('one two three', 100, '13px x', measure)).toBe(2);
+		expect(wrappedLineCount('one two three four', 70, '13px x', measure)).toBe(3);
+		expect(wrappedLineCount('abcdefghijklmnopqrstuvwxyz', 100, '13px x', measure)).toBe(3);
+		expect(wrappedLineCount('a\nb\n\nc', 100, '13px x', measure)).toBe(4);
+	});
+
+	it('sizes a wrapped row from its line count and font size', () => {
+		// One 13px line fits Excel's 15pt (20px) default row.
+		expect(wrappedRowHeight(1, 13)).toBe(21);
+		expect(wrappedRowHeight(3, 13)).toBe(55);
 	});
 
 	it('estimates text width from the font size when no canvas can measure it', () => {

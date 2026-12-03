@@ -58,6 +58,22 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 			'showUpload', 'src', 'toolbarActions'
 		]
 	},
+	'xlsx-viewer/XlsxWorkbookSurface.svelte': {
+		upstream: 'XlsxWorkbookSurface',
+		props: [
+			'className', 'isDark', 'onDownload', 'onIsDarkChange', 'onUploadClick',
+			'renderTableHeaderMenu', 'showDownloadButton', 'showNightRenderToggle', 'showToolbar',
+			'showUploadButton', 'toolbarActions', 'workbookIdentity'
+		]
+	},
+	'xlsx-viewer/WorkbookTableHeaderMenu.svelte': {
+		upstream: 'WorkbookTableHeaderMenu',
+		props: ['direction', 'sortAscending', 'sortDescending', 'triggerIcon', 'triggerProps']
+	},
+	'xlsx-viewer/XlsxScroller.svelte': {
+		upstream: 'renderXlsxScroller',
+		props: ['children', 'viewportProps']
+	},
 	'xlsx-editor/XlsxEditor.svelte': {
 		upstream: 'XlsxEditorPreview',
 		props: ['className', 'fileName', 'isDark', 'onIsDarkChange', 'src']

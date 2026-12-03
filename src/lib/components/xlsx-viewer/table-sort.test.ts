@@ -1,0 +1,65 @@
+// MIT License — Svelte 5 port of Extend UI xlsx-viewer. Upstream: extend-hq/ui (MIT).
+import { describe, expect, it } from 'vitest';
+import { emptySheetFormatting, type XlsxTable } from '../../engines/xlsx/formatting.js';
+import type { XlsxSheetGrid } from '../../engines/xlsx/xlsx.js';
+import { applyRowOrder, tableRowOrder } from './table-sort.js';
+
+const TABLE: XlsxTable = {
+	name: 'Orders',
+	range: { startRow: 1, startCol: 0, endRow: 6, endCol: 1 },
+	headerRowCount: 1,
+	totalsRowCount: 1,
+	columns: ['Name', 'Amount']
+};
+
+const values = [
+	['above', null],
+	['Name', 'Amount'],
+	['b', 20],
+	['A', null],
+	['c', 'text'],
+	['d', 5],
+	['Total', 25],
+	['below', null]
+];
+
+describe('tableRowOrder', () => {
+	it('sorts the data rows between the header and totals rows, blanks last', () => {
+		const ascending = tableRowOrder(values, TABLE, 1, 'ascending');
+		// Numbers, then text, then blanks; the header and totals rows stay put.
+		expect(ascending).toEqual(new Map([[2, 5], [3, 2], [4, 4], [5, 3]]));
+		const descending = tableRowOrder(values, TABLE, 1, 'descending');
+		expect(descending).toEqual(new Map([[2, 4], [3, 2], [4, 5], [5, 3]]));
+	});
+
+	it('compares text case-insensitively', () => {
+		expect(tableRowOrder(values, TABLE, 0, 'ascending')).toEqual(
+			new Map([[2, 3], [3, 2], [4, 4], [5, 5]])
+		);
+	});
+});
+
+describe('applyRowOrder', () => {
+	it('moves values, formulas, number formats, styles and rich text with their rows, as Excel sorts', () => {
+		const grid: XlsxSheetGrid = {
+			values: [['x'], ['y'], ['z']],
+			formulas: { '0:0': 'A9' },
+			formatted: { '1:0': 'Y!' },
+			rowHeights: { 0: 30 }
+		};
+		const format = emptySheetFormatting();
+		format.cellStyles = { '0:0': 3, '2:0': 4 };
+		format.richText = { '1:0': [{ text: 'y' }] };
+		const order = new Map([[0, 1], [1, 0]]);
+		const { grid: moved, format: movedFormat } = applyRowOrder(grid, format, order);
+		expect(moved.values).toEqual([['y'], ['x'], ['z']]);
+		expect(moved.formulas).toEqual({ '1:0': 'A9' });
+		expect(moved.formatted).toEqual({ '0:0': 'Y!' });
+		// Row heights stay with the row positions.
+		expect(moved.rowHeights).toEqual({ 0: 30 });
+		expect(movedFormat.cellStyles).toEqual({ '1:0': 3, '2:0': 4 });
+		expect(movedFormat.richText).toEqual({ '0:0': [{ text: 'y' }] });
+		// The input is left alone.
+		expect(grid.values[0]).toEqual(['x']);
+	});
+});

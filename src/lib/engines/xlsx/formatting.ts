@@ -3,18 +3,23 @@
 // SpreadsheetML parts. SheetJS Community Edition gives values and number
 // format text (cell.w) but not fonts, borders, alignment, per-cell style
 // indexes or frozen panes, so this module reads styles.xml, the theme, and
-// each sheet's sheetViews, cols, merges and cell style indexes itself.
+// each sheet's sheetViews, cols, merges and cell style indexes itself, plus
+// hidden rows and columns, conditional formats (with their dxf styles),
+// rich text runs and Excel tables.
 // Browser-only like the rest of the engine: it uses DOMParser, and jszip is
 // loaded with a dynamic import.
+import type JSZip from 'jszip';
 import {
 	child,
 	children,
 	decodeCellRef,
 	descendants,
 	numberAttr,
+	parseRels,
 	parseXml,
 	readPart,
-	readWorkbookParts
+	readWorkbookParts,
+	relsPath
 } from './package.js';
 
 export { decodeCellRef };
@@ -58,6 +63,58 @@ export interface XlsxMergeRange {
 	endCol: number;
 }
 
+/** A run of rich text: its text and, when it sets one, its own font. */
+export interface XlsxTextRun {
+	text: string;
+	/** Font properties only (bold, italic, underline, strike, size, name, color). */
+	font?: XlsxCellStyle;
+}
+
+/** One threshold of a color scale or data bar (`<cfvo>`). */
+export interface XlsxConditionalThreshold {
+	/** min, max, num, percent, percentile or formula. */
+	type: string;
+	value?: string;
+}
+
+/** One conditional formatting rule (`<cfRule>`) and the ranges it covers. */
+export interface XlsxConditionalRule {
+	/** cellIs, containsText, colorScale, dataBar, top10, aboveAverage, expression, ... */
+	type: string;
+	/** Lower numbers win. */
+	priority: number;
+	ranges: XlsxMergeRange[];
+	/** The rule's dxf format, resolved. */
+	style?: XlsxCellStyle;
+	operator?: string;
+	stopIfTrue?: boolean;
+	/** `<formula>` texts, as written in the file. */
+	formulas: string[];
+	/** Text of containsText, notContainsText, beginsWith and endsWith rules. */
+	text?: string;
+	rank?: number;
+	percent?: boolean;
+	bottom?: boolean;
+	/** False for below-average rules; Excel's default is true. */
+	aboveAverage?: boolean;
+	equalAverage?: boolean;
+	/** Color scale and data bar thresholds. */
+	thresholds?: XlsxConditionalThreshold[];
+	/** Color scale stops, or the data bar color. `#rrggbb`. */
+	colors?: string[];
+}
+
+/** An Excel table (ListObject) on a sheet. */
+export interface XlsxTable {
+	name: string;
+	/** The table's whole range, header and totals rows included. */
+	range: XlsxMergeRange;
+	headerRowCount: number;
+	totalsRowCount: number;
+	/** Column names, left to right. */
+	columns: string[];
+}
+
 /** Layout and formatting for one sheet. */
 export interface XlsxSheetFormatting {
 	/** cellXfs index per cell, keyed by zero-based `row:col`. Cells with style 0 are left out. */
@@ -77,6 +134,24 @@ export interface XlsxSheetFormatting {
 	frozenRows: number;
 	/** Columns left of the frozen pane split. */
 	frozenColumns: number;
+	/** Zero-based rows the file hides. */
+	hiddenRows: Record<number, true>;
+	/** Zero-based columns the file hides. */
+	hiddenColumns: Record<number, true>;
+	/** Conditional formatting rules in file order. */
+	conditionalFormats: XlsxConditionalRule[];
+	/** Rich text runs of cells holding rich text, keyed by zero-based `row:col`. */
+	richText: Record<string, XlsxTextRun[]>;
+	/** Excel tables on the sheet (filled in by readWorkbookFormatting). */
+	tables: XlsxTable[];
+}
+
+/** What parseSheetFormatting needs from the rest of the workbook. */
+export interface XlsxSheetContext {
+	/** The styles part's dxf formats, for conditional formatting rules. */
+	dxfs?: XlsxCellStyle[];
+	/** Rich text runs per shared string index (undefined for plain strings). */
+	richStrings?: (XlsxTextRun[] | undefined)[];
 }
 
 /** Formatting for a whole workbook. */
@@ -101,7 +176,12 @@ export function emptySheetFormatting(): XlsxSheetFormatting {
 		columnWidths: {},
 		merges: [],
 		frozenRows: 0,
-		frozenColumns: 0
+		frozenColumns: 0,
+		hiddenRows: {},
+		hiddenColumns: {},
+		conditionalFormats: [],
+		richText: {},
+		tables: []
 	};
 }
 
@@ -137,7 +217,8 @@ const THEME_INDEX_ORDER = [
 	'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'
 ];
 
-interface ColorContext {
+/** Theme colors by index and the indexed palette, for resolving `<color>` elements. */
+export interface ColorContext {
 	theme: string[];
 	indexed: string[];
 }
@@ -232,15 +313,25 @@ function parseFont(font: Element, context: ColorContext): XlsxCellStyle {
 	}
 	const size = numberAttr(child(font, 'sz'), 'val');
 	if (size) style.fontSize = size;
-	const name = child(font, 'name')?.getAttribute('val');
+	// Rich text runs name their font with rFont.
+	const name = (child(font, 'name') ?? child(font, 'rFont'))?.getAttribute('val');
 	if (name) style.fontName = name;
 	const color = resolveColor(child(font, 'color'), context);
 	if (color) style.color = color;
 	return style;
 }
 
-function parseFill(fill: Element, context: ColorContext): string | undefined {
+function parseFill(fill: Element, context: ColorContext, differential = false): string | undefined {
 	const pattern = child(fill, 'patternFill');
+	// A dxf's solid fill keeps its color in bgColor, and may leave out patternType.
+	if (pattern && differential) {
+		const type = pattern.getAttribute('patternType') ?? 'solid';
+		if (type === 'none') return undefined;
+		return (
+			resolveColor(child(pattern, type === 'solid' ? 'bgColor' : 'fgColor'), context) ??
+			resolveColor(child(pattern, 'bgColor'), context)
+		);
+	}
 	if (pattern) {
 		const type = pattern.getAttribute('patternType') ?? (child(pattern, 'fgColor') ? 'solid' : 'none');
 		if (type === 'none') return undefined;
@@ -271,6 +362,146 @@ function parseBorder(border: Element, context: ColorContext): XlsxCellStyle['bor
 	return Object.keys(result).length ? result : undefined;
 }
 
+/** Theme and indexed colors, from the theme part and the styles part's custom palette. */
+function colorContext(stylesSheet: Element | null, themeXml: string | null | undefined): ColorContext {
+	const customIndexed = stylesSheet ? descendants(stylesSheet, 'indexedColors')[0] : undefined;
+	const indexed = [...DEFAULT_INDEXED_COLORS];
+	if (customIndexed) {
+		children(customIndexed, 'rgbColor').forEach((color, index) => {
+			const rgb = color.getAttribute('rgb');
+			if (rgb && /^[0-9a-f]{6,8}$/i.test(rgb)) indexed[index] = rgb.slice(-6).toUpperCase();
+		});
+	}
+	return { theme: parseThemeColors(themeXml), indexed };
+}
+
+/** The styleSheet element of a styles part, or null. */
+function styleSheet(stylesXml: string | null | undefined): Element | null {
+	if (!stylesXml) return null;
+	const root = parseXml(stylesXml).documentElement;
+	return root && root.localName === 'styleSheet' ? root : null;
+}
+
+/**
+ * Resolves the styles part's differential formats (`<dxfs>`), which
+ * conditional formatting rules refer to by dxfId.
+ */
+export function parseDifferentialStyles(
+	stylesXml: string | null | undefined,
+	themeXml?: string | null
+): XlsxCellStyle[] {
+	const sheet = styleSheet(stylesXml);
+	if (!sheet) return [];
+	const context = colorContext(sheet, themeXml);
+	const dxfs = child(sheet, 'dxfs');
+	return (dxfs ? children(dxfs, 'dxf') : []).map((dxf) => {
+		const fontElement = child(dxf, 'font');
+		const style: XlsxCellStyle = fontElement ? parseFont(fontElement, context) : {};
+		const fillElement = child(dxf, 'fill');
+		const fill = fillElement ? parseFill(fillElement, context, true) : undefined;
+		if (fill) style.fill = fill;
+		const borderElement = child(dxf, 'border');
+		const border = borderElement ? parseBorder(borderElement, context) : undefined;
+		if (border) style.border = border;
+		return style;
+	});
+}
+
+/** Runs of a rich string item (`<si>` or `<is>`); undefined when it has none. */
+function parseRuns(item: Element, context: ColorContext): XlsxTextRun[] | undefined {
+	const runs = children(item, 'r').map((run): XlsxTextRun => {
+		const text = children(run, 't')
+			.map((t) => t.textContent ?? '')
+			.join('');
+		const props = child(run, 'rPr');
+		const font = props ? parseFont(props, context) : undefined;
+		return font && Object.keys(font).length ? { text, font } : { text };
+	});
+	return runs.length ? runs : undefined;
+}
+
+/**
+ * Rich text runs per shared string, by index; plain strings are undefined.
+ * `themeXml` and `stylesXml` resolve theme and indexed run colors.
+ */
+export function parseSharedStrings(
+	sharedStringsXml: string | null | undefined,
+	themeXml?: string | null,
+	stylesXml?: string | null
+): (XlsxTextRun[] | undefined)[] {
+	if (!sharedStringsXml) return [];
+	const root = parseXml(sharedStringsXml).documentElement;
+	if (!root || root.localName !== 'sst') return [];
+	const context = colorContext(styleSheet(stylesXml), themeXml);
+	return children(root, 'si').map((item) => parseRuns(item, context));
+}
+
+/** Parses a space-separated list of A1 cells and ranges (`B2:C6 E1`). */
+function parseSqref(sqref: string): XlsxMergeRange[] {
+	const ranges: XlsxMergeRange[] = [];
+	for (const part of sqref.trim().split(/\s+/)) {
+		const [start, end] = part.split(':');
+		const from = start ? decodeCellRef(start) : null;
+		const to = end ? decodeCellRef(end) : from;
+		if (!from || !to) continue;
+		ranges.push({
+			startRow: Math.min(from.row, to.row),
+			startCol: Math.min(from.col, to.col),
+			endRow: Math.max(from.row, to.row),
+			endCol: Math.max(from.col, to.col)
+		});
+	}
+	return ranges;
+}
+
+/** A boolean attribute (`1`/`true`); undefined when absent. */
+function boolAttr(element: Element, name: string): boolean | undefined {
+	const raw = element.getAttribute(name);
+	return raw === null ? undefined : raw === '1' || raw.toLowerCase() === 'true';
+}
+
+function parseConditionalRule(
+	rule: Element,
+	ranges: XlsxMergeRange[],
+	dxfs: XlsxCellStyle[],
+	context: ColorContext
+): XlsxConditionalRule {
+	const parsed: XlsxConditionalRule = {
+		type: rule.getAttribute('type') ?? '',
+		priority: numberAttr(rule, 'priority') ?? Number.MAX_SAFE_INTEGER,
+		ranges,
+		formulas: []
+	};
+	const dxfId = numberAttr(rule, 'dxfId');
+	const style = dxfId === undefined ? undefined : dxfs[dxfId];
+	if (style) parsed.style = style;
+	const operator = rule.getAttribute('operator');
+	if (operator) parsed.operator = operator;
+	if (boolAttr(rule, 'stopIfTrue')) parsed.stopIfTrue = true;
+	parsed.formulas = children(rule, 'formula').map((formula) => formula.textContent ?? '');
+	const text = rule.getAttribute('text');
+	if (text !== null) parsed.text = text;
+	const rank = numberAttr(rule, 'rank');
+	if (rank !== undefined) parsed.rank = rank;
+	if (boolAttr(rule, 'percent')) parsed.percent = true;
+	if (boolAttr(rule, 'bottom')) parsed.bottom = true;
+	const above = boolAttr(rule, 'aboveAverage');
+	if (above !== undefined) parsed.aboveAverage = above;
+	if (boolAttr(rule, 'equalAverage')) parsed.equalAverage = true;
+	const scale = child(rule, 'colorScale') ?? child(rule, 'dataBar');
+	if (scale) {
+		parsed.thresholds = children(scale, 'cfvo').map((cfvo) => {
+			const type = cfvo.getAttribute('type') ?? 'num';
+			const value = cfvo.getAttribute('val');
+			return value === null ? { type } : { type, value };
+		});
+		parsed.colors = children(scale, 'color')
+			.map((color) => resolveColor(color, context))
+			.filter((color): color is string => Boolean(color));
+	}
+	return parsed;
+}
+
 /**
  * Resolves every cellXfs entry of a styles part into an XlsxCellStyle.
  * `themeXml` supplies theme colors; without it, theme colors are dropped.
@@ -279,19 +510,9 @@ export function parseStylesXml(
 	stylesXml: string | null | undefined,
 	themeXml?: string | null
 ): XlsxCellStyle[] {
-	if (!stylesXml) return [];
-	const doc = parseXml(stylesXml);
-	const sheet = doc.documentElement;
-	if (!sheet || sheet.localName !== 'styleSheet') return [];
-	const customIndexed = descendants(doc, 'indexedColors')[0];
-	const indexed = [...DEFAULT_INDEXED_COLORS];
-	if (customIndexed) {
-		children(customIndexed, 'rgbColor').forEach((color, index) => {
-			const rgb = color.getAttribute('rgb');
-			if (rgb && /^[0-9a-f]{6,8}$/i.test(rgb)) indexed[index] = rgb.slice(-6).toUpperCase();
-		});
-	}
-	const context: ColorContext = { theme: parseThemeColors(themeXml), indexed };
+	const sheet = styleSheet(stylesXml);
+	if (!sheet) return [];
+	const context = colorContext(sheet, themeXml);
 	const section = (name: string, item: string) => {
 		const container = child(sheet, name);
 		return container ? children(container, item) : [];
@@ -321,14 +542,22 @@ export function parseStylesXml(
 	});
 }
 
-/** Reads one worksheet part's frozen pane, default sizes, columns, merges and cell style indexes. */
-export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxSheetFormatting {
+/**
+ * Reads one worksheet part's frozen pane, default sizes, columns, merges,
+ * cell style indexes, hidden rows and columns, conditional formats and rich
+ * text. `context` supplies the workbook's dxf styles and rich shared strings.
+ */
+export function parseSheetFormatting(
+	sheetXml: string | null | undefined,
+	context: XlsxSheetContext & { colors?: ColorContext } = {}
+): XlsxSheetFormatting {
 	const result = emptySheetFormatting();
 	if (!sheetXml) return result;
 	const doc = parseXml(sheetXml);
 	const root = doc.documentElement;
 	if (!root || root.localName !== 'worksheet') return result;
 
+	const colors = context.colors ?? colorContext(null, null);
 	const view = descendants(doc, 'sheetView')[0];
 	const pane = view ? child(view, 'pane') : undefined;
 	const paneState = pane?.getAttribute('state');
@@ -358,6 +587,7 @@ export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxS
 				result.columnWidths[index] = columnWidthToPixels(width);
 			}
 			if (style) result.columnStyles[index] = style;
+			if (boolAttr(col, 'hidden')) result.hiddenColumns[index] = true;
 		}
 	}
 
@@ -381,13 +611,31 @@ export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxS
 		rowIndex = r ? r - 1 : rowIndex + 1;
 		const rowStyle = numberAttr(row, 's');
 		if (rowStyle && row.getAttribute('customFormat') === '1') result.rowStyles[rowIndex] = rowStyle;
+		if (boolAttr(row, 'hidden')) result.hiddenRows[rowIndex] = true;
 		let colIndex = -1;
 		for (const cell of children(row, 'c')) {
 			const ref = cell.getAttribute('r');
 			const position = ref ? decodeCellRef(ref) : null;
 			colIndex = position ? position.col : colIndex + 1;
+			const key = `${position?.row ?? rowIndex}:${colIndex}`;
 			const style = numberAttr(cell, 's');
-			if (style) result.cellStyles[`${position?.row ?? rowIndex}:${colIndex}`] = style;
+			if (style) result.cellStyles[key] = style;
+			const type = cell.getAttribute('t');
+			const inline = type === 'inlineStr' ? child(cell, 'is') : undefined;
+			const runs = inline
+				? parseRuns(inline, colors)
+				: type === 's'
+					? context.richStrings?.[Number(child(cell, 'v')?.textContent ?? NaN)]
+					: undefined;
+			if (runs) result.richText[key] = runs;
+		}
+	}
+
+	for (const block of descendants(root, 'conditionalFormatting')) {
+		const ranges = parseSqref(block.getAttribute('sqref') ?? '');
+		if (!ranges.length) continue;
+		for (const rule of children(block, 'cfRule')) {
+			result.conditionalFormats.push(parseConditionalRule(rule, ranges, context.dxfs ?? [], colors));
 		}
 	}
 	return result;
@@ -396,6 +644,37 @@ export function parseSheetFormatting(sheetXml: string | null | undefined): XlsxS
 /** The cellXfs index that applies to a cell: its own, else its row's, else its column's. */
 export function cellStyleIndex(sheet: XlsxSheetFormatting, row: number, col: number): number {
 	return sheet.cellStyles[`${row}:${col}`] ?? sheet.rowStyles[row] ?? sheet.columnStyles[col] ?? 0;
+}
+
+/** Parses a table part (`xl/tables/tableN.xml`); null when it is not one. */
+export function parseTableXml(tableXml: string | null | undefined): XlsxTable | null {
+	if (!tableXml) return null;
+	const root = parseXml(tableXml).documentElement;
+	if (!root || root.localName !== 'table') return null;
+	const [range] = parseSqref(root.getAttribute('ref') ?? '');
+	if (!range) return null;
+	const columnsElement = child(root, 'tableColumns');
+	return {
+		name: root.getAttribute('displayName') ?? root.getAttribute('name') ?? '',
+		range,
+		headerRowCount: numberAttr(root, 'headerRowCount') ?? 1,
+		totalsRowCount: numberAttr(root, 'totalsRowCount') ?? 0,
+		columns: (columnsElement ? children(columnsElement, 'tableColumn') : []).map(
+			(column) => column.getAttribute('name') ?? ''
+		)
+	};
+}
+
+/** The Excel tables a worksheet part links to through its relationships. */
+async function readSheetTables(zip: JSZip, sheetPath: string): Promise<XlsxTable[]> {
+	const rels = parseRels(await readPart(zip, relsPath(sheetPath)), sheetPath);
+	const tables: XlsxTable[] = [];
+	for (const rel of rels.values()) {
+		if (!rel.type.endsWith('/table')) continue;
+		const table = parseTableXml(await readPart(zip, rel.target));
+		if (table) tables.push(table);
+	}
+	return tables;
 }
 
 /**
@@ -411,13 +690,23 @@ export async function readWorkbookFormatting(
 		const zip = await JSZip.loadAsync(data);
 		const parts = await readWorkbookParts(zip);
 		if (!parts) return EMPTY_XLSX_FORMATTING;
-		const styles = parseStylesXml(
-			await readPart(zip, parts.relOfType('/styles')),
-			await readPart(zip, parts.relOfType('/theme'))
-		);
+		const stylesXml = await readPart(zip, parts.relOfType('/styles'));
+		const themeXml = await readPart(zip, parts.relOfType('/theme'));
+		const styles = parseStylesXml(stylesXml, themeXml);
+		const context = {
+			dxfs: parseDifferentialStyles(stylesXml, themeXml),
+			richStrings: parseSharedStrings(
+				await readPart(zip, parts.relOfType('/sharedStrings')),
+				themeXml,
+				stylesXml
+			),
+			colors: colorContext(styleSheet(stylesXml), themeXml)
+		};
 		const sheets: Record<string, XlsxSheetFormatting> = {};
 		for (const sheet of parts.sheets) {
-			sheets[sheet.name] = parseSheetFormatting(await readPart(zip, sheet.path));
+			const formatting = parseSheetFormatting(await readPart(zip, sheet.path), context);
+			formatting.tables = await readSheetTables(zip, sheet.path);
+			sheets[sheet.name] = formatting;
 		}
 		return { styles, sheets };
 	} catch {

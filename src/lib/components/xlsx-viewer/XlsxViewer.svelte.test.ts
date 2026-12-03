@@ -815,10 +815,13 @@ describe('XlsxViewer workbook actions menu, upload and download', () => {
 		expect(trigger()).toHaveAttribute('aria-expanded', 'true');
 		expect([...menu.querySelectorAll('[role^="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
 			'Dark mode',
+			'Show formulas',
 			'Download',
 			'Upload'
 		]);
 		expect(screen.getByRole('menuitemcheckbox', { name: 'Dark mode' })).toHaveFocus();
+		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
+		expect(screen.getByRole('menuitemcheckbox', { name: 'Show formulas' })).toHaveFocus();
 		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
 		expect(screen.getByRole('menuitem', { name: 'Download' })).toHaveFocus();
 		await fireEvent.keyDown(menu, { key: 'End' });
@@ -934,7 +937,8 @@ describe('XlsxViewer workbook actions menu, upload and download', () => {
 		await fireEvent.click(trigger());
 		const menu = screen.getByRole('menu', { name: 'Workbook actions' });
 		expect([...menu.querySelectorAll('[role^="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
-			'Dark mode'
+			'Dark mode',
+			'Show formulas'
 		]);
 	});
 
@@ -994,5 +998,199 @@ describe('XlsxViewer sheet previews', () => {
 			getContext.mockRestore();
 			toDataURL.mockRestore();
 		}
+	});
+});
+
+describe('XlsxViewer hidden rows, conditional formats, rich text, spill and selection', () => {
+	/** Pipeline (A1:H11, row 4 and column F hidden) and Orders (an Excel table A1:C5). */
+	const features = () => new Uint8Array(readFileSync('tests/fixtures/features.xlsx'));
+	const cell = (container: HTMLElement, ref: string) =>
+		container.querySelector<HTMLElement>(`[data-cell="${ref}"]`);
+	const grid = () => screen.getByRole('grid');
+
+	async function renderFeatures() {
+		const result = render(XlsxViewer, { ...DARK, data: features() });
+		await screen.findByRole('gridcell', { name: 'North' });
+		return result;
+	}
+
+	it('skips hidden rows and columns, in the grid and from the keyboard', async () => {
+		const { container } = await renderFeatures();
+		expect(screen.queryByRole('gridcell', { name: 'Hidden' })).not.toBeInTheDocument();
+		expect(container.querySelector('[data-row-index="3"]')).toBeNull();
+		expect(screen.queryByRole('gridcell', { name: 'n1' })).not.toBeInTheDocument();
+		expect(cell(container, 'F2')).toBeNull();
+		expect(rowStyle(container, 1)).toMatch(/grid-template-columns: [^;]*\b0px\b/);
+
+		await fireEvent.click(screen.getByRole('gridcell', { name: 'South' }));
+		await fireEvent.keyDown(grid(), { key: 'ArrowDown' });
+		expect(grid()).toHaveAttribute('aria-activedescendant', cell(container, 'A5')?.id);
+		await fireEvent.click(screen.getByRole('gridcell', { name: 'Late' }));
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight' });
+		expect(grid()).toHaveAttribute('aria-activedescendant', cell(container, 'G3')?.id);
+	});
+
+	it('draws conditional formats: cell rules, text rules, color scales and data bars', async () => {
+		const { container } = await renderFeatures();
+		// B2:C6 > 1000: bold dark green on light green.
+		expect(cell(container, 'B2')?.style.fontWeight).toBe('700');
+		expect(cell(container, 'B2')?.style.backgroundColor).toBe('rgb(198, 239, 206)');
+		expect(cell(container, 'B3')?.style.backgroundColor).toBe('');
+		// E2:E6 containing "Late".
+		expect(cell(container, 'E3')?.style.backgroundColor).toBe('rgb(255, 199, 206)');
+		expect(cell(container, 'E5')?.style.backgroundColor).toBe('rgb(255, 199, 206)');
+		expect(cell(container, 'E2')?.style.backgroundColor).toBe('');
+		// G2:G6 color scale from red (min 55) to green (max 92).
+		expect(cell(container, 'G3')?.style.backgroundColor).toBe('rgb(248, 105, 107)');
+		expect(cell(container, 'G2')?.style.backgroundColor).toBe('rgb(99, 190, 123)');
+		// H2:H6 data bar: the largest value fills 90%.
+		expect(cell(container, 'H2')?.style.backgroundImage).toBe(
+			'linear-gradient(90deg, rgb(99, 142, 198) 90%, transparent 90%)'
+		);
+	});
+
+	it('renders rich text runs with their own fonts', async () => {
+		const { container } = await renderFeatures();
+		const runs = [...(cell(container, 'A11')?.querySelectorAll<HTMLElement>('.xlsx-run') ?? [])];
+		expect(runs.map((run) => run.textContent)).toEqual(['Bold', ' and ', 'red', ' runs']);
+		expect(runs[0]?.style.fontWeight).toBe('700');
+		expect(runs[2]?.style.color).toBe('rgb(255, 0, 0)');
+		expect(cell(container, 'A11')).toHaveTextContent('Bold and red runs');
+	});
+
+	it('spills text over empty neighbours: right from left-aligned text, left from right-aligned', async () => {
+		const { container } = await renderFeatures();
+		const note = cell(container, 'A8');
+		expect(note).toHaveAttribute('data-spill', 'right');
+		// A is 18 characters wide; it spills over B..E, G and H (F is hidden).
+		const width = parseFloat(note?.querySelector<HTMLElement>('.xlsx-cell-text')?.style.width ?? '0');
+		expect(width).toBeGreaterThan(400);
+		expect(cell(container, 'H9')).toHaveAttribute('data-spill', 'left');
+		// Numbers and cells with a neighbour do not spill.
+		expect(cell(container, 'B2')).not.toHaveAttribute('data-spill');
+		expect(cell(container, 'A2')).not.toHaveAttribute('data-spill');
+	});
+
+	it('grows a wrapped row without a height to fit its text', async () => {
+		const { container } = await renderFeatures();
+		const height = parseFloat(/height: ([\d.]+)px/.exec(rowStyle(container, 9))?.[1] ?? '0');
+		expect(height).toBeGreaterThan(20);
+		expect(rowStyle(container, 7)).toContain('height: 20px');
+	});
+
+	it('resizes rows from the keyboard, by dragging and by double-click to fit', async () => {
+		const { container } = await renderFeatures();
+		const handle = screen.getByRole('separator', { name: 'Resize row 2' });
+		expect(handle).toHaveAttribute('aria-orientation', 'horizontal');
+		expect(screen.getByRole('rowheader', { name: '2' })).toBeInTheDocument();
+		await fireEvent.keyDown(handle, { key: 'ArrowDown' });
+		expect(rowStyle(container, 1)).toContain('height: 24px');
+		await fireEvent.keyDown(handle, { key: 'ArrowDown', shiftKey: true });
+		expect(rowStyle(container, 1)).toContain('height: 40px');
+		await fireEvent.keyDown(handle, { key: 'Home' });
+		expect(rowStyle(container, 1)).toContain('height: 16px');
+
+		const third = screen.getByRole('separator', { name: 'Resize row 3' });
+		await fireEvent.pointerDown(third, { button: 0, pointerId: 1, clientY: 100 });
+		await fireEvent.pointerMove(third, { pointerId: 1, clientY: 130 });
+		await fireEvent.pointerUp(third, { pointerId: 1, clientY: 130 });
+		expect(rowStyle(container, 2)).toContain('height: 50px');
+		await fireEvent.dblClick(third);
+		expect(rowStyle(container, 2)).toContain('height: 20px');
+	});
+
+	it('shows formulas with Ctrl+` and the Show formulas menu item', async () => {
+		const { container } = await renderFeatures();
+		expect(cell(container, 'D2')).toHaveTextContent('25.0%');
+		await fireEvent.click(cell(container, 'A2')!);
+		await fireEvent.keyDown(grid(), { key: '`', ctrlKey: true });
+		expect(cell(container, 'D2')).toHaveTextContent('=C2/B2-1');
+		expect(cell(container, 'B7')).toHaveTextContent('=SUM(B2:B6)');
+		expect(cell(container, 'A2')).toHaveTextContent('North');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Open workbook actions' }));
+		const item = screen.getByRole('menuitemcheckbox', { name: 'Show formulas' });
+		expect(item).toHaveAttribute('aria-checked', 'true');
+		await fireEvent.click(item);
+		expect(cell(container, 'D2')).toHaveTextContent('25.0%');
+	});
+
+	it('selects ranges with Shift+click, Shift+arrows, dragging and Ctrl+A', async () => {
+		const { container } = await renderFeatures();
+		const selectedRefs = () =>
+			[...container.querySelectorAll('[role="gridcell"][aria-selected="true"]')].map(
+				(el) => (el as HTMLElement).dataset.cell
+			);
+		expect(grid()).toHaveAttribute('aria-multiselectable', 'true');
+		await fireEvent.click(cell(container, 'B2')!);
+		await fireEvent.click(cell(container, 'C3')!, { shiftKey: true });
+		expect(selectedRefs()).toEqual(['B2', 'C2', 'B3', 'C3']);
+		expect(cell(container, 'C3')).toHaveClass('selected');
+
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight', shiftKey: true });
+		expect(selectedRefs()).toEqual(['B2', 'C2', 'D2', 'B3', 'C3', 'D3']);
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight' });
+		expect(selectedRefs()).toEqual(['E3']);
+
+		await fireEvent.pointerDown(cell(container, 'A5')!, { button: 0, buttons: 1 });
+		await fireEvent.pointerEnter(cell(container, 'B6')!, { buttons: 1 });
+		await fireEvent.pointerUp(window);
+		// Row 4 is hidden, so it is not drawn.
+		expect(selectedRefs()).toEqual(['A5', 'B5', 'A6', 'B6']);
+
+		await fireEvent.keyDown(grid(), { key: 'a', ctrlKey: true });
+		expect(selectedRefs()).toContain('H11');
+		expect(selectedRefs()).toContain('A1');
+	});
+
+	it('copies the selected range as tab-separated text and an HTML table', async () => {
+		const { container } = await renderFeatures();
+		await fireEvent.click(cell(container, 'A2')!);
+		await fireEvent.click(cell(container, 'B3')!, { shiftKey: true });
+		const setData = vi.fn();
+		await fireEvent.copy(grid(), { clipboardData: { setData } });
+		expect(setData).toHaveBeenCalledWith('text/plain', 'North\t1200\nSouth\t800');
+		expect(setData).toHaveBeenCalledWith(
+			'text/html',
+			expect.stringContaining('<td>North</td><td>1200</td>')
+		);
+	});
+
+	it('sorts an Excel table from its header menu, in view only', async () => {
+		const { container } = await renderFeatures();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Orders' }));
+		await screen.findByRole('gridcell', { name: /Cobalt/ });
+		const header = cell(container, 'C1')!;
+		const button = within(header).getByRole('button', { name: 'Column menu' });
+		expect(button).toHaveAttribute('aria-haspopup', 'menu');
+		await fireEvent.click(button);
+		const menu = screen.getByRole('menu', { name: 'Column menu' });
+		await fireEvent.click(within(menu).getByRole('menuitemradio', { name: 'Sort descending' }));
+		expect(screen.queryByRole('menu', { name: 'Column menu' })).not.toBeInTheDocument();
+		expect(['A2', 'A3', 'A4', 'A5'].map((ref) => cell(container, ref)?.textContent)).toEqual([
+			'SO-2',
+			'SO-4',
+			'SO-1',
+			'SO-3'
+		]);
+		// The header row stays put.
+		expect(cell(container, 'A1')).toHaveTextContent('Order');
+
+		await fireEvent.click(within(cell(container, 'C1')!).getByRole('button', { name: 'Column menu' }));
+		expect(screen.getByRole('menuitemradio', { name: 'Sort descending' })).toHaveAttribute(
+			'aria-checked',
+			'true'
+		);
+		await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Sort ascending' }));
+		expect(cell(container, 'A2')).toHaveTextContent('SO-3');
+	});
+
+	it('renders the grid inside a renderScroller snippet', async () => {
+		const { default: ScrollerHarness } = await import('./ScrollerHarness.svelte');
+		render(ScrollerHarness, { data: inventoryBytes() });
+		await screen.findByRole('gridcell', { name: 'Resistor kit' });
+		const viewport = screen.getByTestId('xlsx-viewport');
+		expect(viewport.parentElement).toBe(screen.getByTestId('custom-scroller'));
+		expect(within(viewport).getByRole('grid')).toBeInTheDocument();
 	});
 });

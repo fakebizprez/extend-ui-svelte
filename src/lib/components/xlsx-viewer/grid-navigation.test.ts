@@ -93,6 +93,26 @@ describe('navigateGrid with a used range (upstream resolveFirst/LastUsedVisibleI
 	});
 });
 
+describe('navigateGrid over hidden rows and columns', () => {
+	const hidden = {
+		...BOUNDS,
+		isRowHidden: (row: number) => row === 3 || row === 9,
+		isColHidden: (col: number) => col === 1
+	};
+
+	it('steps over hidden rows and columns in the direction of travel', () => {
+		expect(navigateGrid(key('ArrowDown'), at(2, 0), hidden)).toEqual(at(4, 0));
+		expect(navigateGrid(key('ArrowUp'), at(4, 0), hidden)).toEqual(at(2, 0));
+		expect(navigateGrid(key('ArrowRight'), at(0, 0), hidden)).toEqual(at(0, 2));
+		expect(navigateGrid(key('Tab', { shiftKey: true }), at(0, 2), hidden)).toEqual(at(0, 0));
+	});
+
+	it('turns back from a hidden edge', () => {
+		expect(navigateGrid(key('ArrowDown', { ctrlKey: true }), at(2, 0), hidden)).toEqual(at(8, 0));
+		expect(navigateGrid(key('ArrowDown'), at(8, 0), hidden)).toEqual(at(8, 0));
+	});
+});
+
 describe('usedRange', () => {
 	it('finds the rows and columns that hold values', () => {
 		const values = [

@@ -8,6 +8,9 @@
 	  @extend-ai/react-xlsx, which is React-only.
 	- Added props: data (workbook bytes), rowHeight (the height of rows the
 	  file gives no height), height, overscan; the toolbar shows a row count.
+	  Also taken from upstream XlsxWorkbookSurface and react-xlsx:
+	  renderScroller, renderTableHeaderMenu, onDownload, onUploadClick and
+	  showNightRenderToggle.
 	- Like upstream, the toolbar ends with toolbarActions and an "Open
 	  workbook actions" menu: a Dark mode switch item (it only calls
 	  onIsDarkChange), Download (the workbook's original bytes, named with an
@@ -25,10 +28,17 @@
 	  theme so dark mode stays readable. Row heights come from the file too:
 	  each row's stored height (SheetJS `!rows`, read in points) and the
 	  sheet's default row height, with rows drawn at least 16px tall as
-	  upstream does; rows are windowed by their offsets. Not ported: auto-fit
-	  heights for wrapped rows that store no height, hidden rows and columns,
-	  conditional formats, rich text runs, and text spilling into empty
-	  neighbor cells.
+	  upstream does; rows are windowed by their offsets. Also read: hidden
+	  rows and columns (drawn zero-size and skipped by the keyboard), rich
+	  text runs, and conditional formats (cell value rules with constant
+	  operands, text, blank, error, top/bottom, average, duplicate and unique
+	  rules, color scales and data bars, by priority with stopIfTrue; not
+	  formula expressions, icon sets or date periods). Wrapped rows that
+	  store no height grow to fit their text, like Excel's auto-fit (cells
+	  with their own wrap format; merged cells skipped). Text that is not
+	  wrapped or merged spills over empty neighbor cells as in Excel: right
+	  from left-aligned text, left from right-aligned, both ways when
+	  centered, within its frozen pane.
 	- Zoom and search follow upstream: zoom steps through 10% to 400% and
 	  resets to 100% for each workbook (the zoom picker is a native select);
 	  "Search workbook" finds text in every sheet's shown values and formulas
@@ -39,36 +49,62 @@
 	  column header's right edge, and double-click it to fit the column to its
 	  text. Added: the edge is a focusable separator that the arrow keys
 	  resize (Shift for bigger steps; Home and End for the narrowest and
-	  widest). Widths are kept per sheet until another workbook loads. Not
-	  ported: row resize.
+	  widest). Widths are kept per sheet until another workbook loads. Rows
+	  resize the same way: drag a row number's bottom edge, use the arrow keys
+	  on that separator, or double-click it to fit the row.
 	- Sheet thumbnails as upstream: hovering a sheet tab for 500 ms shows a
 	  picture of that sheet, painted on a canvas the way react-xlsx's
 	  useXlsxViewerThumbnails does (the used range from its first cell, with
 	  fills, borders, text and headers, at up to 560x360). Pictures are made
-	  on first hover and kept per theme until the workbook or a column width
-	  changes. Not drawn: images, charts, shapes, sparklines, conditional
-	  formats and rich text runs, which the port does not read.
-	- Not ported: the formula display mode.
+	  on first hover and kept per theme until the workbook, a column width, a
+	  row height or a table sort changes. Conditional fills and hidden rows
+	  and columns are drawn; rich text runs and data bars are drawn plain.
+	  Not drawn: images, charts, shapes and sparklines, which the port does
+	  not read.
+	- Added (react-xlsx has none): formula display mode, as Excel's Show
+	  Formulas. The "Show formulas" item of the actions menu and Ctrl+` on
+	  the grid show each formula, left-aligned, instead of its result; it
+	  resets for each workbook.
 	- Like upstream's read-only grid, cells can be selected and the grid (one
 	  Tab stop) navigates with the arrows, Ctrl/Cmd+arrows, Home/End,
-	  PageUp/PageDown, Tab, and Enter. Not ported: range selection
-	  (Shift+arrows move instead of extending) and copy.
+	  PageUp/PageDown, Tab, and Enter. Ranges are selected as upstream:
+	  Shift+click, Shift with the arrows, Home/End and PageUp/PageDown,
+	  dragging, and Ctrl/Cmd+A. Ctrl/Cmd+C copies the range as shown, as
+	  tab-separated text and an HTML table (not react-xlsx's own format).
 	- Exports: WorkbookSheetTabs is ported (it takes sheets, activeSheetIndex,
 	  and onActiveSheetIndexChange instead of workbookIdentity plus the
-	  react-xlsx context, and takes its previews from getThumbnail). Not ported:
-	  renderXlsxScroller (a react-xlsx scroll-area render helper),
-	  WorkbookTableHeaderMenu (the column sort menu; the port has no sorting),
-	  and XlsxWorkbookSurface (a context surface; XlsxViewer is self-contained).
+	  react-xlsx context, and takes its previews from getThumbnail).
+	  renderXlsxScroller is a snippet exported from XlsxScroller.svelte that
+	  spreads viewportProps (an attachment stands in for React's ref) on a
+	  plain scrolling div, as the port has no ScrollArea.
+	  WorkbookTableHeaderMenu is the column menu of Excel tables (read from
+	  the file's table parts): it sorts the table's data rows in view.
+	  XlsxWorkbookSurface wraps XlsxViewer with upstream's props and loads its
+	  own workbook, as there is no react-xlsx provider.
 -->
 <script lang="ts">
 	import { tick, untrack, type Snippet } from 'svelte';
-	import type { Attachment } from 'svelte/attachments';
+	import { createAttachmentKey, type Attachment } from 'svelte/attachments';
+	import { renderXlsxScroller, type XlsxScrollerRenderProps } from './XlsxScroller.svelte';
+	import WorkbookTableHeaderMenu, {
+		type XlsxTableHeaderMenuRenderProps
+	} from './WorkbookTableHeaderMenu.svelte';
+	import { evaluateConditionalFormats, type ConditionalCellFormat } from './conditional-format.js';
+	import {
+		clipboardHtml,
+		clipboardText,
+		normalizeRange,
+		rangeContains,
+		type CellRange
+	} from './cell-range.js';
+	import { applyRowOrder, tableRowOrder, type TableSortDirection } from './table-sort.js';
 	import { computeVariableWindow, prefixOffsets } from '../../virtual-list/window.js';
 	import WorkbookSheetTabs from './WorkbookSheetTabs.svelte';
 	import { navigateGrid, usedRange, type GridPosition } from './grid-navigation.js';
 	import {
 		alignmentCss,
 		cellFont,
+		cellFontSize,
 		cellStyleView,
 		cellTextInset,
 		CELL_PADDING,
@@ -78,11 +114,19 @@
 	import {
 		autofitColumnWidth,
 		clampColumnWidth,
+		clampRowHeight,
 		createTextMeasurer,
 		keyboardColumnWidth,
+		keyboardRowHeight,
 		MAX_COLUMN_WIDTH,
+		MAX_ROW_HEIGHT,
 		MIN_COLUMN_WIDTH,
-		type AutofitCell
+		MIN_ROW_HEIGHT,
+		WRAP_LINE_HEIGHT,
+		wrappedLineCount,
+		wrappedRowHeight,
+		type AutofitCell,
+		type MeasureText
 	} from './column-sizing.js';
 	import { downloadWorkbookBytes, readFileBytes, WORKBOOK_UPLOAD_ACCEPT } from './workbook-file.js';
 	import {
@@ -95,6 +139,7 @@
 	import {
 		cellStyleIndex,
 		emptySheetFormatting,
+		type XlsxCellStyle,
 		type XlsxMergeRange,
 		type XlsxSheetFormatting,
 		type XlsxWorkbookFormatting
@@ -132,6 +177,23 @@
 		height?: number;
 		/** Extra rows rendered above/below the visible window. */
 		overscan?: number;
+		/**
+		 * Renders the grid's scroll viewport (react-xlsx's renderScroller):
+		 * spread `viewportProps` on the scrolling element and render
+		 * `children` inside. Defaults to renderXlsxScroller.
+		 */
+		renderScroller?: Snippet<[XlsxScrollerRenderProps]>;
+		/**
+		 * Renders the column menu in an Excel table's header cells
+		 * (react-xlsx's renderTableHeaderMenu). Defaults to WorkbookTableHeaderMenu.
+		 */
+		renderTableHeaderMenu?: Snippet<[XlsxTableHeaderMenuRenderProps]>;
+		/** Replaces the built-in Download action (upstream XlsxWorkbookSurface's onDownload). */
+		onDownload?: () => void;
+		/** Replaces opening the file picker for Upload (upstream XlsxWorkbookSurface's onUploadClick). */
+		onUploadClick?: () => void;
+		/** Show the Dark mode item of the workbook actions menu. Defaults to true. */
+		showNightRenderToggle?: boolean;
 		class?: string;
 		/** Alias of `class`, matching the React prop name. Both are applied. */
 		className?: string;
@@ -150,6 +212,11 @@
 		rowHeight,
 		height = 480,
 		overscan = 5,
+		renderScroller = renderXlsxScroller,
+		renderTableHeaderMenu,
+		onDownload,
+		onUploadClick,
+		showNightRenderToggle = true,
 		class: classProp = '',
 		className = ''
 	}: Props = $props();
@@ -163,8 +230,6 @@
 	const DEFAULT_COLUMN_WIDTH = 100;
 	/** Height of a row when neither the file nor rowHeight gives one, at 100% zoom. */
 	const DEFAULT_ROW_HEIGHT = 34;
-	/** Shortest row drawn for a height from the file, as upstream (24 / 1.5). */
-	const MIN_ROW_HEIGHT = 16;
 	const EMPTY_SHEET = emptySheetFormatting();
 
 	type Status = 'empty' | 'loading' | 'ready' | 'error';
@@ -217,12 +282,40 @@
 	let resizingColumn = $state<number | null>(null);
 	let resizeDrag: { col: number; pointerId: number; startX: number; startWidth: number } | null =
 		null;
+	// Row heights the user resized, at 100% zoom, per sheet name, like the widths.
+	let resizedHeights = $state.raw<Record<string, Record<number, number>>>({});
+	let resizingRow = $state<number | null>(null);
+	let rowResizeDrag: { row: number; pointerId: number; startY: number; startHeight: number } | null =
+		null;
+	// Range selection, as upstream: `selected` is the active cell (the corner
+	// that moves); the anchor is the corner that stays, null for one cell.
+	let selectionAnchor = $state<GridPosition | null>(null);
+	let dragSelecting = false;
+	// Formula display mode (Excel's Show Formulas): cells show formulas, not results.
+	let showFormulas = $state(false);
+	// Table sorts in view, per sheet name and table name.
+	let tableSorts = $state.raw<
+		Record<string, Record<string, { col: number; direction: TableSortDirection }>>
+	>({});
 
-	const rows = $derived(loadedSheet?.grid.values ?? []);
+	/** A sheet's grid and formatting as shown: with its table sorts applied. */
+	function sheetView(
+		sheetName: string,
+		grid: XlsxSheetGrid
+	): { grid: XlsxSheetGrid; format: XlsxSheetFormatting } {
+		const format = workbookCache?.formatting.sheets[sheetName] ?? EMPTY_SHEET;
+		let view = { grid, format };
+		for (const [name, sort] of Object.entries(tableSorts[sheetName] ?? {})) {
+			const table = format.tables.find((candidate) => candidate.name === name);
+			if (table) view = applyRowOrder(view.grid, view.format, tableRowOrder(view.grid.values, table, sort.col, sort.direction));
+		}
+		return view;
+	}
+
+	const shown = $derived(loadedSheet ? sheetView(loadedSheet.name, loadedSheet.grid) : null);
+	const rows = $derived(shown?.grid.values ?? []);
 	const activeSheetName = $derived(sheetNames[activeSheetIndex] ?? '');
-	const sheetFormat = $derived(
-		(loadedSheet && workbookCache?.formatting.sheets[loadedSheet.name]) || EMPTY_SHEET
-	);
+	const sheetFormat = $derived(shown?.format ?? EMPTY_SHEET);
 	const scale = $derived(zoom / 100);
 	/** Unzoomed height of a sheet's rows that the file gives no height. */
 	function defaultRowHeightOf(format: XlsxSheetFormatting): number {
@@ -233,15 +326,69 @@
 				: Math.max(MIN_ROW_HEIGHT, format.defaultRowHeight))
 		);
 	}
-	/** A row's unzoomed height: the file's own, else the default. */
-	function rowHeightOf(grid: XlsxSheetGrid | undefined, row: number, fallback: number): number {
-		const height = grid?.rowHeights[row];
-		return height === undefined ? fallback : Math.max(MIN_ROW_HEIGHT, height);
+	/**
+	 * A row's unzoomed height: 0 when hidden, else the user's, the file's own,
+	 * the height its wrapped text needs, or the default.
+	 */
+	function rowHeightOf(
+		grid: XlsxSheetGrid | undefined,
+		format: XlsxSheetFormatting,
+		resized: Record<number, number>,
+		fitted: Record<number, number>,
+		row: number,
+		fallback: number
+	): number {
+		if (format.hiddenRows[row]) return 0;
+		const height = resized[row] ?? grid?.rowHeights[row];
+		if (height !== undefined) return Math.max(MIN_ROW_HEIGHT, height);
+		return Math.max(fallback, fitted[row] ?? 0);
 	}
 	const defaultRowHeight = $derived(defaultRowHeightOf(sheetFormat));
+	const sheetResizedHeights = $derived(
+		(loadedSheet && resizedHeights[loadedSheet.name]) || ({} as Record<number, number>)
+	);
+	const sheetResizedWidths = $derived(
+		(loadedSheet && resizedWidths[loadedSheet.name]) || ({} as Record<number, number>)
+	);
+	let measurer: MeasureText | null = null;
+	/**
+	 * Unzoomed heights that wrapped text needs in rows the file gives no
+	 * height, like Excel's auto-fit row height.
+	 * shortcut: only cells with their own wrap format count, not wrap set on
+	 * a whole row or column, and merged cells are skipped as Excel does.
+	 */
+	function fittedRowHeights(
+		grid: XlsxSheetGrid,
+		format: XlsxSheetFormatting,
+		resizedCols: Record<number, number>
+	): Record<number, number> {
+		const styles = workbookCache?.formatting.styles ?? [];
+		const fitted: Record<number, number> = {};
+		for (const [key, index] of Object.entries(format.cellStyles)) {
+			const style = styles[index];
+			if (!style?.wrap) continue;
+			const [row, col] = key.split(':').map(Number) as [number, number];
+			if (grid.rowHeights[row] !== undefined) continue;
+			if (format.merges.some((m) => row >= m.startRow && row <= m.endRow && col >= m.startCol && col <= m.endCol)) continue;
+			const text = displayText(grid, row, col);
+			if (!text) continue;
+			measurer ??= createTextMeasurer();
+			const width = columnWidthOf(format, resizedCols, col) - cellTextInset(style);
+			const lines = wrappedLineCount(text, width, cellFont(style), measurer);
+			fitted[row] = Math.max(fitted[row] ?? 0, wrappedRowHeight(lines, cellFontSize(style)));
+		}
+		return fitted;
+	}
+	const fittedHeights = $derived(
+		shown ? fittedRowHeights(shown.grid, sheetFormat, sheetResizedWidths) : {}
+	);
 	/** Each row's height at the current zoom. */
 	const rowHeights = $derived(
-		rows.map((_, row) => rowHeightOf(loadedSheet?.grid, row, defaultRowHeight) * scale)
+		rows.map(
+			(_, row) =>
+				rowHeightOf(shown?.grid, sheetFormat, sheetResizedHeights, fittedHeights, row, defaultRowHeight) *
+				scale
+		)
 	);
 	/** Top of each row below the column header; the last entry is all rows' height. */
 	const rowTops = $derived(prefixOffsets(rowHeights));
@@ -250,15 +397,13 @@
 	const viewportHeight = $derived(height + HEADER_HEIGHT);
 	const colCount = $derived(rows.reduce((max, row) => Math.max(max, row.length), 0));
 	const columns = $derived(Array.from({ length: colCount }, (_, index) => columnLetter(index)));
-	const sheetResizedWidths = $derived(
-		(loadedSheet && resizedWidths[loadedSheet.name]) || ({} as Record<number, number>)
-	);
 	/** A column's width at 100% zoom: resized, else the file's, else the default. */
 	function columnWidthOf(
 		format: XlsxSheetFormatting,
 		resized: Record<number, number>,
 		col: number
 	): number {
+		if (format.hiddenColumns[col]) return 0;
 		return resized[col] ?? format.columnWidths[col] ?? format.defaultColumnWidth ?? DEFAULT_COLUMN_WIDTH;
 	}
 	function baseColumnWidth(col: number): number {
@@ -319,6 +464,30 @@
 	const styleViews = $derived(
 		(workbookCache?.formatting.styles ?? []).map((style) => cellStyleView(style, scale))
 	);
+	/** Conditional formats of the shown sheet, by `row:col`. */
+	const conditional = $derived(
+		shown
+			? evaluateConditionalFormats(
+					sheetFormat.conditionalFormats,
+					(row, col) => shown.grid.values[row]?.[col] ?? null,
+					rows.length,
+					colCount
+				)
+			: new Map<string, ConditionalCellFormat>()
+	);
+	/** Header cells of the shown sheet's Excel tables, by `row:col`. */
+	const tableHeaders = $derived.by(() => {
+		const headers = new Map<string, { table: (typeof sheetFormat.tables)[number]; index: number }>();
+		for (const table of sheetFormat.tables) {
+			if (table.headerRowCount < 1) continue;
+			for (let col = table.range.startCol; col <= table.range.endCol; col += 1) {
+				headers.set(`${table.range.startRow}:${col}`, { table, index: col - table.range.startCol });
+			}
+		}
+		return headers;
+	});
+	const isRowHidden = (row: number) => Boolean(sheetFormat.hiddenRows[row]);
+	const isColHidden = (col: number) => Boolean(sheetFormat.hiddenColumns[col]);
 
 	// Rows below the frozen ones are windowed by their offsets; frozen rows
 	// always render.
@@ -372,6 +541,12 @@
 		return merge ? { row: merge.startRow, col: merge.startCol } : position;
 	}
 	const selectedAnchor = $derived(selected ? anchorOf(selected) : null);
+	/** The selected range, or null for a single cell (or none). */
+	const selectedRange = $derived<CellRange | null>(
+		selected && selectionAnchor && (selectionAnchor.row !== selected.row || selectionAnchor.col !== selected.col)
+			? normalizeRange(selectionAnchor, selected)
+			: null
+	);
 
 	function formatCell(value: unknown): string {
 		if (value === null || value === undefined) return '';
@@ -386,6 +561,26 @@
 		return grid.formatted[`${row}:${col}`] ?? formatCell(grid.values[row]?.[col]);
 	}
 
+	/** What the grid shows in a cell: its formula in formula display mode, else displayText. */
+	function shownText(grid: XlsxSheetGrid, row: number, col: number): string {
+		const formula = showFormulas ? grid.formulas[`${row}:${col}`] : undefined;
+		return formula === undefined ? displayText(grid, row, col) : `=${formula}`;
+	}
+
+	/** True when a cell shows nothing, so text from a neighbour may spill over it. */
+	function isEmptyCell(grid: XlsxSheetGrid, row: number, col: number): boolean {
+		const key = `${row}:${col}`;
+		return (
+			!shownText(grid, row, col) &&
+			!merges.covered.has(key) &&
+			!merges.anchors.has(key) &&
+			!tableHeaders.has(key)
+		);
+	}
+
+	/** `#rrggbb` only, so file colors never inject other CSS. */
+	const safeHex = (color: string) => (/^#[0-9a-f]{6}$/i.test(color) ? color : null);
+
 	interface CellView {
 		col: number;
 		/** A cell, or a blank placeholder under a merge that started in a row above. */
@@ -397,10 +592,44 @@
 		wrap: boolean;
 		/** Pinned by the frozen columns. */
 		frozen: boolean;
+		/** In a hidden column: drawn zero-wide and empty. */
+		hidden?: boolean;
+		/** Rich text runs with their CSS, when the cell holds rich text. */
+		runs?: { text: string; css: string }[];
+		/** Width in px of text that spills into empty neighbours, and which way. */
+		spill?: { width: number; side: 'left' | 'right' | 'both' };
+		/** The Excel table header this cell is, for its column menu. */
+		header?: { table: (typeof sheetFormat.tables)[number]; index: number };
+	}
+
+	/** How far text in a cell can spill into empty neighbours, as Excel draws it. */
+	function spillOf(
+		grid: XlsxSheetGrid,
+		row: number,
+		col: number,
+		justify: string
+	): CellView['spill'] {
+		const paneStart = col < frozenColumns ? 0 : frozenColumns;
+		const paneEnd = col < frozenColumns ? frozenColumns - 1 : colCount - 1;
+		let left = 0;
+		let right = 0;
+		if (justify !== 'flex-start') {
+			for (let c = col - 1; c >= paneStart && isEmptyCell(grid, row, c); c -= 1) left += colWidths[c] ?? 0;
+		}
+		if (justify !== 'flex-end') {
+			for (let c = col + 1; c <= paneEnd && isEmptyCell(grid, row, c); c += 1) right += colWidths[c] ?? 0;
+		}
+		if (justify === 'center') left = right = Math.min(left, right);
+		if (left + right === 0) return undefined;
+		const own = (colWidths[col] ?? 0) - 2 * CELL_PADDING * scale;
+		return {
+			width: own + left + right,
+			side: justify === 'flex-end' ? 'left' : justify === 'center' ? 'both' : 'right'
+		};
 	}
 
 	function rowCells(row: number): CellView[] {
-		const grid = loadedSheet?.grid;
+		const grid = shown?.grid;
 		if (!grid) return [];
 		const values = rows[row] ?? [];
 		const cells: CellView[] = [];
@@ -426,7 +655,15 @@
 			const merge = merges.anchors.get(key);
 			const colSpan = merge ? merge.endCol - merge.startCol + 1 : 1;
 			const rowSpan = merge ? merge.endRow - merge.startRow + 1 : 1;
-			const view = styleViews[cellStyleIndex(sheetFormat, row, col)];
+			if (isColHidden(col) && colSpan === 1) {
+				cells.push({ col, kind: 'cell', colSpan, rowSpan, text: '', style: '', wrap: false, frozen: false, hidden: true });
+				continue;
+			}
+			const styleIndex = cellStyleIndex(sheetFormat, row, col);
+			const cf = conditional.get(key);
+			const view = cf?.style
+				? cellStyleView({ ...workbookCache?.formatting.styles[styleIndex], ...cf.style }, scale)
+				: styleViews[styleIndex];
 			const parts: string[] = [];
 			if (colSpan > 1) parts.push(`grid-column: span ${colSpan}`);
 			if (rowSpan > 1) {
@@ -437,16 +674,38 @@
 			const frozen = col + colSpan <= frozenColumns;
 			if (frozen) parts.push(`left: ${colLefts[col]}px`);
 			if (view?.css) parts.push(view.css);
-			parts.push(alignmentCss(view?.justify ?? generalJustify(values[col]), view?.align));
+			const bar = cf?.dataBar && safeHex(cf.dataBar.color);
+			if (bar && cf?.dataBar) {
+				const percent = cf.dataBar.percent;
+				parts.push(`background-image: linear-gradient(90deg, ${bar} ${percent}%, transparent ${percent}%)`);
+			}
+			const text = shownText(grid, row, col);
+			const formulaShown = showFormulas && grid.formulas[key] !== undefined;
+			// Formulas are left-aligned in formula display mode, as in Excel.
+			const justify =
+				view?.justify ?? (formulaShown ? 'flex-start' : generalJustify(values[col]));
+			parts.push(alignmentCss(justify, view?.align));
+			const wrap = Boolean(view?.wrap);
+			const richRuns = formulaShown ? undefined : sheetFormat.richText[key];
+			// Only text spills (numbers never do), and not from wrapped or merged cells.
+			const spills =
+				text !== '' &&
+				!wrap &&
+				colSpan === 1 &&
+				rowSpan === 1 &&
+				(formulaShown || typeof values[col] === 'string');
 			cells.push({
 				col,
 				kind: 'cell',
 				colSpan,
 				rowSpan,
-				text: displayText(grid, row, col),
+				text,
 				style: parts.join('; '),
-				wrap: Boolean(view?.wrap),
-				frozen
+				wrap,
+				frozen,
+				runs: richRuns?.map((run) => ({ text: run.text, css: cellStyleView(run.font, scale).css })),
+				spill: spills ? spillOf(grid, row, col, justify) : undefined,
+				header: tableHeaders.get(key)
 			});
 		}
 		return cells;
@@ -454,6 +713,7 @@
 
 	function resetSheetView(): void {
 		selected = null;
+		selectionAnchor = null;
 		scrollTop = 0;
 	}
 
@@ -478,6 +738,11 @@
 		resizedWidths = {};
 		resizeDrag = null;
 		resizingColumn = null;
+		resizedHeights = {};
+		rowResizeDrag = null;
+		resizingRow = null;
+		showFormulas = false;
+		tableSorts = {};
 		resetSheetView();
 		untrack(() => resetSearch());
 		searchOpen = false;
@@ -590,12 +855,21 @@
 		sheetName: string,
 		grid: XlsxSheetGrid
 	): string | null {
-		const format = formatting.sheets[sheetName] ?? EMPTY_SHEET;
+		const { grid: sheetGrid, format } = sheetView(sheetName, grid);
+		grid = sheetGrid;
 		const resized = resizedWidths[sheetName] ?? {};
 		const fallbackHeight = defaultRowHeightOf(format);
+		const fitted = fittedRowHeights(grid, format, resized);
+		const conditionalFormats = evaluateConditionalFormats(
+			format.conditionalFormats,
+			(row, col) => grid.values[row]?.[col] ?? null,
+			grid.values.length,
+			grid.values.reduce((max, values) => Math.max(max, values.length), 0)
+		);
 		const plan = planSheetThumbnail({
 			used: usedRange(grid.values),
-			rowHeight: (row) => rowHeightOf(grid, row, fallbackHeight),
+			rowHeight: (row) =>
+				rowHeightOf(grid, format, resizedHeights[sheetName] ?? {}, fitted, row, fallbackHeight),
 			colWidth: (col) => columnWidthOf(format, resized, col)
 		});
 		const ratio = Math.max(1, window.devicePixelRatio || 1);
@@ -606,7 +880,10 @@
 		if (!context) return null;
 		paintSheetThumbnail(context, plan, {
 			cell: (row, col) => {
-				const style = formatting.styles[cellStyleIndex(format, row, col)];
+				if (format.hiddenRows[row] || format.hiddenColumns[col]) return null;
+				const own = formatting.styles[cellStyleIndex(format, row, col)];
+				const extra = conditionalFormats.get(`${row}:${col}`)?.style;
+				const style: XlsxCellStyle | undefined = extra ? { ...own, ...extra } : own;
 				const text = displayText(grid, row, col);
 				return text || style ? { text, value: grid.values[row]?.[col], style } : null;
 			},
@@ -643,9 +920,62 @@
 		return `${uid}-r${row}c${col}`;
 	}
 
-	function selectCell(row: number, col: number): void {
+	function selectCell(row: number, col: number, extend = false): void {
+		if (extend && selected) selectionAnchor ??= selected;
+		else selectionAnchor = null;
 		selected = { row, col };
 		gridEl?.focus({ preventScroll: true });
+	}
+
+	// Drag to select a range, as upstream's pointer selection does.
+	function startCellDrag(event: PointerEvent, row: number, col: number): void {
+		if (event.button !== 0) return;
+		selectCell(row, col, event.shiftKey);
+		dragSelecting = true;
+	}
+
+	function extendCellDrag(event: PointerEvent, row: number, col: number): void {
+		if (!dragSelecting) return;
+		if (event.buttons !== 1) {
+			dragSelecting = false;
+			return;
+		}
+		selectionAnchor ??= selected;
+		selected = { row, col };
+	}
+
+	$effect(() => {
+		const stop = () => (dragSelecting = false);
+		window.addEventListener('pointerup', stop);
+		return () => window.removeEventListener('pointerup', stop);
+	});
+
+	/** Copies the selected cells as they are shown: tab-separated text and an HTML table. */
+	function handleCopy(event: ClipboardEvent): void {
+		const grid = shown?.grid;
+		if (!grid || !selected || !event.clipboardData) return;
+		const range = selectedRange ?? normalizeRange(selected, selected);
+		const table: string[][] = [];
+		for (let row = range.start.row; row <= range.end.row; row += 1) {
+			const line: string[] = [];
+			for (let col = range.start.col; col <= range.end.col; col += 1) line.push(shownText(grid, row, col));
+			table.push(line);
+		}
+		event.preventDefault();
+		event.clipboardData.setData('text/plain', clipboardText(table));
+		event.clipboardData.setData('text/html', clipboardHtml(table));
+	}
+
+	function toggleFormulas(): void {
+		showFormulas = !showFormulas;
+	}
+
+	/** Sorts an Excel table's data rows in view, from its header menu. */
+	function sortTable(tableName: string, col: number, direction: TableSortDirection): void {
+		const sheet = loadedSheet?.name;
+		if (sheet === undefined) return;
+		tableSorts = { ...tableSorts, [sheet]: { ...tableSorts[sheet], [tableName]: { col, direction } } };
+		thumbnailCache = new Map();
 	}
 
 	/** Scrolls so a cell (or the merge it belongs to) clears the frozen panes. */
@@ -676,6 +1006,19 @@
 
 	function handleGridKeydown(event: KeyboardEvent): void {
 		if (event.target !== gridEl || rows.length === 0 || colCount === 0) return;
+		const command = event.ctrlKey || event.metaKey;
+		// Ctrl+` switches formula display mode, as in Excel.
+		if (command && (event.key === '`' || event.code === 'Backquote')) {
+			event.preventDefault();
+			toggleFormulas();
+			return;
+		}
+		if (command && event.key.toLowerCase() === 'a') {
+			event.preventDefault();
+			selectionAnchor = { row: 0, col: 0 };
+			selected = { row: rows.length - 1, col: colCount - 1 };
+			return;
+		}
 		const averageWidth = (totalWidth - rowHeaderW) / Math.max(1, colCount);
 		const averageHeight = bodyHeight / Math.max(1, bodyCount) || 1;
 		// With no active cell, keys act from A1, as upstream does.
@@ -684,10 +1027,17 @@
 			colCount,
 			pageRows: Math.max(1, Math.floor((viewportHeight - stickyHeight) / averageHeight)),
 			pageCols: Math.max(1, Math.floor((scrollEl?.clientWidth ?? 0) / averageWidth)),
-			used: usedRange(rows)
+			used: usedRange(rows),
+			isRowHidden,
+			isColHidden
 		});
 		if (!next) return;
 		event.preventDefault();
+		// Shift with the arrows, Home/End and PageUp/PageDown extends the range,
+		// as upstream does; Shift+Tab and Shift+Enter move back instead.
+		const extend = event.shiftKey && event.key !== 'Tab' && event.key !== 'Enter';
+		if (extend) selectionAnchor ??= selected ?? { row: 0, col: 0 };
+		else selectionAnchor = null;
 		selected = next;
 		revealCell(next);
 	}
@@ -737,9 +1087,61 @@
 		setColumnWidth(col, next);
 	}
 
+	// Row resize (upstream allowResizeInReadOnly): drag a row number's bottom
+	// edge, or focus it and use the arrow keys; double-click fits the row.
+	function baseRowHeight(row: number): number {
+		return rowHeightOf(shown?.grid, sheetFormat, sheetResizedHeights, fittedHeights, row, defaultRowHeight);
+	}
+
+	function setRowHeight(row: number, height: number | null): void {
+		const sheet = loadedSheet?.name;
+		if (sheet === undefined) return;
+		const heights = { ...(resizedHeights[sheet] ?? {}) };
+		if (height === null) delete heights[row];
+		else heights[row] = clampRowHeight(height);
+		resizedHeights = { ...resizedHeights, [sheet]: heights };
+		thumbnailCache = new Map();
+	}
+
+	function startRowResize(event: PointerEvent, row: number): void {
+		if (event.button !== 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+		rowResizeDrag = { row, pointerId: event.pointerId, startY: event.clientY, startHeight: baseRowHeight(row) };
+		resizingRow = row;
+	}
+
+	function moveRowResize(event: PointerEvent): void {
+		const drag = rowResizeDrag;
+		if (!drag || drag.pointerId !== event.pointerId) return;
+		setRowHeight(drag.row, drag.startHeight + (event.clientY - drag.startY) / scale);
+	}
+
+	function endRowResize(event: PointerEvent): void {
+		if (!rowResizeDrag || rowResizeDrag.pointerId !== event.pointerId) return;
+		rowResizeDrag = null;
+		resizingRow = null;
+	}
+
+	function handleRowResizeKey(event: KeyboardEvent, row: number): void {
+		const next = keyboardRowHeight(event.key, event.shiftKey, baseRowHeight(row));
+		if (next === null) return;
+		event.preventDefault();
+		setRowHeight(row, next);
+	}
+
+	/** Fits a row to its wrapped text, else the default height, as Excel's double-click does. */
+	function autofitRow(row: number): void {
+		const grid = shown?.grid;
+		if (!grid) return;
+		const fitted = fittedRowHeights({ ...grid, rowHeights: {} }, sheetFormat, sheetResizedWidths);
+		setRowHeight(row, Math.max(defaultRowHeight, fitted[row] ?? 0));
+	}
+
 	/** Fits a column to the widest text it shows, skipping merges across columns. */
 	function autofitColumn(col: number): void {
-		const grid = loadedSheet?.grid;
+		const grid = shown?.grid;
 		if (!grid) return;
 		const styles = workbookCache?.formatting.styles ?? [];
 		const cells: AutofitCell[] = [];
@@ -747,7 +1149,7 @@
 			const key = `${row}:${col}`;
 			const merge = merges.anchors.get(key);
 			if (merges.covered.has(key) || (merge && merge.endCol > merge.startCol)) continue;
-			const text = displayText(grid, row, col);
+			const text = shownText(grid, row, col);
 			if (!text) continue;
 			const style = styles[cellStyleIndex(sheetFormat, row, col)];
 			cells.push({ text, font: cellFont(style), extra: cellTextInset(style) });
@@ -842,12 +1244,23 @@
 		closeMenu(true);
 		const cached = workbookCache;
 		if (!canDownload || !cached) return;
-		downloadWorkbookBytes(cached.bytes, displayName);
+		if (onDownload) onDownload();
+		else downloadWorkbookBytes(cached.bytes, displayName);
+	}
+
+	function openFilePicker(): void {
+		if (onUploadClick) onUploadClick();
+		else fileInput?.click();
 	}
 
 	function chooseUpload(): void {
 		closeMenu(true);
-		fileInput?.click();
+		openFilePicker();
+	}
+
+	function chooseShowFormulas(): void {
+		closeMenu(true);
+		toggleFormulas();
 	}
 
 	async function handleUpload(event: Event): Promise<void> {
@@ -913,7 +1326,7 @@
 		const needle = query.toLowerCase();
 		const results: SearchResult[] = [];
 		for (const [sheetIndex, sheetName] of sheetNames.entries()) {
-			const grid = await gridFor(cached.workbook, sheetName);
+			const { grid } = sheetView(sheetName, await gridFor(cached.workbook, sheetName));
 			grid.values.forEach((values, row) => {
 				for (let col = 0; col < values.length; col += 1) {
 					const shown = displayText(grid, row, col).toLowerCase();
@@ -982,6 +1395,7 @@
 	function clearSearch(): void {
 		resetSearch();
 		selected = null;
+		selectionAnchor = null;
 	}
 
 	function goToRelativeResult(direction: 1 | -1): void {
@@ -1018,6 +1432,7 @@
 		}
 		appliedResultKey = key;
 		const position = { row: result.row, col: result.col };
+		selectionAnchor = null;
 		selected = position;
 		void tick().then(() => revealCell(position));
 	});
@@ -1035,6 +1450,22 @@
 	function focusOnMount(node: HTMLInputElement): void {
 		node.focus();
 	}
+
+	// The grid's scroll viewport, as react-xlsx hands it to renderScroller.
+	const scrollerRef = createAttachmentKey();
+	function attachScroller(node: HTMLDivElement) {
+		scrollEl = node;
+		return () => {
+			if (scrollEl === node) scrollEl = null;
+		};
+	}
+	const viewportProps = $derived<XlsxScrollerRenderProps['viewportProps']>({
+		class: 'xlsx-scroll',
+		'data-testid': 'xlsx-viewport',
+		style: `height: ${viewportHeight}px;`,
+		onscroll: (event: Event) => (scrollTop = (event.currentTarget as HTMLElement).scrollTop),
+		[scrollerRef]: attachScroller
+	});
 </script>
 
 {#snippet gridRow(index: number, position: string)}
@@ -1048,12 +1479,41 @@
 		aria-rowindex={index + 2}
 		style={`grid-template-columns: ${gridTemplate}; height: ${rowHeights[index]}px; ${position}`}
 	>
-		<div role="rowheader" class="xlsx-rownum">{index + 1}</div>
+		<!-- Named explicitly so the resize handle's label stays out of the header's name. -->
+		<div
+			role="rowheader"
+			class="xlsx-rownum"
+			class:resizing={resizingRow === index}
+			aria-label={String(index + 1)}
+		>
+			{index + 1}
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (A focusable separator is the ARIA splitter widget: arrow keys resize the row.) -->
+			<div
+				class="xlsx-row-resize-handle"
+				role="separator"
+				aria-orientation="horizontal"
+				aria-label={`Resize row ${index + 1}`}
+				aria-valuemin={Math.round(MIN_ROW_HEIGHT * scale)}
+				aria-valuemax={Math.round(MAX_ROW_HEIGHT * scale)}
+				aria-valuenow={Math.round(rowHeights[index] ?? 0)}
+				tabindex="0"
+				data-testid="xlsx-row-resize"
+				onpointerdown={(event) => startRowResize(event, index)}
+				onpointermove={moveRowResize}
+				onpointerup={endRowResize}
+				onpointercancel={endRowResize}
+				ondblclick={() => autofitRow(index)}
+				onkeydown={(event) => handleRowResizeKey(event, index)}
+			></div>
+		</div>
 		{#each rowCells(index) as cell (cell.col)}
 			{#if cell.kind === 'covered'}
 				<div class="xlsx-covered" aria-hidden="true" style={cell.style}></div>
+			{:else if cell.hidden}
+				<div class="xlsx-hidden-cell" aria-hidden="true"></div>
 			{:else}
-				{@const isSelected = selectedAnchor?.row === index && selectedAnchor?.col === cell.col}
+				{@const isActive = selectedAnchor?.row === index && selectedAnchor?.col === cell.col}
+				{@const inRange = selectedRange !== null && rangeContains(selectedRange, index, cell.col)}
 				<!-- Keyboard use goes through the grid, the single Tab stop, which
 					points at the active cell with aria-activedescendant. -->
 				<!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
@@ -1061,28 +1521,57 @@
 					role="gridcell"
 					id={cellId(index, cell.col)}
 					class="xlsx-cell"
-					class:selected={isSelected}
+					class:selected={isActive}
+					class:in-range={inRange}
 					class:frozen={cell.frozen}
 					class:freeze-edge={cell.col + cell.colSpan === frozenColumns}
 					class:merged={cell.rowSpan > 1}
 					class:wrap={cell.wrap}
-					aria-selected={isSelected}
+					class:spill={cell.spill !== undefined}
+					class:table-header={cell.header !== undefined}
+					aria-selected={isActive || inRange}
 					aria-colspan={cell.colSpan > 1 ? cell.colSpan : undefined}
 					aria-rowspan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
 					data-cell={`${columns[cell.col]}${index + 1}`}
+					data-spill={cell.spill?.side}
 					style={cell.style}
-					onclick={() => selectCell(index, cell.col)}
+					onpointerdown={(event) => startCellDrag(event, index, cell.col)}
+					onpointerenter={(event) => extendCellDrag(event, index, cell.col)}
+					onclick={(event) => selectCell(index, cell.col, event.shiftKey)}
 				>
-					<span class="xlsx-cell-text">{cell.text}</span>
+					<span
+						class="xlsx-cell-text"
+						style={cell.spill ? `width: ${cell.spill.width}px` : undefined}
+						>{#if cell.runs}{#each cell.runs as run, runIndex (runIndex)}<span
+									class="xlsx-run"
+									style={run.css || undefined}>{run.text}</span
+								>{/each}{:else}{cell.text}{/if}</span
+					>{#if cell.header}
+						{@const header = cell.header}
+						{@const sort = tableSorts[activeSheetName]?.[header.table.name]}
+						{@render (renderTableHeaderMenu ?? defaultTableHeaderMenu)({
+							cell: { row: index, col: cell.col },
+							column: { name: header.table.columns[header.index] ?? cell.text, index: header.index },
+							table: header.table,
+							direction: sort && sort.col === cell.col ? sort.direction : null,
+							sortAscending: () => sortTable(header.table.name, cell.col, 'ascending'),
+							sortDescending: () => sortTable(header.table.name, cell.col, 'descending'),
+							triggerProps: { class: 'xlsx-table-menu-trigger' }
+						})}
+					{/if}
 				</div>
 			{/if}
 		{/each}
 	</div>
 {/snippet}
 
+{#snippet defaultTableHeaderMenu(props: XlsxTableHeaderMenuRenderProps)}
+	<WorkbookTableHeaderMenu {...props} />
+{/snippet}
+
 {#snippet uploadButton()}
 	{#if showUpload}
-		<button type="button" class="xlsx-button outline text xlsx-upload" onclick={() => fileInput?.click()}>
+		<button type="button" class="xlsx-button outline text xlsx-upload" onclick={openFilePicker}>
 			<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 				<path d="M12 20V9m-5 5 5-5 5 5M5 4h14" fill="none" stroke="currentColor" stroke-width="2" />
 			</svg>
@@ -1273,25 +1762,48 @@
 							tabindex="-1"
 							onkeydown={handleMenuKey}
 						>
+							{#if showNightRenderToggle}
+								<button
+									type="button"
+									role="menuitemcheckbox"
+									aria-checked={isDark}
+									tabindex="-1"
+									class="xlsx-menu-item"
+									onclick={toggleDarkMode}
+								>
+									<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+										<path
+											d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"
+											fill="none"
+											stroke="currentColor"
+											stroke-width="2"
+											stroke-linejoin="round"
+										/>
+									</svg>
+									<span class="xlsx-menu-label">Dark mode</span>
+									<span class="xlsx-menu-switch" class:on={isDark} aria-hidden="true"></span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								role="menuitemcheckbox"
-								aria-checked={isDark}
+								aria-checked={showFormulas}
 								tabindex="-1"
 								class="xlsx-menu-item"
-								onclick={toggleDarkMode}
+								disabled={status !== 'ready'}
+								onclick={chooseShowFormulas}
 							>
 								<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 									<path
-										d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"
+										d="M15 4h-3a2 2 0 0 0-2 2v12a2 2 0 0 1-2 2H5M7 11h7"
 										fill="none"
 										stroke="currentColor"
 										stroke-width="2"
-										stroke-linejoin="round"
+										stroke-linecap="round"
 									/>
 								</svg>
-								<span class="xlsx-menu-label">Dark mode</span>
-								<span class="xlsx-menu-switch" class:on={isDark} aria-hidden="true"></span>
+								<span class="xlsx-menu-label">Show formulas</span>
+								<span class="xlsx-menu-switch" class:on={showFormulas} aria-hidden="true"></span>
 							</button>
 							{#if canDownload || showUpload}
 								<div class="xlsx-menu-separator" role="separator"></div>
@@ -1362,18 +1874,26 @@
 			<p class="xlsx-state-title">This sheet is empty.</p>
 		</div>
 	{:else}
-		<div
-			class="xlsx-scroll"
-			data-testid="xlsx-viewport"
-			style={`height: ${viewportHeight}px;`}
-			bind:this={scrollEl}
-			onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
-		>
+		{@render renderScroller({ children: gridContent, viewportProps })}
+	{/if}
+	<!-- Outside the state branches so the tabs (and their focus) survive sheet loads. -->
+	{#if status === 'ready'}
+		<WorkbookSheetTabs
+			sheets={sheetNames}
+			{activeSheetIndex}
+			onActiveSheetIndexChange={selectSheet}
+			getThumbnail={sheetThumbnail}
+		/>
+	{/if}
+</div>
+
+{#snippet gridContent()}
 			<div
 				class="xlsx-grid"
 				role="grid"
 				tabindex="0"
 				aria-readonly="true"
+				aria-multiselectable="true"
 				aria-label={activeSheetName}
 				aria-rowcount={rows.length + 1}
 				aria-colcount={colCount + 1}
@@ -1381,9 +1901,10 @@
 					? cellId(selectedAnchor.row, selectedAnchor.col)
 					: undefined}
 				data-zoom={zoom}
-				style={`width: ${totalWidth}px; --xlsx-scale: ${scale}; --xlsx-font-size: ${BASE_FONT_SIZE * scale}px; --xlsx-cell-padding: ${CELL_PADDING * scale}px;`}
+				style={`width: ${totalWidth}px; --xlsx-scale: ${scale}; --xlsx-font-size: ${BASE_FONT_SIZE * scale}px; --xlsx-cell-padding: ${CELL_PADDING * scale}px; --xlsx-wrap-line-height: ${WRAP_LINE_HEIGHT};`}
 				bind:this={gridEl}
 				onkeydown={handleGridKeydown}
+				oncopy={handleCopy}
 			>
 				<div
 					role="row"
@@ -1397,7 +1918,9 @@
 						<div
 							role="columnheader"
 							aria-label={column}
+							aria-hidden={isColHidden(col) || undefined}
 							class="xlsx-header-cell"
+							class:hidden-column={isColHidden(col)}
 							class:frozen={col < frozenColumns}
 							class:freeze-edge={col === frozenColumns - 1}
 							class:resizing={resizingColumn === col}
@@ -1426,29 +1949,22 @@
 					{/each}
 				</div>
 				{#each { length: frozenRows }, index (index)}
-					{@render gridRow(index, `top: ${headerH + (rowTops[index] ?? 0)}px;`)}
+					{#if !isRowHidden(index)}
+						{@render gridRow(index, `top: ${headerH + (rowTops[index] ?? 0)}px;`)}
+					{/if}
 				{/each}
 				<div class="xlsx-body" style={`height: ${bodyHeight}px;`}>
 					{#each bodyRows as index (index)}
-						{@render gridRow(
-							index,
-							`position: absolute; top: ${(rowTops[index] ?? 0) - bodyStart}px;`
-						)}
+						{#if !isRowHidden(index)}
+							{@render gridRow(
+								index,
+								`position: absolute; top: ${(rowTops[index] ?? 0) - bodyStart}px;`
+							)}
+						{/if}
 					{/each}
 				</div>
 			</div>
-		</div>
-	{/if}
-	<!-- Outside the state branches so the tabs (and their focus) survive sheet loads. -->
-	{#if status === 'ready'}
-		<WorkbookSheetTabs
-			sheets={sheetNames}
-			{activeSheetIndex}
-			onActiveSheetIndexChange={selectSheet}
-			getThumbnail={sheetThumbnail}
-		/>
-	{/if}
-</div>
+{/snippet}
 
 <style>
 	.xlsx-viewer {
@@ -1764,7 +2280,8 @@
 
 	/* One scroller for both axes, so the header row, frozen rows, row numbers
 	   and frozen columns can all stay put with position: sticky. */
-	.xlsx-scroll {
+	/* Global: renderScroller may draw the viewport from another component. */
+	.xlsx-viewer :global(.xlsx-scroll) {
 		position: relative;
 		overflow: auto;
 	}
@@ -1909,9 +2426,56 @@
 	}
 
 	.xlsx-cell.wrap .xlsx-cell-text {
-		white-space: normal;
+		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 		max-height: 100%;
+		line-height: var(--xlsx-wrap-line-height);
+	}
+
+	/* Text spills over empty neighbours, as in Excel: it draws above them. */
+	.xlsx-cell.spill {
+		position: relative;
+		z-index: 1;
+		overflow: visible;
+	}
+
+	.xlsx-cell.spill .xlsx-cell-text {
+		flex: none;
+		overflow: hidden;
+		text-overflow: clip;
+	}
+
+	.xlsx-hidden-cell,
+	.xlsx-header-cell.hidden-column {
+		overflow: hidden;
+		padding: 0;
+		border: 0;
+		visibility: hidden;
+	}
+
+	.xlsx-cell.table-header {
+		gap: 0.25rem;
+	}
+
+	.xlsx-cell.table-header .xlsx-cell-text {
+		flex: 1 1 auto;
+	}
+
+	.xlsx-row-resize-handle {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: -1px;
+		height: 6px;
+		cursor: row-resize;
+		touch-action: none;
+	}
+
+	.xlsx-row-resize-handle:hover,
+	.xlsx-row-resize-handle:focus-visible,
+	.xlsx-rownum.resizing .xlsx-row-resize-handle {
+		background: linear-gradient(to top, var(--xlsx-selected-border) 2px, transparent 2px);
+		outline: none;
 	}
 
 	.xlsx-cell.frozen {
@@ -1940,10 +2504,21 @@
 		pointer-events: none;
 	}
 
+	/* A tint over the cell's own fill marks the selected range. */
+	.xlsx-cell.in-range {
+		box-shadow: inset 0 0 0 100vmax color-mix(in srgb, var(--xlsx-selected-border) 14%, transparent);
+	}
+
 	.xlsx-cell.selected {
 		background: var(--xlsx-selected);
 		outline: 2px solid var(--xlsx-selected-border);
 		outline-offset: -2px;
+	}
+
+	/* The active cell of a range keeps its own fill, as in Excel. */
+	.xlsx-cell.selected.in-range {
+		background: transparent;
+		box-shadow: none;
 	}
 
 	.xlsx-grid:focus {

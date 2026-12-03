@@ -78,7 +78,12 @@ test('xlsx-viewer downloads the workbook from the actions menu', async ({ page }
 
 	await viewer.getByRole('button', { name: 'Open workbook actions' }).click();
 	const menu = viewer.getByRole('menu', { name: 'Workbook actions' });
-	await expect(menu.locator('[role^="menuitem"]')).toHaveText(['Dark mode', 'Download', 'Upload']);
+	await expect(menu.locator('[role^="menuitem"]')).toHaveText([
+		'Dark mode',
+		'Show formulas',
+		'Download',
+		'Upload'
+	]);
 	const downloading = page.waitForEvent('download');
 	await menu.getByRole('menuitem', { name: 'Download' }).click();
 	const download = await downloading;
@@ -132,6 +137,7 @@ test('xlsx-viewer empty state uploads a workbook; toolbarActions and showUpload'
 	await trigger.click();
 	await expect(compact.getByRole('menu').locator('[role^="menuitem"]')).toHaveText([
 		'Dark mode',
+		'Show formulas',
 		'Download'
 	]);
 	await page.keyboard.press('Escape');
@@ -444,4 +450,93 @@ test('xlsx-viewer searches across sheets and selects each result', async ({ page
 	await input.press('Escape');
 	await expect(viewer.getByRole('dialog', { name: 'Search workbook' })).toHaveCount(0);
 	await expect(viewer.getByRole('button', { name: 'Search workbook' })).toBeFocused();
+});
+
+async function openPipeline(page: import('@playwright/test').Page) {
+	await page.setViewportSize({ width: 1400, height: 1400 });
+	await page.goto('/xlsx-viewer');
+	const viewer = page.getByTestId('xlsx-viewer').first();
+	await expect(viewer.getByRole('tab', { name: 'Inventory' })).toBeVisible();
+	await page.getByRole('button', { name: 'Pipeline with rules and a table' }).click();
+	await expect(viewer.getByRole('gridcell', { name: 'North', exact: true })).toBeVisible();
+	await viewer.scrollIntoViewIfNeeded();
+	return viewer;
+}
+
+test('xlsx-viewer draws hidden rows, conditional formats, rich text, spill and wrapped rows', async ({
+	page
+}) => {
+	const viewer = await openPipeline(page);
+	const cell = (ref: string) => viewer.locator(`[data-cell="${ref}"]`);
+
+	await expect(viewer.getByRole('gridcell', { name: 'Hidden', exact: true })).toHaveCount(0);
+	await expect(cell('F2')).toHaveCount(0);
+	await expect(cell('B2')).toHaveCSS('background-color', 'rgb(198, 239, 206)');
+	await expect(cell('B2')).toHaveCSS('font-weight', '700');
+	await expect(cell('E3')).toHaveCSS('background-color', 'rgb(255, 199, 206)');
+	await expect(cell('G2')).toHaveCSS('background-color', 'rgb(99, 190, 123)');
+	await expect(cell('H2')).toHaveCSS('background-image', /linear-gradient/);
+	await expect(cell('A11').locator('.xlsx-run').first()).toHaveCSS('font-weight', '700');
+	await expect(cell('A11').locator('.xlsx-run').nth(2)).toHaveCSS('color', 'rgb(255, 0, 0)');
+
+	// A8's text is painted over the empty B8 and C8; H9's over G9.
+	await expect.poll(() => cellOnTop(cell('C8'))).toBe('A8');
+	await expect.poll(() => cellOnTop(cell('G9'))).toBe('H9');
+	// The wrapped A10 grows its row past the 20px default to show every line.
+	expect((await cell('A10').boundingBox())?.height ?? 0).toBeGreaterThan(30);
+	expect((await cell('A2').boundingBox())?.height ?? 0).toBeLessThan(22);
+});
+
+test('xlsx-viewer resizes rows, shows formulas, selects and copies ranges', async ({
+	page,
+	context
+}) => {
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const viewer = await openPipeline(page);
+	const cell = (ref: string) => viewer.locator(`[data-cell="${ref}"]`);
+
+	const handle = viewer.getByRole('separator', { name: 'Resize row 2' });
+	const box = await handle.boundingBox();
+	const before = (await cell('A2').boundingBox())?.height ?? 0;
+	await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2 + 30, { steps: 5 });
+	await page.mouse.up();
+	await expect.poll(async () => (await cell('A2').boundingBox())?.height ?? 0).toBeGreaterThan(before + 25);
+
+	await cell('B2').click();
+	await page.keyboard.press('Control+Backquote');
+	await expect(cell('D2')).toHaveText('=C2/B2-1');
+	await page.keyboard.press('Control+Backquote');
+	await expect(cell('D2')).toHaveText('25.0%');
+
+	await cell('A2').click();
+	await cell('B3').click({ modifiers: ['Shift'] });
+	await expect(viewer.locator('[role="gridcell"][aria-selected="true"]')).toHaveCount(4);
+	await page.keyboard.press('ControlOrMeta+c');
+	await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('North\t1200\nSouth\t800');
+
+	// Drag across C5:D6 (row 4 is hidden).
+	await cell('C5').hover();
+	await page.mouse.down();
+	await cell('D6').hover();
+	await page.mouse.up();
+	await expect(viewer.locator('[role="gridcell"][aria-selected="true"]')).toHaveCount(4);
+	await expect(cell('D6')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('xlsx-viewer sorts an Excel table from its header menu', async ({ page }) => {
+	const viewer = await openPipeline(page);
+	const cell = (ref: string) => viewer.locator(`[data-cell="${ref}"]`);
+	await viewer.getByRole('tab', { name: 'Orders' }).click();
+	await expect(cell('A2')).toHaveText('SO-1');
+	await cell('C1').getByRole('button', { name: 'Column menu' }).click();
+	const menu = page.getByRole('menu', { name: 'Column menu' });
+	await expect(menu.getByRole('menuitemradio', { name: 'Sort ascending' })).toBeFocused();
+	await page.keyboard.press('ArrowDown');
+	await page.keyboard.press('Enter');
+	await expect(menu).toHaveCount(0);
+	await expect(cell('A2')).toHaveText('SO-2');
+	await expect(cell('A5')).toHaveText('SO-3');
+	await expect(cell('C1').getByRole('button', { name: 'Column menu' })).toBeFocused();
 });

@@ -20,14 +20,22 @@ export {
 	decodeCellRef,
 	EMPTY_XLSX_FORMATTING,
 	emptySheetFormatting,
+	parseDifferentialStyles,
+	parseSharedStrings,
 	parseSheetFormatting,
 	parseStylesXml,
+	parseTableXml,
 	parseThemeColors,
 	readWorkbookFormatting,
 	type XlsxBorderSide,
 	type XlsxCellStyle,
+	type XlsxConditionalRule,
+	type XlsxConditionalThreshold,
 	type XlsxMergeRange,
+	type XlsxSheetContext,
 	type XlsxSheetFormatting,
+	type XlsxTable,
+	type XlsxTextRun,
 	type XlsxWorkbookFormatting
 } from './formatting.js';
 export type { WorkBook } from 'xlsx';

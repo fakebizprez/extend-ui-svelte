@@ -107,7 +107,13 @@ export {
 } from './components/schema-builder/index.js';
 export { XlsxEditor, XlsxEditorPreview } from './components/xlsx-editor/index.js';
 export {
+	renderXlsxScroller,
 	WorkbookSheetTabs,
+	WorkbookTableHeaderMenu,
+	XlsxScroller,
 	XlsxViewer,
-	XlsxViewerPreview
+	XlsxViewerPreview,
+	XlsxWorkbookSurface,
+	type XlsxScrollerRenderProps,
+	type XlsxTableHeaderMenuRenderProps
 } from './components/xlsx-viewer/index.js';

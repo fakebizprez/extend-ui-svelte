@@ -27,6 +27,66 @@ export function keyboardColumnWidth(key: string, shiftKey: boolean, width: numbe
 	return null;
 }
 
+/** Shortest row a resize leaves (and the shortest row drawn), at 100% zoom. */
+export const MIN_ROW_HEIGHT = 16;
+/** Tallest row: 409 points, the SpreadsheetML limit. */
+export const MAX_ROW_HEIGHT = 546;
+/** Arrow-key row resize step at 100% zoom; Shift moves four times as far. */
+export const ROW_RESIZE_STEP = 4;
+
+export function clampRowHeight(height: number): number {
+	if (!Number.isFinite(height)) return MIN_ROW_HEIGHT;
+	return Math.min(MAX_ROW_HEIGHT, Math.max(MIN_ROW_HEIGHT, Math.round(height)));
+}
+
+/** The height a key gives a row: Down grows, Up shrinks, Home and End jump to the limits; null for other keys. */
+export function keyboardRowHeight(key: string, shiftKey: boolean, height: number): number | null {
+	const step = ROW_RESIZE_STEP * (shiftKey ? 4 : 1);
+	if (key === 'ArrowDown') return clampRowHeight(height + step);
+	if (key === 'ArrowUp') return clampRowHeight(height - step);
+	if (key === 'Home') return MIN_ROW_HEIGHT;
+	if (key === 'End') return MAX_ROW_HEIGHT;
+	return null;
+}
+
+/** Line height of wrapped cell text, as a multiple of its font size (the grid's CSS uses it too). */
+export const WRAP_LINE_HEIGHT = 1.3;
+
+/**
+ * Lines a wrapped cell needs at `width` px: words fill each line greedily,
+ * a word wider than the line breaks across lines, and line breaks in the
+ * text start new lines.
+ */
+export function wrappedLineCount(text: string, width: number, font: string, measure: MeasureText): number {
+	const room = Math.max(1, width);
+	let lines = 0;
+	for (const paragraph of text.split(/\r?\n/)) {
+		let lineWidth = 0;
+		let paragraphLines = 1;
+		for (const word of paragraph.split(' ')) {
+			const wordWidth = measure(word, font);
+			const joined = lineWidth === 0 ? wordWidth : measure(' ', font) + lineWidth + wordWidth;
+			if (joined <= room) {
+				lineWidth = joined;
+			} else if (wordWidth <= room) {
+				paragraphLines += lineWidth === 0 ? 0 : 1;
+				lineWidth = wordWidth;
+			} else {
+				// A long word breaks anywhere, as the grid's overflow-wrap does.
+				paragraphLines += (lineWidth === 0 ? 0 : 1) + Math.ceil(wordWidth / room) - 1;
+				lineWidth = wordWidth % room || room;
+			}
+		}
+		lines += paragraphLines;
+	}
+	return Math.max(1, lines);
+}
+
+/** Height in px of a row holding `lines` wrapped lines of `fontSize` px text. */
+export function wrappedRowHeight(lines: number, fontSize: number): number {
+	return Math.ceil(lines * fontSize * WRAP_LINE_HEIGHT + 4);
+}
+
 export interface AutofitCell {
 	/** The text the cell shows. */
 	text: string;

@@ -11,6 +11,8 @@ import {
 	columnWidthToPixels,
 	decodeCellRef,
 	EMPTY_XLSX_FORMATTING,
+	parseDifferentialStyles,
+	parseSharedStrings,
 	parseSheetFormatting,
 	parseStylesXml,
 	parseThemeColors,
@@ -197,6 +199,138 @@ describe('readWorkbookFormatting', () => {
 		const bytes = new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
 		const formatting = await readWorkbookFormatting(bytes);
 		expect(formatting.sheets.Plain).toMatchObject({ frozenRows: 0, frozenColumns: 0, merges: [] });
+	});
+});
+
+describe('hidden rows and columns, conditional formats, rich text and tables', () => {
+	const features = () => new Uint8Array(readFileSync('tests/fixtures/features.xlsx'));
+	const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+
+	it('reads hidden rows and columns', () => {
+		const sheet = parseSheetFormatting(`<worksheet ${NS}>
+			<cols><col min="2" max="3" width="10" hidden="1"/><col min="5" max="5" hidden="0"/></cols>
+			<sheetData><row r="1"/><row r="3" hidden="1"/><row hidden="true"/></sheetData>
+		</worksheet>`);
+		expect(sheet.hiddenRows).toEqual({ 2: true, 3: true });
+		expect(sheet.hiddenColumns).toEqual({ 1: true, 2: true });
+	});
+
+	it('reads differential (dxf) styles, where a solid fill keeps its color in bgColor', () => {
+		const dxfs = parseDifferentialStyles(`<styleSheet ${NS}><dxfs count="2">
+			<dxf><font><b/><color rgb="FF006100"/></font><fill><patternFill><bgColor rgb="FFC6EFCE"/></patternFill></fill></dxf>
+			<dxf><border><bottom style="thin"><color rgb="FF0000FF"/></bottom></border></dxf>
+		</dxfs></styleSheet>`);
+		expect(dxfs).toEqual([
+			{ bold: true, color: '#006100', fill: '#C6EFCE' },
+			{ border: { bottom: { style: 'thin', color: '#0000FF' } } }
+		]);
+		expect(parseDifferentialStyles(null)).toEqual([]);
+	});
+
+	it('reads conditional formatting rules with their ranges and dxf styles', () => {
+		const sheet = parseSheetFormatting(
+			`<worksheet ${NS}><sheetData/>
+				<conditionalFormatting sqref="B2:C6 E1"><cfRule type="cellIs" dxfId="0" priority="2" operator="between" stopIfTrue="1"><formula>1</formula><formula>"x"</formula></cfRule></conditionalFormatting>
+				<conditionalFormatting sqref="G2:G6"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="min"/><cfvo type="percentile" val="50"/><cfvo type="max"/><color rgb="FFF8696B"/><color rgb="FFFFEB84"/><color rgb="FF63BE7B"/></colorScale></cfRule></conditionalFormatting>
+				<conditionalFormatting sqref="A1"><cfRule type="top10" dxfId="0" priority="3" rank="2" percent="1" bottom="1"/><cfRule type="aboveAverage" dxfId="0" priority="4" aboveAverage="0"/></conditionalFormatting>
+			</worksheet>`,
+			{ dxfs: [{ bold: true }] }
+		);
+		expect(sheet.conditionalFormats).toEqual([
+			{
+				type: 'cellIs',
+				priority: 2,
+				ranges: [
+					{ startRow: 1, startCol: 1, endRow: 5, endCol: 2 },
+					{ startRow: 0, startCol: 4, endRow: 0, endCol: 4 }
+				],
+				style: { bold: true },
+				operator: 'between',
+				stopIfTrue: true,
+				formulas: ['1', '"x"']
+			},
+			{
+				type: 'colorScale',
+				priority: 1,
+				ranges: [{ startRow: 1, startCol: 6, endRow: 5, endCol: 6 }],
+				formulas: [],
+				thresholds: [{ type: 'min' }, { type: 'percentile', value: '50' }, { type: 'max' }],
+				colors: ['#F8696B', '#FFEB84', '#63BE7B']
+			},
+			{
+				type: 'top10',
+				priority: 3,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				style: { bold: true },
+				formulas: [],
+				rank: 2,
+				percent: true,
+				bottom: true
+			},
+			{
+				type: 'aboveAverage',
+				priority: 4,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				style: { bold: true },
+				formulas: [],
+				aboveAverage: false
+			}
+		]);
+	});
+
+	it('reads rich text runs from shared strings and inline strings', () => {
+		const shared = parseSharedStrings(`<sst ${NS}>
+			<si><t>plain</t></si>
+			<si><r><rPr><b/><rFont val="Arial"/></rPr><t>Bold</t></r><r><t xml:space="preserve"> rest</t></r></si>
+		</sst>`);
+		expect(shared).toEqual([
+			undefined,
+			[{ text: 'Bold', font: { bold: true, fontName: 'Arial' } }, { text: ' rest' }]
+		]);
+		const sheet = parseSheetFormatting(
+			`<worksheet ${NS}><sheetData><row r="1">
+				<c r="A1" t="s"><v>1</v></c><c r="B1" t="s"><v>0</v></c>
+				<c r="C1" t="inlineStr"><is><r><rPr><i/></rPr><t>In</t></r><r><t>line</t></r></is></c>
+			</row></sheetData></worksheet>`,
+			{ richStrings: shared }
+		);
+		expect(sheet.richText).toEqual({
+			'0:0': [{ text: 'Bold', font: { bold: true, fontName: 'Arial' } }, { text: ' rest' }],
+			'0:2': [{ text: 'In', font: { italic: true } }, { text: 'line' }]
+		});
+	});
+
+	it('reads it all, and Excel tables, from a workbook', async () => {
+		const formatting = await readWorkbookFormatting(features());
+		const pipeline = formatting.sheets.Pipeline;
+		expect(pipeline?.hiddenRows).toEqual({ 3: true });
+		expect(pipeline?.hiddenColumns).toEqual({ 5: true });
+		expect(pipeline?.conditionalFormats.map((rule) => rule.type)).toEqual([
+			'cellIs',
+			'containsText',
+			'colorScale',
+			'dataBar'
+		]);
+		expect(pipeline?.conditionalFormats[1]).toMatchObject({
+			text: 'Late',
+			style: { color: '#9C0006', fill: '#FFC7CE' }
+		});
+		expect(pipeline?.richText['10:0']).toEqual([
+			{ text: 'Bold', font: { bold: true, fontSize: 11, fontName: 'Calibri' } },
+			{ text: ' and ' },
+			{ text: 'red', font: { fontSize: 11, color: '#FF0000', fontName: 'Calibri' } },
+			{ text: ' runs' }
+		]);
+		expect(pipeline?.tables).toEqual([]);
+		expect(formatting.sheets.Orders?.tables).toEqual([
+			{
+				name: 'Orders',
+				range: { startRow: 0, startCol: 0, endRow: 4, endCol: 2 },
+				headerRowCount: 1,
+				totalsRowCount: 0,
+				columns: ['Order', 'Customer', 'Amount']
+			}
+		]);
 	});
 });
 

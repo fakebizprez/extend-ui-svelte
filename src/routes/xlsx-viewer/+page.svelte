@@ -6,7 +6,8 @@
 	const FIXTURE_URL = '/fixtures/sample.xlsx';
 	const EXAMPLES = [
 		{ id: 'simple', label: 'Simple workbook', src: FIXTURE_URL },
-		{ id: 'formatted', label: 'Formatted revenue report', src: '/fixtures/formatted.xlsx' }
+		{ id: 'formatted', label: 'Formatted revenue report', src: '/fixtures/formatted.xlsx' },
+		{ id: 'features', label: 'Pipeline with rules and a table', src: '/fixtures/features.xlsx' }
 	] as const;
 	let example = $state<(typeof EXAMPLES)[number]>(EXAMPLES[0]);
 
@@ -27,6 +28,11 @@
 	sheet. The workbook actions menu (the
 	last toolbar button) switches dark mode, downloads the workbook, and uploads another
 	<code>.xlsx</code> or <code>.xls</code> file in its place until you pick another example.
+	The pipeline workbook has conditional formats, rich text, a hidden row and column, text that
+	spills into empty cells, a wrapped row that grows to fit, formulas (turn on
+	<em>Show formulas</em> in the actions menu or press Ctrl+`), and an Excel table on its
+	<em>Orders</em> sheet whose header menus sort it. Shift+click or drag to select a range and
+	copy it.
 </p>
 <div class="example-picker" role="group" aria-label="Example workbook">
 	{#each EXAMPLES as option (option.id)}
@@ -79,7 +85,9 @@
 	<li>
 		Added props: <code>data</code> (workbook bytes), <code>rowHeight</code> (the height of rows
 		the file gives no height), <code>height</code>, <code>overscan</code>. The toolbar shows a
-		row count.
+		row count. Also taken from upstream <code>XlsxWorkbookSurface</code> and react-xlsx:
+		<code>renderScroller</code>, <code>renderTableHeaderMenu</code>, <code>onDownload</code>,
+		<code>onUploadClick</code> and <code>showNightRenderToggle</code>.
 	</li>
 	<li>
 		The workbook actions menu follows upstream: a <em>Dark mode</em> switch item, then
@@ -100,9 +108,15 @@
 		wrap, indent, merged cells, column widths, and frozen rows and columns. Plain black text and
 		white fills follow the viewer's theme so dark mode stays readable. Row heights come from the
 		file too: each row's stored height and the sheet's default row height, with rows drawn at
-		least 16px tall as upstream does; rows are windowed by their offsets. Not ported: auto-fit
-		heights for wrapped rows that store no height, hidden rows and columns, conditional formats,
-		rich text runs, and text spilling into empty neighbor cells.
+		least 16px tall as upstream does; rows are windowed by their offsets. Also read: hidden rows
+		and columns (drawn zero-size and skipped by the keyboard), rich text runs, and conditional
+		formats (cell value rules with constant operands, text, blank, error, top/bottom, average,
+		duplicate and unique rules, color scales and data bars, by priority with stopIfTrue; not
+		formula expressions, icon sets or date periods). Wrapped rows that store no height grow to
+		fit their text, like Excel's auto-fit (cells with their own wrap format; merged cells
+		skipped). Text that is not wrapped or merged spills over empty neighbor cells as in Excel:
+		right from left-aligned text, left from right-aligned, both ways when centered, within its
+		frozen pane.
 	</li>
 	<li>
 		Zoom and search follow upstream. Zoom steps through 10% to 400% and resets to 100% for
@@ -115,7 +129,8 @@
 		Columns resize as in upstream's preview: drag a column header's right edge, and double-click
 		it to fit the column to its text. Added: the edge is a focusable separator that the arrow
 		keys resize (Shift for bigger steps; Home and End for the narrowest and widest). Widths are
-		kept per sheet until another workbook loads. Not ported: row resize.
+		kept per sheet until another workbook loads. Rows resize the same way: drag a row number's
+		bottom edge, use the arrow keys on that separator, or double-click it to fit the row.
 	</li>
 	<li>
 		Sheet thumbnails follow upstream: hovering a sheet tab for 500 ms shows a picture of that
@@ -123,26 +138,37 @@
 		is painted on a canvas the way react-xlsx's <code>useXlsxViewerThumbnails</code> does (the
 		used range from its first cell, up to 200 rows or 900px and 80 columns or 1440px, with
 		fills, borders, text and headers, at up to 560 by 360). Pictures are made on first hover
-		rather than for every sheet up front. Not drawn: images, charts, shapes, sparklines,
-		conditional formats and rich text runs, which the port does not read.
+		rather than for every sheet up front. Conditional fills and hidden rows and columns are
+		drawn; rich text runs and data bars are drawn plain. Not drawn: images, charts, shapes and
+		sparklines, which the port does not read.
 	</li>
-	<li>Not ported: the formula display mode.</li>
+	<li>
+		Added (react-xlsx has none): formula display mode, as Excel's Show Formulas. The
+		<em>Show formulas</em> item of the actions menu and Ctrl+` on the grid show each formula,
+		left-aligned, instead of its result; it resets for each workbook.
+	</li>
 	<li>
 		Exports: <code>WorkbookSheetTabs</code> is ported and shared with the editor. It takes
 		<code>sheets</code>, <code>activeSheetIndex</code>, and
 		<code>onActiveSheetIndexChange</code> instead of <code>workbookIdentity</code> plus the
 		react-xlsx context, and takes its previews from an optional <code>getThumbnail</code>
 		(sheet index to image URL; without it there are none). The preview card is fixed-position
-		beside the tabs instead of portaled to the page body. Not ported:
-		<code>renderXlsxScroller</code> (a react-xlsx scroll-area helper),
-		<code>WorkbookTableHeaderMenu</code> (the column sort menu; the port has no sorting), and
-		<code>XlsxWorkbookSurface</code> (a context surface; <code>XlsxViewer</code> is
-		self-contained).
+		beside the tabs instead of portaled to the page body. <code>renderXlsxScroller</code> is a
+		snippet exported from <code>XlsxScroller.svelte</code> that spreads
+		<code>viewportProps</code> (an attachment stands in for React's ref) on a plain scrolling
+		div, as the port has no ScrollArea. <code>WorkbookTableHeaderMenu</code> is the column menu
+		of Excel tables (read from the file's table parts): <em>Sort ascending</em> and
+		<em>Sort descending</em> sort the table's data rows in view (numbers, then text, then
+		booleans, blanks last). <code>XlsxWorkbookSurface</code> wraps <code>XlsxViewer</code> with
+		upstream's props and loads its own workbook from <code>src</code> or <code>data</code>, as
+		there is no react-xlsx provider; <code>workbookIdentity</code> is the name it shows.
 	</li>
 	<li>
 		Like upstream's read-only grid, cells can be selected and the grid (one Tab stop) navigates
-		with the arrows, Ctrl/Cmd+arrows, Home/End, PageUp/PageDown, Tab, and Enter. Not ported:
-		range selection (Shift+arrows move instead of extending) and copy.
+		with the arrows, Ctrl/Cmd+arrows, Home/End, PageUp/PageDown, Tab, and Enter. Ranges are
+		selected as upstream: Shift+click, Shift with the arrows, Home/End and PageUp/PageDown,
+		dragging, and Ctrl/Cmd+A. Ctrl/Cmd+C copies the range as shown, as tab-separated text and an
+		HTML table (not react-xlsx's own clipboard format).
 	</li>
 </ul>
 
