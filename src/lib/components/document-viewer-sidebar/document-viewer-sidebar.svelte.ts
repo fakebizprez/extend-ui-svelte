@@ -25,6 +25,8 @@ export function useElementWidth<TElement extends HTMLElement = HTMLElement>() {
 
 		updateWidth();
 
+		// No observer outside a browser layout engine (e.g. jsdom): keep the first measurement.
+		if (typeof ResizeObserver === 'undefined') return;
 		const observer = new ResizeObserver(updateWidth);
 		observer.observe(element);
 

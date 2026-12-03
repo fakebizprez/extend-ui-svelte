@@ -23,6 +23,22 @@ export interface PdfRenderOptions {
 	rotation?: number;
 }
 
+/** One PDF.js text item in page space at scale 1 (CSS px, y down), with the page's own rotation applied. */
+export interface PdfTextItem {
+	str: string;
+	/** True when PDF.js reports a line break after this item. */
+	hasEOL: boolean;
+	/** Baseline origin. */
+	x: number;
+	y: number;
+	/** Advance along the baseline. */
+	width: number;
+	/** Font height. */
+	height: number;
+	/** Baseline angle in radians, clockwise (y down). 0 for horizontal text. */
+	angle: number;
+}
+
 export interface PdfPageSize {
 	width: number;
 	height: number;
@@ -45,6 +61,18 @@ export interface PdfEngine {
 	 * rotation applied. Used to lay out pages before they render.
 	 */
 	getPageSizes(): Promise<PdfPageSize[]>;
+	/**
+	 * Text items of a page (1-based) in unrotated page space at scale 1, with
+	 * each page's own rotation applied, like getPageSizes(). Cached per document.
+	 */
+	getTextItems(pageNumber: number): Promise<PdfTextItem[]>;
+	/**
+	 * Render a page's selectable text layer (PDF.js TextLayer) into `container`,
+	 * replacing what it held. The container is sized in page space times
+	 * `--total-scale-factor` and gets `data-main-rotation`; style it like
+	 * pdf.js's `.textLayer`.
+	 */
+	renderTextLayer(pageNumber: number, container: HTMLElement, options?: PdfRenderOptions): Promise<void>;
 	/** Render a page (1-based) into a canvas. Resolves with the page size in CSS pixels. */
 	renderPage(pageNumber: number, canvas: HTMLCanvasElement, options?: PdfRenderOptions): Promise<PdfPageSize>;
 	/** Set the current page, clamped to [1, pageCount]; notifies page-change listeners. */
@@ -129,6 +157,9 @@ export function createPdfEngine(): PdfEngine {
 	// One in-flight render per canvas: redrawing a canvas cancels its previous
 	// render, while different canvases (several pages in view) render in parallel.
 	const renderTasks = new Map<HTMLCanvasElement, { cancel(): void }>();
+	// Same for text layers: one per container.
+	const textLayers = new Map<HTMLElement, { cancel(): void }>();
+	const textItems = new Map<number, Promise<PdfTextItem[]>>();
 	const listeners = new Set<PdfPageChangeHandler>();
 	let loadGeneration = 0;
 	let pendingTask: PDFDocumentLoadingTask | null = null;
@@ -139,6 +170,11 @@ export function createPdfEngine(): PdfEngine {
 			task.cancel();
 		}
 		renderTasks.clear();
+		for (const layer of textLayers.values()) {
+			layer.cancel();
+		}
+		textLayers.clear();
+		textItems.clear();
 		const tasks = [loadingTask, pendingTask];
 		loadingTask = null;
 		pendingTask = null;
@@ -158,6 +194,16 @@ export function createPdfEngine(): PdfEngine {
 			currentPage = page;
 			notify(page);
 		}
+	}
+
+	async function getPage(pageNumber: number, caller: string): Promise<PDFPageProxy> {
+		if (!doc) {
+			throw new Error(`PdfEngine.${caller}: no document loaded.`);
+		}
+		if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > pageCount) {
+			throw new RangeError(`PdfEngine.${caller}: page ${pageNumber} out of range (1..${pageCount}).`);
+		}
+		return doc.getPage(pageNumber);
 	}
 
 	return {
@@ -210,6 +256,65 @@ export function createPdfEngine(): PdfEngine {
 				const { width, height } = page.getViewport({ scale: 1 });
 				return { width, height };
 			});
+		},
+
+		getTextItems(pageNumber: number): Promise<PdfTextItem[]> {
+			const cached = textItems.get(pageNumber);
+			if (cached) return cached;
+			const loading = (async () => {
+				const [pdfjs, page] = await Promise.all([loadPdfjs(), getPage(pageNumber, 'getTextItems')]);
+				const viewport = page.getViewport({ scale: 1 });
+				const content = await page.getTextContent();
+				const items: PdfTextItem[] = [];
+				for (const entry of content.items) {
+					if (!('str' in entry)) continue;
+					const tx = pdfjs.Util.transform(viewport.transform, entry.transform);
+					items.push({
+						str: entry.str,
+						hasEOL: entry.hasEOL,
+						x: tx[4],
+						y: tx[5],
+						// Text-space width scaled into the viewport, along the baseline.
+						width: entry.width * Math.hypot(viewport.transform[0], viewport.transform[1]),
+						height: Math.hypot(tx[2], tx[3]),
+						angle: Math.atan2(tx[1], tx[0])
+					});
+				}
+				return items;
+			})();
+			textItems.set(pageNumber, loading);
+			// A failed read can be retried.
+			loading.catch(() => {
+				if (textItems.get(pageNumber) === loading) textItems.delete(pageNumber);
+			});
+			return loading;
+		},
+
+		async renderTextLayer(
+			pageNumber: number,
+			container: HTMLElement,
+			options: PdfRenderOptions = {}
+		): Promise<void> {
+			const [pdfjs, page] = await Promise.all([loadPdfjs(), getPage(pageNumber, 'renderTextLayer')]);
+			const viewport = page.getViewport({
+				scale: options.scale ?? 1,
+				rotation: (((page.rotate + (options.rotation ?? 0)) % 360) + 360) % 360
+			});
+			textLayers.get(container)?.cancel();
+			container.replaceChildren();
+			const layer = new pdfjs.TextLayer({
+				textContentSource: page.streamTextContent(),
+				container,
+				viewport
+			});
+			textLayers.set(container, layer);
+			try {
+				await layer.render();
+			} finally {
+				if (textLayers.get(container) === layer) {
+					textLayers.delete(container);
+				}
+			}
 		},
 
 		async renderPage(

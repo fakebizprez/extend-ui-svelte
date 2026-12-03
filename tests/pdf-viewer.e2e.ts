@@ -190,3 +190,65 @@ test('pdf viewer marks the most visible page as current, like upstream', async (
 	await expect(viewer.getByTestId('pdf-page-indicator')).toHaveText('Page 3 of 3');
 	await expect(viewer.getByRole('button', { name: 'Next page' })).toBeDisabled();
 });
+
+test('pdf viewer thumbnail sidebar renders page thumbnails and jumps to a page', async ({ page }) => {
+	const viewer = await openViewer(page);
+	const toggle = viewer.getByRole('button', { name: 'Pages sidebar' });
+	await toggle.click();
+	await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+
+	const options = viewer.getByRole('listbox', { name: 'Pages' }).getByRole('option');
+	await expect(options).toHaveCount(3);
+	// Each thumbnail draws its page into a canvas at the thumbnail width.
+	const canvas = options.first().locator('canvas');
+	await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => element.width)).toBeGreaterThan(40);
+
+	await options.nth(2).click();
+	await expect(viewer.getByTestId('pdf-page-indicator')).toContainText('Page 3 of 3');
+	await expect(options.nth(2)).toHaveAttribute('aria-current', 'page');
+});
+
+test('pdf viewer jumps to a typed page number', async ({ page }) => {
+	const viewer = await openViewer(page);
+	await viewer.getByRole('button', { name: 'Current page 1. Edit page number' }).click();
+	const input = viewer.getByRole('textbox', { name: 'Page number' });
+	await input.fill('2');
+	await input.press('Enter');
+	await expect(viewer.getByTestId('pdf-page-indicator')).toContainText('Page 2 of 3');
+});
+
+test('pdf viewer text layer lets users select page text', async ({ page }) => {
+	const viewer = await openViewer(page);
+	const span = viewer.getByTestId('pdf-text-layer').first().locator('span', { hasText: 'Page number: 1' });
+	await expect(span).toHaveCount(1);
+	await span.click({ clickCount: 3 });
+	expect(await page.evaluate(() => window.getSelection()?.toString() ?? '')).toContain('Page number: 1');
+});
+
+test('pdf viewer search highlights every match on the text and steps through them', async ({ page }) => {
+	const viewer = await openViewer(page);
+	await viewer.getByRole('button', { name: 'Search text' }).click();
+	await viewer.getByRole('searchbox', { name: 'Search text' }).fill('page number');
+	const status = viewer.getByTestId('pdf-search-status');
+	await expect(status).toHaveText('1 / 3');
+
+	// The active highlight covers the matching words in the text layer.
+	const firstPage = viewer.getByTestId('pdf-page').first();
+	const highlight = firstPage.locator('[data-testid="pdf-search-highlight"][data-active="true"]');
+	const words = firstPage.getByTestId('pdf-text-layer').locator('span', { hasText: 'Page number: 1' });
+	const [highlightBox, wordsBox] = await Promise.all([highlight.boundingBox(), words.boundingBox()]);
+	if (!highlightBox || !wordsBox) throw new Error('missing boxes');
+	expect(Math.abs(highlightBox.x - wordsBox.x)).toBeLessThan(4);
+	expect(Math.abs(highlightBox.y + highlightBox.height / 2 - (wordsBox.y + wordsBox.height / 2))).toBeLessThan(
+		wordsBox.height
+	);
+	expect(highlightBox.width).toBeLessThan(wordsBox.width);
+
+	await viewer.getByRole('button', { name: 'Next result' }).click();
+	await expect(status).toHaveText('2 / 3');
+	await expect(viewer.getByTestId('pdf-page-indicator')).toContainText('Page 2 of 3');
+
+	await viewer.getByRole('button', { name: 'Clear' }).click();
+	await expect(status).toHaveText('No search');
+	await expect(viewer.locator('[data-testid="pdf-search-highlight"]')).toHaveCount(0);
+});

@@ -1,11 +1,14 @@
 <!--
 	MIT License — Svelte 5 port of Extend UI pdf-viewer. Upstream: extend-hq/ui (MIT).
 	Internal single-page renderer: owns one canvas and re-renders it through
-	the shared PDF engine whenever the page, scale, or rotation changes.
+	the shared PDF engine whenever the page, scale, or rotation changes. Above
+	the canvas sit PDF.js's selectable text layer and the search highlights.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
 	import type { PdfEngine } from '../../engines/pdf/index.js';
+	import type { PdfTextRect } from './text-search.js';
 	import type { PdfViewerPageOverlayProps } from './types.js';
 	import { rotatedPageSize } from './zoom.js';
 
@@ -26,10 +29,36 @@
 		pageClass?: string;
 		/** Overlay snippet rendered on top of the page. */
 		overlay?: Snippet<[PdfViewerPageOverlayProps]>;
+		/** Render PDF.js's selectable text layer. */
+		textLayer?: boolean;
+		/** Search highlights in page space at scale 1; `active` marks the current result. */
+		highlights?: readonly { rects: readonly PdfTextRect[]; active: boolean }[];
 	}
 
-	let { engine, pageNumber, scale, rotation, width, height, pageClass, overlay }: Props =
-		$props();
+	let {
+		engine,
+		pageNumber,
+		scale,
+		rotation,
+		width,
+		height,
+		pageClass,
+		overlay,
+		textLayer = true,
+		highlights = []
+	}: Props = $props();
+
+	// Re-renders when the engine, page, scale or rotation changes. The text layer
+	// only adds selection, so a failure leaves the page as it is.
+	const renderTextLayer: Attachment<HTMLDivElement> = (target) => {
+		const eng = engine;
+		const page = pageNumber;
+		const options = { scale, rotation };
+		if (!eng) return;
+		Promise.resolve()
+			.then(() => eng.renderTextLayer(page, target, options))
+			.catch(() => {});
+	};
 
 	let canvas: HTMLCanvasElement | null = $state(null);
 	let renderError = $state('');
@@ -80,6 +109,32 @@
 		style={`width: ${width}px; height: ${height}px;`}
 		aria-label={`Page ${pageNumber}`}
 	></canvas>
+	{#if textLayer}
+		<div
+			{@attach renderTextLayer}
+			class="pdf-text-layer"
+			data-testid="pdf-text-layer"
+			style={`--total-scale-factor: ${scale};`}
+		></div>
+	{/if}
+	{#if highlights.length}
+		<div
+			class="pdf-page-highlights"
+			style={`width: ${unrotated.width}px; height: ${unrotated.height}px; transform: translate(-50%, -50%) rotate(${rotation}deg);`}
+		>
+			{#each highlights as highlight, matchIndex (matchIndex)}
+				{#each highlight.rects as rect, rectIndex (rectIndex)}
+					<div
+						class="pdf-search-highlight"
+						class:active={highlight.active}
+						data-testid="pdf-search-highlight"
+						data-active={String(highlight.active)}
+						style={`left: ${rect.left * scale}px; top: ${rect.top * scale}px; width: ${rect.width * scale}px; height: ${rect.height * scale}px;`}
+					></div>
+				{/each}
+			{/each}
+		</div>
+	{/if}
 	{#if renderError}
 		<div class="pdf-page-error" role="alert">{renderError}</div>
 	{/if}
@@ -116,6 +171,106 @@
 		font-size: 12px;
 		color: #b91c1c;
 		background: #ffffff;
+	}
+
+	/* PDF.js's .textLayer rules (pdfjs-dist/web/pdf_viewer.css), scoped to this layer. */
+	.pdf-text-layer {
+		--scale-round-x: 1px;
+		--scale-round-y: 1px;
+		--min-font-size: 1;
+		--text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+		--min-font-size-inv: calc(1 / var(--min-font-size));
+		position: absolute;
+		top: 0;
+		left: 0;
+		overflow: clip;
+		text-align: initial;
+		line-height: 1;
+		letter-spacing: normal;
+		word-spacing: normal;
+		text-size-adjust: none;
+		forced-color-adjust: none;
+		transform-origin: 0 0;
+		caret-color: CanvasText;
+		z-index: 0;
+	}
+
+	.pdf-text-layer:global([data-main-rotation='90']) {
+		transform: rotate(90deg) translateY(-100%);
+	}
+
+	.pdf-text-layer:global([data-main-rotation='180']) {
+		transform: rotate(180deg) translate(-100%, -100%);
+	}
+
+	.pdf-text-layer:global([data-main-rotation='270']) {
+		transform: rotate(270deg) translateX(-100%);
+	}
+
+	.pdf-text-layer :global(:is(span, br)) {
+		color: transparent;
+		position: absolute;
+		white-space: pre;
+		cursor: text;
+		transform-origin: 0% 0%;
+		user-select: text;
+	}
+
+	.pdf-text-layer :global(> :not(.markedContent)),
+	.pdf-text-layer :global(.markedContent span:not(.markedContent)) {
+		z-index: 1;
+		--font-height: 0;
+		font-size: calc(var(--text-scale-factor) * var(--font-height));
+		--scale-x: 1;
+		--rotate: 0deg;
+		transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+	}
+
+	.pdf-text-layer :global(.markedContent) {
+		display: contents;
+	}
+
+	.pdf-text-layer :global(span[role='img']) {
+		user-select: none;
+		cursor: default;
+	}
+
+	/* Upstream's TEXT_SELECTION_BACKGROUND. */
+	.pdf-text-layer :global(::selection) {
+		background: rgb(59 130 246 / 0.28);
+		color: transparent;
+	}
+
+	.pdf-text-layer :global(br::selection) {
+		background: transparent;
+	}
+
+	.pdf-text-layer :global(.endOfContent) {
+		display: block;
+		position: absolute;
+		inset: 100% 0 0;
+		z-index: 0;
+		cursor: default;
+		user-select: none;
+	}
+
+	.pdf-page-highlights {
+		position: absolute;
+		left: 50%;
+		top: 50%;
+		pointer-events: none;
+	}
+
+	.pdf-search-highlight {
+		position: absolute;
+		border-radius: 2px;
+		background: rgb(250 204 21 / 0.4);
+		mix-blend-mode: multiply;
+	}
+
+	.pdf-search-highlight.active {
+		background: rgb(249 115 22 / 0.55);
+		outline: 1px solid rgb(234 88 12);
 	}
 
 	.pdf-page-overlay {

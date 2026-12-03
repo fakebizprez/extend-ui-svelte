@@ -7,13 +7,24 @@ import PdfViewer from './PdfViewer.svelte';
 import * as barrel from './index.js';
 import PdfViewerOverlayHarness from './PdfViewerOverlayHarness.svelte';
 
+/** The page indicator splits "Page N of M" around the editable page-number button. */
+function pageIndicatorText(text: string) {
+	return (_content: string, element: Element | null) =>
+		element?.getAttribute('data-testid') === 'pdf-page-indicator' &&
+		element.textContent?.replace(/\s+/g, ' ').trim() === text;
+}
+
+
 type Size = { width: number; height: number };
 const mockState = vi.hoisted(() => ({
 	pageCount: 3,
 	// Page sizes reported by the engine; null leaves getPageSizes off the mock.
 	sizes: null as Size[] | null,
 	loads: [] as unknown[],
-	loadError: null as Error | null
+	loadError: null as Error | null,
+	// Text per page for search: one horizontal text item per string.
+	text: [] as string[][],
+	textLayers: [] as { page: number; scale: number; rotation: number }[]
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -31,6 +42,23 @@ vi.mock('../../engines/pdf/index.js', () => ({
 				return engine.pageCount;
 			},
 			renderPage: async () => ({ width: 612, height: 792 }),
+			getTextItems: async (page: number) =>
+				(mockState.text[page - 1] ?? []).map((str, line) => ({
+					str,
+					hasEOL: true,
+					x: 72,
+					y: 100 + line * 20,
+					width: str.length * 6,
+					height: 12,
+					angle: 0
+				})),
+			renderTextLayer: async (
+				page: number,
+				_container: HTMLElement,
+				options: { scale: number; rotation: number }
+			) => {
+				mockState.textLayers.push({ page, ...options });
+			},
 			...(mockState.sizes ? { getPageSizes: async () => mockState.sizes } : {}),
 			setCurrentPage: (page: number) => {
 				const clamped = Math.min(Math.max(Math.floor(page), 1), engine.pageCount);
@@ -61,6 +89,8 @@ beforeEach(() => {
 	mockState.sizes = null;
 	mockState.loads = [];
 	mockState.loadError = null;
+	mockState.text = [];
+	mockState.textLayers = [];
 });
 
 afterEach(() => {
@@ -98,6 +128,7 @@ function stubResizeObserver(): () => void {
 				callbacks.push(callback);
 			}
 			observe(): void {}
+			unobserve(): void {}
 			disconnect(): void {}
 		}
 	);
@@ -139,7 +170,7 @@ describe('PdfViewer', () => {
 		render(PdfViewer, { src: SRC, onDocumentLoadSuccess });
 
 		expect(await screen.findByRole('toolbar', { name: 'PDF viewer toolbar' })).toBeVisible();
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect(onDocumentLoadSuccess).toHaveBeenCalledTimes(1);
 		expect(onDocumentLoadSuccess).toHaveBeenCalledWith(3);
 	});
@@ -148,7 +179,7 @@ describe('PdfViewer', () => {
 		render(PdfViewer, { src: SRC });
 
 		// Zoom resets to defaultZoom when the document loads, so wait for it first.
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect(screen.getByTestId('pdf-zoom-label')).toHaveTextContent('100%');
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
@@ -163,7 +194,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		const { container } = render(PdfViewer, { src: SRC });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
 
 		expect(pageBox(container, 1)).toHaveAttribute('data-rotation', '90');
@@ -190,7 +221,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LANDSCAPE, LETTER];
 		const { container } = render(PdfViewer, { src: SRC, pageGap: 10 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		await vi.waitFor(() => expect(pageBox(container, 2).style.width).toBe('792px'));
 		expect(pageBox(container, 2).style.height).toBe('612px');
 		expect(pageBox(container, 1).style.height).toBe('792px');
@@ -201,7 +232,7 @@ describe('PdfViewer', () => {
 	it('falls back to pageWidth and pageHeight when sizes cannot be read', async () => {
 		const { container } = render(PdfViewer, { src: SRC, pageWidth: 500, pageHeight: 700 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect(pageBox(container, 1).style.width).toBe('500px');
 		expect(pageBox(container, 1).style.height).toBe('700px');
 	});
@@ -210,7 +241,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		const viewport = screen.getByTestId('pdf-viewport');
 		viewport.scrollTop = 792;
 		await fireEvent.scroll(viewport);
@@ -228,7 +259,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		const viewport = screen.getByTestId('pdf-viewport');
 		viewport.scrollTop = 900;
 		await fireEvent.scroll(viewport);
@@ -267,7 +298,7 @@ describe('PdfViewer', () => {
 		const resize = stubResizeObserver();
 		const { container } = render(PdfViewer, { src: SRC, defaultZoom: 'fit-width', pageGap: 24 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		// (800 - 2 * 24) / 612 = 1.228
 		await vi.waitFor(() => expect(screen.getByTestId('pdf-zoom-label')).toHaveTextContent('123%'));
 		expect(pageBox(container, 1).style.width).toBe(`${612 * 1.228}px`);
@@ -285,7 +316,7 @@ describe('PdfViewer', () => {
 		render(PdfViewer, { src: SRC });
 
 		const select = await screen.findByRole('combobox', { name: 'Zoom level' });
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect(screen.getByTestId('pdf-zoom-label')).toHaveTextContent('100%');
 
 		await fireEvent.change(select, { target: { value: 'fit-page' } });
@@ -303,7 +334,7 @@ describe('PdfViewer', () => {
 		const onActivePageChange = vi.fn();
 		render(PdfViewer, { src: SRC, onActivePageChange });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
 		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 2 of 3');
@@ -318,7 +349,7 @@ describe('PdfViewer', () => {
 		const onActivePageChange = vi.fn();
 		render(PdfViewer, { src: SRC, onActivePageChange, pageHeight: 800, pageGap: 0 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 
 		const viewport = screen.getByTestId('pdf-viewport');
 		viewport.scrollTop = 1600;
@@ -340,7 +371,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		const { container } = render(PdfViewerOverlayHarness, { src: SRC });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect((await screen.findAllByTestId('test-overlay'))[0]).toHaveTextContent('612x792 r0');
 		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
 
@@ -356,7 +387,7 @@ describe('PdfViewer', () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		const viewport = screen.getByTestId('pdf-viewport');
 		// 700..1300 shows 12% of page 1 and 64% of page 2.
 		viewport.scrollTop = 700;
@@ -373,7 +404,7 @@ describe('PdfViewer', () => {
 		];
 		render(PdfViewer, { src: SRC, pageGap: 0, height: 600 });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		await fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
 		const viewport = screen.getByTestId('pdf-viewport');
 		await fireEvent.scroll(viewport);
@@ -399,7 +430,7 @@ describe('PdfViewer', () => {
 			pageClassName: (pageNumber: number) => (pageNumber === 2 ? 'custom-page' : undefined)
 		});
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		const pageTwo = container.querySelector('[data-page-number="2"]');
 		expect(pageTwo?.classList.contains('custom-page')).toBe(true);
 	});
@@ -409,7 +440,7 @@ describe('PdfViewer', () => {
 		const saved = stubDownload({ blob: async () => blob });
 
 		render(PdfViewer, { src: SRC, fileName: 'invoice' });
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
 
@@ -428,7 +459,7 @@ describe('PdfViewer', () => {
 		const saved = stubDownload({ arrayBuffer: async () => buffer as ArrayBuffer });
 
 		render(PdfViewer, { src: SRC, fileName: 'invoice' });
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		await fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
@@ -454,7 +485,7 @@ describe('PdfViewer', () => {
 
 		expect(onPdfUpload).toHaveBeenCalledTimes(1);
 		expect(onPdfUpload).toHaveBeenCalledWith(file);
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 	});
 
 	it('lets a new src replace an uploaded file, like upstream', async () => {
@@ -464,7 +495,7 @@ describe('PdfViewer', () => {
 		});
 		Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), writable: true });
 		const { rerender } = render(PdfViewer, { src: SRC });
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 
 		const file = new File(['fake-pdf'], 'upload.pdf', { type: 'application/pdf' });
 		await fireEvent.change(screen.getByLabelText('Upload PDF'), { target: { files: [file] } });
@@ -477,7 +508,7 @@ describe('PdfViewer', () => {
 
 	it('resets zoom to defaultZoom when a new document loads, like upstream', async () => {
 		const { rerender } = render(PdfViewer, { src: SRC, defaultZoom: 1 });
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
 		expect(screen.getByTestId('pdf-zoom-label')).toHaveTextContent('125%');
 
@@ -490,7 +521,7 @@ describe('PdfViewer', () => {
 		mockState.pageCount = 100;
 		const { container } = render(PdfViewer, { src: SRC, height: 600, pageHeight: 800 });
 
-		expect(await screen.findByText('Page 1 of 100')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 100'))).toBeVisible();
 		const rendered = pages(container).length;
 		expect(rendered).toBeGreaterThan(0);
 		expect(rendered).toBeLessThan(20);
@@ -549,7 +580,7 @@ describe('PdfViewer', () => {
 	it('does not render its own dark-mode toggle', async () => {
 		render(PdfViewer, { src: SRC, isDark: false, onIsDarkChange: vi.fn() });
 
-		expect(await screen.findByText('Page 1 of 3')).toBeVisible();
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
 		expect(screen.queryByRole('switch', { name: 'Toggle dark mode' })).not.toBeInTheDocument();
 	});
 });
@@ -571,4 +602,153 @@ describe('pdf-viewer docs', () => {
 it('lets keyboard users focus the document scroll viewport', async () => {
 	render(PdfViewer, { src: SRC, isDark: false, onIsDarkChange: () => {} });
 	expect(await screen.findByTestId('pdf-viewport')).toHaveAttribute('tabindex', '0');
+});
+
+describe('PdfViewer thumbnails, page jump and search', () => {
+	// The thumbnail list measures itself with bind:clientHeight, which needs ResizeObserver.
+	beforeEach(() => {
+		stubResizeObserver();
+	});
+
+	it('opens the thumbnail sidebar and jumps to a page from a thumbnail', async () => {
+		const onActivePageChange = vi.fn();
+		render(PdfViewer, { src: SRC, onActivePageChange });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+
+		const toggle = screen.getByRole('button', { name: 'Pages sidebar' });
+		expect(toggle).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.queryByRole('listbox', { name: 'Pages' })).not.toBeInTheDocument();
+
+		await fireEvent.click(toggle);
+		expect(toggle).toHaveAttribute('aria-pressed', 'true');
+		const list = screen.getByRole('listbox', { name: 'Pages' });
+		const options = within(list).getAllByRole('option');
+		expect(options).toHaveLength(3);
+		expect(options[0]).toHaveAttribute('aria-current', 'page');
+		expect(options[0]).toHaveAttribute('aria-selected', 'true');
+
+		await fireEvent.click(options[2]);
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 3 of 3');
+		expect(onActivePageChange).toHaveBeenCalledWith(3);
+		const updated = within(list).getAllByRole('option');
+		expect(updated[2]).toHaveAttribute('aria-current', 'page');
+		expect(updated[2]).toHaveAttribute('aria-selected', 'true');
+		expect(updated[0]).toHaveAttribute('aria-selected', 'false');
+	});
+
+	it('moves through thumbnails from the keyboard', async () => {
+		render(PdfViewer, { src: SRC });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Pages sidebar' }));
+		const list = screen.getByRole('listbox', { name: 'Pages' });
+
+		await fireEvent.keyDown(list, { key: 'End' });
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 3 of 3');
+		await fireEvent.keyDown(list, { key: 'ArrowUp' });
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 2 of 3');
+		expect(list.getAttribute('aria-activedescendant')).toMatch(/-page-2$/);
+	});
+
+	it('rotates every selected page, like upstream', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const { container } = render(PdfViewer, { src: SRC, height: 4000 });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Pages sidebar' }));
+		const options = within(screen.getByRole('listbox', { name: 'Pages' })).getAllByRole('option');
+
+		// Page 1 is selected; Shift-click page 3 selects pages 1 to 3, Ctrl-click drops page 2.
+		await fireEvent.click(options[2], { shiftKey: true });
+		await fireEvent.click(within(screen.getByRole('listbox')).getAllByRole('option')[1], { ctrlKey: true });
+		const selected = within(screen.getByRole('listbox'))
+			.getAllByRole('option')
+			.map((option) => option.getAttribute('aria-selected'));
+		expect(selected).toEqual(['true', 'false', 'true']);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
+		expect(pageBox(container, 1)).toHaveAttribute('data-rotation', '90');
+		expect(pageBox(container, 2)).toHaveAttribute('data-rotation', '0');
+		expect(pageBox(container, 3)).toHaveAttribute('data-rotation', '90');
+	});
+
+	it('jumps to a typed page number, clamped to the document', async () => {
+		const onActivePageChange = vi.fn();
+		render(PdfViewer, { src: SRC, onActivePageChange });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Current page 1. Edit page number' }));
+		const input = screen.getByRole('textbox', { name: 'Page number' });
+		expect(input).toHaveFocus();
+
+		await fireEvent.input(input, { target: { value: '2' } });
+		expect(onActivePageChange).toHaveBeenLastCalledWith(2);
+		await fireEvent.input(input, { target: { value: '9' } });
+		expect(onActivePageChange).toHaveBeenLastCalledWith(3);
+		await fireEvent.input(input, { target: { value: 'x' } });
+		expect(onActivePageChange).toHaveBeenLastCalledWith(3);
+
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(screen.queryByRole('textbox', { name: 'Page number' })).not.toBeInTheDocument();
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 3 of 3');
+	});
+
+	it('searches every page, highlights results and steps through them', async () => {
+		mockState.text = [['Invoice total'], ['Nothing here'], ['Grand TOTAL', 'total due']];
+		const { container } = render(PdfViewer, { src: SRC, height: 4000 });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search text' }));
+		const input = screen.getByRole('searchbox', { name: 'Search text' });
+		expect(input).toHaveFocus();
+		await fireEvent.input(input, { target: { value: 'total' } });
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('Searching');
+
+		await vi.waitFor(() => expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('1 / 3'));
+		const highlights = container.querySelectorAll('[data-testid="pdf-search-highlight"]');
+		expect(highlights).toHaveLength(3);
+		expect(pageBox(container, 1).querySelector('[data-active="true"]')).not.toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next result' }));
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('2 / 3');
+		expect(screen.getByTestId('pdf-page-indicator')).toHaveTextContent('Page 3 of 3');
+		expect(pageBox(container, 3).querySelector('[data-active="true"]')).not.toBeNull();
+
+		await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('1 / 3');
+		await fireEvent.click(screen.getByRole('button', { name: 'Previous result' }));
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('3 / 3');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('No search');
+		expect(container.querySelectorAll('[data-testid="pdf-search-highlight"]')).toHaveLength(0);
+	});
+
+	it('reports no results and clears when the query is emptied', async () => {
+		mockState.text = [['Invoice']];
+		mockState.pageCount = 1;
+		render(PdfViewer, { src: SRC });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 1'))).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search text' }));
+		const input = screen.getByRole('searchbox', { name: 'Search text' });
+		await fireEvent.input(input, { target: { value: 'missing' } });
+		await vi.waitFor(() => expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('No results'));
+		expect(screen.getByRole('button', { name: 'Next result' })).toBeDisabled();
+
+		await fireEvent.input(input, { target: { value: '' } });
+		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('No search');
+	});
+
+	it('renders a selectable text layer for each visible page at the current zoom and rotation', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		const { container } = render(PdfViewer, { src: SRC, height: 4000 });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+
+		await vi.waitFor(() => expect(mockState.textLayers.map((layer) => layer.page)).toContain(3));
+		expect(container.querySelectorAll('[data-testid="pdf-text-layer"]')).toHaveLength(3);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Rotate clockwise' }));
+		await vi.waitFor(() =>
+			expect(mockState.textLayers).toContainEqual({ page: 1, scale: 1, rotation: 90 })
+		);
+	});
 });

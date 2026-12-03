@@ -115,15 +115,18 @@
 			"name": "pdf-viewer",
 			"type": "registry:component",
 			"title": "PDF Viewer",
-			"description": "Toolbar, zoom, rotate, page overlay, download, active page event. Svelte 5 port of Extend UI pdf-viewer.",
+			"description": "Toolbar, zoom, rotate, thumbnail sidebar, page jump, text search and selection, page overlay, download, active page event. Svelte 5 port of Extend UI pdf-viewer.",
 			"files": [
 				{ "path": "src/lib/components/pdf-viewer/PdfViewer.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-viewer/PdfPage.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-viewer/PdfThumbnails.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-viewer/index.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-viewer/text-search.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-viewer/thumbnails.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-viewer/types.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-viewer/zoom.ts", "type": "registry:lib" }
 			],
-			"registryDependencies": ["engines", "virtual-list"],
+			"registryDependencies": ["document-viewer-sidebar", "engines", "virtual-list"],
 			"dependencies": ["pdf-lib@^1.17.1"]
 		},
 		{

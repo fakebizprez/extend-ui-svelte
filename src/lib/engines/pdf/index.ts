@@ -5,5 +5,6 @@ export type {
 	PdfPageChangeHandler,
 	PdfPageSize,
 	PdfRenderOptions,
-	PdfSource
+	PdfSource,
+	PdfTextItem
 } from './pdf-engine.js';

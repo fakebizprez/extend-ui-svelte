@@ -6,6 +6,14 @@ import BoundingBoxCitations from './BoundingBoxCitations.svelte';
 import type { ReviewField } from './citations.js';
 import { REVIEW_FIELDS } from './review.js';
 
+/** The page indicator splits "Page N of M" around the editable page-number button. */
+function pageIndicatorText(text: string) {
+	return (_content: string, element: Element | null) =>
+		element?.getAttribute('data-testid') === 'pdf-page-indicator' &&
+		element.textContent?.replace(/\s+/g, ' ').trim() === text;
+}
+
+
 vi.mock('../../engines/pdf/index.js', () => ({
 	createPdfEngine: () => {
 		const listeners = new Set<(page: number) => void>();
@@ -61,7 +69,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('pairs the PDF viewer with the review panel using the upstream sample fields', async () => {
 		render(BoundingBoxCitations, { src: SRC });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		expect(screen.getByTestId('citations-viewer-pane')).toBeInTheDocument();
 		expect(screen.getByTestId('human-review-panel')).toBeInTheDocument();
 		for (const field of REVIEW_FIELDS) expect(card(field.key)).toBeInTheDocument();
@@ -70,7 +78,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('highlights the first field on its page by default', async () => {
 		const { container } = render(BoundingBoxCitations, { src: SRC });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(container.querySelector('[data-page-number="1"]')?.contains(box)).toBe(true);
 		expect(areaOf(box)).toEqual(['31%', '30%', '40%', '5.8%']);
@@ -83,7 +91,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			activeFieldKey: 'overdraft_protection_enabled'
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(container.querySelector('[data-page-number="2"]')?.contains(box)).toBe(true);
 		expect(card('overdraft_protection_enabled')).toHaveAttribute('data-active', 'true');
@@ -99,7 +107,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			onActiveFieldChange
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		await fireEvent.focusIn(card('overdraft_protection_enabled'));
 
 		expect(onFieldFocus).toHaveBeenCalledWith(
@@ -118,7 +126,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		const onFieldFocus = vi.fn();
 		const { container } = render(BoundingBoxCitations, { src: SRC, onFieldFocus });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = container.querySelector<HTMLElement>(
 			'[data-testid="citation-box"][data-field-key="overdraft_protection_enabled"]'
 		);
@@ -136,7 +144,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		const onLocationHover = vi.fn();
 		render(BoundingBoxCitations, { src: SRC, onLocationHover });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		await fireEvent.mouseEnter(card('ending_balance'));
 		expect(areaOf(await highlight())).toEqual(['13.5%', '66%', '73.5%', '7.5%']);
 		expect(onLocationHover).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1 }));
@@ -176,7 +184,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			}
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(box).toHaveAttribute('data-page', '3');
 		expect(areaOf(box)).toEqual(['10%', '10%', '20%', '20%']);
@@ -185,7 +193,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('accepts the upstream `file` prop and merges class with className', async () => {
 		render(BoundingBoxCitations, { file: SRC, class: 'one', className: 'two' });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const root = screen.getByTestId('bounding-box-citations');
 		expect(root).toHaveClass('one', 'two');
 	});
