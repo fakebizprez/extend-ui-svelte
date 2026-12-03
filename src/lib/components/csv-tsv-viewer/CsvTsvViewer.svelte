@@ -29,8 +29,8 @@
 	  it and Shift extends it; without one they scroll. Ctrl/Cmd+A selects
 	  all, Escape clears, and Ctrl/Cmd+C copies the range as tab-separated
 	  text and an HTML table. The active search match is selected, as
-	  upstream. Glide's multi-row selection with Ctrl and row checkboxes is
-	  not ported.
+	  upstream. Ctrl/Cmd+click on row numbers picks several rows (glide's
+	  multi-row selection) and copies them in order.
 -->
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
@@ -166,6 +166,8 @@
 	// stays; null for a single cell), as a spreadsheet selects.
 	let selectionFocus = $state<CellPosition | null>(null);
 	let selectionAnchor = $state<CellPosition | null>(null);
+	// Rows picked one by one with Ctrl/Cmd+click on row numbers (glide's multi-row selection).
+	let pickedRows = $state.raw<number[]>([]);
 	let dragSelecting = false;
 	const selectedRange = $derived(
 		selectionFocus ? normalizeRange(selectionAnchor ?? selectionFocus, selectionFocus) : null
@@ -388,25 +390,42 @@
 	});
 
 	function clearSelection(): void {
+		pickedRows = [];
 		selectionFocus = null;
 		selectionAnchor = null;
 	}
 
 	/** Moves the active cell; `extend` keeps the anchor so a range grows. */
 	function selectTo(position: CellPosition, extend: boolean): void {
+		pickedRows = [];
 		if (extend) selectionAnchor ??= selectionFocus ?? position;
 		else selectionAnchor = null;
 		selectionFocus = position;
 	}
 
 	function selectRows(row: number, extend: boolean): void {
+		pickedRows = [];
 		const lastCol = Math.max(0, parsed.headers.length - 1);
 		const from = extend && selectionAnchor ? selectionAnchor.row : row;
 		selectionAnchor = { row: from, col: 0 };
 		selectionFocus = { row, col: lastCol };
 	}
 
+	/** Adds a row to the picked rows, or takes it out; a whole-row selection becomes picked rows first. */
+	function toggleRow(row: number): void {
+		const range = selectedRange;
+		const lastCol = Math.max(0, parsed.headers.length - 1);
+		const start =
+			pickedRows.length > 0 || !range || range.start.col !== 0 || range.end.col !== lastCol
+				? pickedRows
+				: Array.from({ length: range.end.row - range.start.row + 1 }, (_, i) => range.start.row + i);
+		selectionAnchor = null;
+		selectionFocus = null;
+		pickedRows = start.includes(row) ? start.filter((r) => r !== row) : [...start, row].sort((a, b) => a - b);
+	}
+
 	function selectColumns(col: number, extend: boolean): void {
+		pickedRows = [];
 		const lastRow = Math.max(0, parsed.rows.length - 1);
 		const from = extend && selectionAnchor ? selectionAnchor.col : col;
 		selectionAnchor = { row: 0, col: from };
@@ -424,6 +443,8 @@
 		if (cell) {
 			selectTo({ row: Number(cell.dataset.row), col: Number(cell.dataset.col) }, event.shiftKey);
 			dragSelecting = true;
+		} else if (rowHeader && (event.ctrlKey || event.metaKey)) {
+			toggleRow(Number(rowHeader.dataset.rowHeader));
 		} else if (rowHeader) {
 			selectRows(Number(rowHeader.dataset.rowHeader), event.shiftKey);
 		} else if (columnHeader) {
@@ -473,17 +494,19 @@
 		const colCount = parsed.headers.length;
 		if (rowCount === 0 || colCount === 0) return;
 		if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+			pickedRows = [];
 			event.preventDefault();
 			selectionAnchor = { row: 0, col: 0 };
 			selectionFocus = { row: rowCount - 1, col: colCount - 1 };
 			return;
 		}
-		if (!selectionFocus) return;
+		if (!selectionFocus && pickedRows.length === 0) return;
 		if (event.key === 'Escape') {
 			event.preventDefault();
 			clearSelection();
 			return;
 		}
+		if (!selectionFocus) return;
 		const pageRows = Math.max(1, Math.floor((effectiveViewportHeight - headerPx) / rowPx));
 		const next = moveCell(event, selectionFocus, { rowCount, colCount, pageRows });
 		if (!next) return;
@@ -493,15 +516,18 @@
 	}
 
 	function handleCopy(event: ClipboardEvent): void {
+		if (!event.clipboardData) return;
 		const range = selectedRange;
-		if (!range || !event.clipboardData) return;
-		const table: string[][] = [];
-		for (let row = range.start.row; row <= range.end.row; row += 1) {
-			const line: string[] = [];
-			for (let col = range.start.col; col <= range.end.col; col += 1) {
-				line.push(parsed.rows[row]?.[col] ?? '');
+		const table: string[][] = pickedRows.map((row) => [...(parsed.rows[row] ?? [])]);
+		if (table.length === 0) {
+			if (!range) return;
+			for (let row = range.start.row; row <= range.end.row; row += 1) {
+				const line: string[] = [];
+				for (let col = range.start.col; col <= range.end.col; col += 1) {
+					line.push(parsed.rows[row]?.[col] ?? '');
+				}
+				table.push(line);
 			}
-			table.push(line);
 		}
 		event.preventDefault();
 		event.clipboardData.setData('text/plain', clipboardText(table));
@@ -894,7 +920,11 @@
 		</div>
 	{:else}
 		<p class="csv-sr-only" aria-live="polite" data-testid="csv-selection">
-			{selectedRange ? `${rangeAddress(selectedRange)} selected` : ''}
+			{pickedRows.length > 0
+				? `${pickedRows.length} ${pickedRows.length === 1 ? 'row' : 'rows'} selected`
+				: selectedRange
+					? `${rangeAddress(selectedRange)} selected`
+					: ''}
 		</p>
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (Keyboard users focus this viewport to scroll the table and move the selection; presses on its cells select.) -->
 		<div
@@ -972,7 +1002,9 @@
 								{@const rowIndex = startIndex + i}
 								{@const isActive =
 									activeResult !== null && activeResult.row === rowIndex && activeResult.col === j}
-								{@const isSelected = selectedRange !== null && rangeContains(selectedRange, rowIndex, j)}
+								{@const isSelected =
+									pickedRows.includes(rowIndex) ||
+									(selectedRange !== null && rangeContains(selectedRange, rowIndex, j))}
 								{@const isFocus = selectionFocus?.row === rowIndex && selectionFocus?.col === j}
 								<td
 									class:active-match={isActive}

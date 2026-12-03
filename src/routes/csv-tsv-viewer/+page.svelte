@@ -104,8 +104,8 @@ A-9004\tJumper wires\t340\tAustin`;
 		a cell selected, the arrows, Ctrl/Cmd+arrows, Home/End and PageUp/PageDown on the focused
 		table move it and Shift extends it; without one they scroll. Ctrl/Cmd+A selects all, Escape
 		clears, and Ctrl/Cmd+C copies the range as tab-separated text and an HTML table. The active
-		search match is selected, as upstream. Glide's multi-row selection with Ctrl and row
-		checkboxes is not ported.
+		search match is selected, as upstream. Ctrl/Cmd+click on row numbers picks several rows, as
+		glide's multi-row selection does, and copies them in order.
 	</li>
 </ul>
 
