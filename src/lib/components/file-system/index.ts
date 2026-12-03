@@ -19,5 +19,11 @@ export type {
 	FileSystemFileItem,
 	FileSystemFolderItem,
 	FileSystemItem,
+	FileSystemLoadChildrenArgs,
+	FileSystemLoadChildrenResult,
+	FileSystemView,
 	FolderEntry
 } from './types.js';
+export type { FileSystemFilterType } from './filters.js';
+export type { FileSystemSortKey } from './sort.js';
+export type { FileSystemGetFileUrl, FileSystemViewerKind } from './viewer.js';

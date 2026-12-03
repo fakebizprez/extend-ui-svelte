@@ -1,39 +1,109 @@
 <!--
 	MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-	FileSystem: file/folder tree browser with expand/collapse, selection,
-	keyboard navigation, and inline rename.
-	Ported from apps/v4/components/extend/file-system.tsx (FileSystem).
+	FileSystem: a Finder-style browser for a flat file manifest (S3/R2
+	listings). Icons, list, columns, and gallery views; back/forward
+	navigation; search; sort; filters (file type, date modified, date
+	created); lazy folders (loadChildren); page thumbnails with a pager; and
+	a built-in viewer. Ported from apps/v4/components/extend/file-system.tsx
+	(FileSystem).
+
+	Props match upstream: items, className, title, defaultView, view,
+	onViewChange, defaultPath, onSelectionChange, onFileOpen, getFileUrl,
+	loadChildren, renderFilePreview, loadPreviewImageUrl.
 
 	Deliberate changes vs the React version:
-	- One tree view instead of the icons/list/columns/gallery views, so
-	  defaultView/view/onViewChange, toolbar navigation (back/forward, search,
-	  sort, filters), thumbnails and the preview pager (previewImageUrl(s),
-	  loadPreviewImageUrl, renderFilePreview), lazy loadChildren, and the
-	  built-in viewer dialog are not ported. onFileOpen is called on file
-	  double-click or Enter (with the url from `url` or getFileUrl); without it
-	  nothing opens. Double-click or Enter on a folder expands it in place
-	  instead of navigating into it. `class` is accepted alongside the
-	  upstream `className`.
-	- Dark mode is parent-controlled (isDark). Like upstream there is no theme
-	  switch, so onIsDarkChange is accepted and never called.
-	- defaultPath expands the tree down to that folder instead of opening a
-	  view inside it (the tree has no inside-a-folder view).
-	- Types for unported features (FileSystemView, FileSystemLoadChildrenArgs,
-	  FileSystemLoadChildrenResult, FileSystemViewerKind, FileSystemSortKey,
-	  FileSystemFilterType) are not exported.
-	- Port additions: bind:selectedPath, onRename, renamable (inline F2 rename).
+	- renderFilePreview is a Svelte snippet taking the file instead of a
+	  function returning React nodes. `class` is accepted alongside className.
+	- The list view renders the port's own windowed tree (folders first per
+	  level, like @pierre/trees) instead of @pierre/trees; clicking a folder
+	  row selects it and toggles it.
+	- The built-in viewer uses the port's PdfViewer, DocxViewer, PptxViewer,
+	  XlsxViewer, and (port addition) CsvTsvViewer, loaded with dynamic
+	  import(). Text and code files also open in the viewer as plain text
+	  (port addition); upstream opens them in a new tab. The viewer dialog
+	  and the gallery stage mount one viewer at a time: upstream's keep-alive
+	  pool of four stages is not ported, so revisiting a file reloads it.
+	  The port's XlsxViewer has no toolbarActions slot, so the XLSX, CSV, and
+	  text dialogs show a title bar with the name and close button, and the
+	  XLSX viewer's own toolbar (row count, theme switch) is hidden there.
+	- The columns view renders the trailing column at once (no deferral).
+	- The header layout follows the root's measured width at upstream's
+	  breakpoints instead of container queries, so the viewer dialog (fixed
+	  position) is not clipped by a container.
+	- Dark mode is parent-controlled (isDark). The viewers follow isDark and
+	  report their own theme toggles through onIsDarkChange; the file system
+	  itself renders no theme switch.
+	- File-type icons are the port's own small set instead of the
+	  @pierre/trees sprite sheet; the folder glyph matches upstream.
+	- Port additions: bind:selectedPath, onRename, renamable (inline F2
+	  rename in every view), and Home/End in the icon grid.
 -->
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { resolveIsDark } from '../../dark-mode.js';
+	import FileSystemColumnsView from './FileSystemColumnsView.svelte';
+	import FileSystemDateRangeDialog from './FileSystemDateRangeDialog.svelte';
+	import FileSystemFilterMenu from './FileSystemFilterMenu.svelte';
+	import FileSystemFilterPill from './FileSystemFilterPill.svelte';
+	import FileSystemGalleryView from './FileSystemGalleryView.svelte';
+	import FileSystemIconsView from './FileSystemIconsView.svelte';
+	import FileSystemListView from './FileSystemListView.svelte';
+	import FileSystemModal from './FileSystemModal.svelte';
+	import FileSystemSearchField from './FileSystemSearchField.svelte';
+	import FileSystemSelect from './FileSystemSelect.svelte';
+	import FileSystemViewer from './FileSystemViewer.svelte';
+	import { elementForPath, observeSize } from './dom.js';
 	import {
-		ancestorFolderPaths,
-		buildFileSystemIndex,
-		flattenVisibleEntries,
-		pathParent
-	} from './tree.js';
-	import type { FileSystemEntry, FileSystemFileItem, FileSystemItem } from './types.js';
+		applyCustomDateRange,
+		createFileFilter,
+		fileTypeOptions as buildFileTypeOptions,
+		isCustomDateRangeValue,
+		removeFilter,
+		setDatePresetFilter,
+		setFilterDatePreset,
+		setFilterOperator,
+		toggleFileTypeFilter,
+		type FileSystemDateFilterType,
+		type FileSystemFilter,
+		type FileSystemFilterOperator
+	} from './filters.js';
+	import { fileIconColorVariables } from './icons.js';
+	import {
+		createHistory,
+		goBackHistory,
+		goForwardHistory,
+		headerLayoutForWidth,
+		IPAD_MIN_WIDTH,
+		navigateHistory
+	} from './navigation.js';
+	import { computeVisiblePaths, filterIndex, normalizeSearchQuery } from './search.js';
+	import {
+		applySortKey,
+		DEFAULT_SORT,
+		SORT_OPTIONS,
+		sortIndex,
+		toggleSortColumn,
+		type FileSystemSortKey,
+		type FileSystemSortState
+	} from './sort.js';
+	import { buildFileSystemIndex, normalizeFolderPath, pathName, renameEntries } from './tree.js';
+	import type {
+		FileEntry,
+		FileSystemEntry,
+		FileSystemFileItem,
+		FileSystemItem,
+		FileSystemLoadChildrenArgs,
+		FileSystemLoadChildrenResult,
+		FileSystemView
+	} from './types.js';
+	import {
+		resolveFileUrl,
+		viewerKindForFile,
+		type FileSystemGetFileUrl,
+		type FileSystemViewerKind
+	} from './viewer.js';
+	import type { FileSystemViewProps } from './view-props.js';
 
 	interface Props {
 		/** Flat manifest. Folders are optional; missing prefixes are inferred from file paths. */
@@ -43,21 +113,35 @@
 		class?: string;
 		/** Label for the root folder. */
 		title?: string;
+		/** Initial view when `view` is not controlled. Defaults to `"icons"`. */
+		defaultView?: FileSystemView;
+		/** Controlled view. */
+		view?: FileSystemView;
+		onViewChange?: (view: FileSystemView) => void;
 		/** Folder prefix to open initially, e.g. `"invoices/"`. */
 		defaultPath?: string;
-		/** Path of the selected entry. Two-way bindable. */
+		/** Path of the selected entry. Two-way bindable (port addition). */
 		selectedPath?: string | null;
 		onSelectionChange?: (item: FileSystemItem | null) => void;
-		/** Called when a file is double-clicked, with its `url` or the getFileUrl result. */
+		/**
+		 * Called when a file is opened (double-click or Enter) with its `url` or
+		 * the getFileUrl result. Replaces the built-in viewer when given.
+		 */
 		onFileOpen?: (file: FileSystemFileItem, url: string | null) => void;
 		/** Resolve a URL (e.g. presigned) for a file without one. */
-		getFileUrl?: (file: FileSystemFileItem) => string | Promise<string>;
-		/** Called when an inline rename commits. The tree applies the new name locally. */
+		getFileUrl?: FileSystemGetFileUrl;
+		/** Load a lazy folder's children (`hasChildren: true`), page by page. */
+		loadChildren?: (args: FileSystemLoadChildrenArgs) => Promise<FileSystemLoadChildrenResult>;
+		/** Custom thumbnail for files without preview images. */
+		renderFilePreview?: Snippet<[FileSystemFileItem]>;
+		/** Load a page thumbnail past the eager `previewImageUrls` (pager). */
+		loadPreviewImageUrl?: (file: FileSystemFileItem, pageIndex: number) => Promise<string | null>;
+		/** Called when an inline rename commits; the name applies locally (port addition). */
 		onRename?: (item: FileSystemItem, name: string) => void;
-		/** Whether inline rename (F2) is available. Defaults to `true`. */
+		/** Whether inline rename (F2) is available. Defaults to `true` (port addition). */
 		renamable?: boolean;
 		isDark?: boolean;
-		/** Accepted for contract parity; the tree renders no theme switch, so it is never called. */
+		/** Called when a viewer's own theme toggle changes the theme. */
 		onIsDarkChange?: (isDark: boolean) => void;
 	}
 
@@ -66,442 +150,833 @@
 		className = '',
 		class: classProp = '',
 		title = 'Files',
+		defaultView = 'icons',
+		view,
+		onViewChange,
 		defaultPath = '',
 		selectedPath = $bindable(null),
 		onSelectionChange,
 		onFileOpen,
 		getFileUrl,
+		loadChildren,
+		renderFilePreview,
+		loadPreviewImageUrl,
 		onRename,
 		renamable = true,
-		isDark = false
+		isDark = false,
+		onIsDarkChange
 	}: Props = $props();
 
-	// svelte-ignore state_referenced_locally: `defaultPath` intentionally seeds the initial expansion only.
-	const expanded = new SvelteSet(ancestorFolderPaths(defaultPath));
-	const renames = new SvelteMap<string, string>();
-	let focusPath = $state<string | null>(null);
-	let renamingPath = $state<string | null>(null);
-	let draftName = $state('');
-	let treeElement = $state<HTMLDivElement | null>(null);
+	const VIEW_OPTIONS: { value: FileSystemView; label: string }[] = [
+		{ value: 'icons', label: 'Grid' },
+		{ value: 'list', label: 'List' },
+		{ value: 'columns', label: 'Columns' },
+		{ value: 'gallery', label: 'Gallery' }
+	];
 
-	const dark = $derived(resolveIsDark(isDark));
-	const index = $derived(buildFileSystemIndex(items));
-	const rows = $derived(
-		flattenVisibleEntries(index, expanded).map((row) => {
-			const override = renames.get(row.entry.path);
-			if (!override) return row;
-			return { ...row, entry: { ...row.entry, name: override } };
-		})
+	// `defaultView` seeds the uncontrolled view once.
+	// svelte-ignore state_referenced_locally
+	let internalView = $state<FileSystemView>(defaultView);
+	const currentView = $derived(view ?? internalView);
+
+	let loadedItems = $state.raw<FileSystemItem[]>([]);
+	const renames = new SvelteMap<string, string>();
+	const index = $derived(
+		renameEntries(
+			buildFileSystemIndex(loadedItems.length ? [...items, ...loadedItems] : items),
+			renames
+		)
 	);
-	// Roving tabindex: the focused row, or its nearest visible ancestor once a
-	// folder above it collapses, so the tree always keeps one Tab stop.
-	const tabbedPath = $derived.by(() => {
-		const visible = new Set(rows.map((row) => row.entry.path));
-		let path = focusPath;
-		while (path && !visible.has(path)) path = pathParent(path) || null;
-		return path ?? rows[0]?.entry.path ?? null;
+
+	// `defaultPath` seeds the history once.
+	// svelte-ignore state_referenced_locally
+	let history = $state.raw(createHistory(normalizeFolderPath(defaultPath)));
+	const currentPath = $derived(history.stack[history.index] ?? '');
+	const canGoBack = $derived(history.index > 0);
+	const canGoForward = $derived(history.index < history.stack.length - 1);
+
+	const selectedEntry = $derived(
+		selectedPath === null
+			? null
+			: (index.files.get(selectedPath) ?? index.folders.get(selectedPath) ?? null)
+	);
+
+	let searchInput = $state('');
+	let searchExpanded = $state(false);
+	let searchField = $state<ReturnType<typeof FileSystemSearchField> | null>(null);
+	const searchQuery = $derived(normalizeSearchQuery(searchInput));
+	const isSearching = $derived(searchQuery.length > 0);
+
+	let sort = $state.raw<FileSystemSortState>(DEFAULT_SORT);
+	let filters = $state.raw<FileSystemFilter[]>([]);
+	let filterId = 0;
+	const hasActiveFilters = $derived(filters.length > 0);
+	const fileFilter = $derived(createFileFilter(filters, new Date()));
+	const visiblePaths = $derived(
+		computeVisiblePaths({ index, currentPath, query: searchQuery, fileFilter })
+	);
+	const viewIndex = $derived(sortIndex(filterIndex(index, visiblePaths), sort));
+	const currentEntries = $derived(viewIndex.children.get(currentPath) ?? []);
+	const fileTypeOptions = $derived(buildFileTypeOptions(index));
+	const revealKey = $derived(
+		isSearching || hasActiveFilters
+			? `${currentPath}\n${searchQuery}\n${JSON.stringify(filters)}`
+			: ''
+	);
+	const listExpanded = new SvelteSet<string>();
+
+	let renamingPath = $state<string | null>(null);
+	const pageUrlCache = new Map<string, string>();
+	const urlCache = new Map<string, string>();
+	let openedFile = $state.raw<{ file: FileEntry; kind: FileSystemViewerKind; url: string } | null>(
+		null
+	);
+	let dateRangeDialog = $state.raw<{
+		type: FileSystemDateFilterType;
+		initialRange?: { from: Date; to: Date };
+	} | null>(null);
+
+	let root = $state<HTMLDivElement | null>(null);
+	let width = $state(0);
+	const headerLayout = $derived(headerLayoutForWidth(width));
+	const isBelowIpadWidth = $derived(width > 0 && width < IPAD_MIN_WIDTH);
+	const dark = $derived(resolveIsDark(isDark));
+	const currentFolderName = $derived(currentPath === '' ? title : pathName(currentPath) || title);
+
+	// Lazy folders: children load on navigation, expansion, or selection.
+	const requestedFolders = new Set<string>();
+	const loading = new SvelteSet<string>();
+	const isLoadingCurrentFolder = $derived(loading.has(currentPath));
+
+	function ensureChildren(folderPath: string): void {
+		if (!loadChildren) return;
+		const folder = index.folders.get(folderPath);
+		if (!folder?.hasChildren) return;
+		if (index.children.get(folderPath)?.length) return;
+		if (requestedFolders.has(folderPath)) return;
+		requestedFolders.add(folderPath);
+		loading.add(folderPath);
+		const load = loadChildren;
+		void (async () => {
+			try {
+				let cursor: string | null = null;
+				do {
+					const result: FileSystemLoadChildrenResult = await load({ cursor, path: folderPath });
+					if (result.items.length) loadedItems = [...loadedItems, ...result.items];
+					cursor = result.nextCursor ?? null;
+				} while (cursor);
+			} catch {
+				requestedFolders.delete(folderPath);
+			} finally {
+				loading.delete(folderPath);
+			}
+		})();
+	}
+
+	// The open folder's children load whenever it changes (async I/O).
+	$effect(() => {
+		const path = currentPath;
+		untrack(() => ensureChildren(path));
 	});
 
-	function rowElements(): HTMLElement[] {
-		if (!treeElement) return [];
-		return Array.from(treeElement.querySelectorAll<HTMLElement>('[role="treeitem"]'));
-	}
-
-	function focusRow(path: string): void {
-		focusPath = path;
-		rowElements().find((row) => row.dataset.path === path)?.focus();
-	}
-
-	// Like upstream's views, keyboard moves select the entry they reach.
-	function moveTo(entry: FileSystemEntry): void {
-		focusRow(entry.path);
-		select(entry);
+	function setView(next: FileSystemView): void {
+		internalView = next;
+		onViewChange?.(next);
 	}
 
 	// Like upstream: re-selecting the same entry is a no-op.
-	function select(entry: FileSystemEntry): void {
-		if (selectedPath === entry.path) return;
-		selectedPath = entry.path;
+	function select(entry: FileSystemEntry | null): void {
+		const path = entry?.path ?? null;
+		if (selectedPath === path) return;
+		selectedPath = path;
 		onSelectionChange?.(entry);
 	}
 
-	// Like upstream, removing the selected entry from items keeps the selection
-	// quietly (upstream reports null only when search or a filter hides it, and
-	// the tree has neither), so a parent-set path survives items still loading.
+	// Selecting a lazy folder (columns view, keyboard) prefetches its children.
+	function selectAndPrefetch(entry: FileSystemEntry | null): void {
+		select(entry);
+		if (entry?.kind === 'folder') ensureChildren(entry.path);
+	}
 
-	// Upstream's Finder-style type-ahead: letters and digits build a buffer
-	// that resets after 700ms idle; a single letter advances past the focused
-	// row, a longer buffer refines the match in place.
-	const TYPE_AHEAD_RESET_MS = 700;
-	let typeAheadBuffer = '';
-	let typeAheadTimer: ReturnType<typeof setTimeout> | undefined;
-	onDestroy(() => clearTimeout(typeAheadTimer));
+	// A query or filter change can hide the selected entry out from under the views.
+	function dropHiddenSelection(): void {
+		if (visiblePaths && selectedPath !== null && !visiblePaths.has(selectedPath)) select(null);
+	}
 
-	function typeAhead(event: KeyboardEvent, at: number): void {
-		if (event.key.length !== 1 || !/^[\p{L}\p{N}]$/u.test(event.key)) return;
-		if (event.altKey || event.ctrlKey || event.metaKey) return;
-		event.preventDefault();
-		clearTimeout(typeAheadTimer);
-		typeAheadTimer = setTimeout(() => (typeAheadBuffer = ''), TYPE_AHEAD_RESET_MS);
-		typeAheadBuffer += event.key.toLowerCase();
-		const start = at < 0 ? 0 : at + (typeAheadBuffer.length === 1 ? 1 : 0);
-		for (let step = 0; step < rows.length; step += 1) {
-			const row = rows[(start + step) % rows.length];
-			if (row.entry.name.toLowerCase().startsWith(typeAheadBuffer)) {
-				moveTo(row.entry);
-				return;
-			}
+	function setSearch(value: string): void {
+		searchInput = value;
+		dropHiddenSelection();
+	}
+
+	function setFilters(next: FileSystemFilter[]): void {
+		filters = next;
+		dropHiddenSelection();
+	}
+
+	function nextFilterId(): string {
+		filterId += 1;
+		return `filter-${filterId}`;
+	}
+
+	// Navigation unmounts the focused entry, dropping focus to <body> and the
+	// ⌘F shortcut with it; reclaim focus onto the root when that happens.
+	async function reclaimFocus(): Promise<void> {
+		await tick();
+		if (root && (document.activeElement === document.body || !document.activeElement)) {
+			root.focus({ preventScroll: true });
 		}
 	}
 
-	function toggle(entry: FileSystemEntry): void {
-		if (entry.kind !== 'folder') return;
-		if (expanded.has(entry.path)) expanded.delete(entry.path);
-		else expanded.add(entry.path);
+	function navigateTo(folderPath: string): void {
+		const path = normalizeFolderPath(folderPath);
+		history = navigateHistory(history, path);
+		// Navigation exits search, like Finder.
+		searchInput = '';
+		select(null);
+		ensureChildren(path);
+		void reclaimFocus();
 	}
 
-	async function openFile(entry: FileSystemEntry): Promise<void> {
-		if (entry.kind !== 'file' || !onFileOpen) return;
-		let url: string | null = entry.url ?? null;
-		if (!url && getFileUrl) {
-			try {
-				url = await getFileUrl(entry);
-			} catch {
-				url = null;
-			}
+	function goBack(): void {
+		history = goBackHistory(history);
+		searchInput = '';
+		select(null);
+	}
+
+	function goForward(): void {
+		history = goForwardHistory(history);
+		searchInput = '';
+		select(null);
+	}
+
+	async function openFile(file: FileEntry): Promise<void> {
+		const url = await resolveFileUrl(file, getFileUrl, urlCache);
+		if (onFileOpen) {
+			onFileOpen(file, url);
+			return;
 		}
-		onFileOpen(entry, url);
+		const kind = viewerKindForFile(file);
+		if (kind && url) {
+			openedFile = { file, kind, url };
+		} else if (url && typeof window !== 'undefined') {
+			window.open(url, '_blank', 'noopener,noreferrer');
+		}
+	}
+
+	function openEntry(entry: FileSystemEntry): void {
+		if (entry.kind === 'folder') navigateTo(entry.path);
+		else void openFile(entry);
 	}
 
 	function startRename(entry: FileSystemEntry): void {
-		if (!renamable) return;
-		renamingPath = entry.path;
-		draftName = entry.name;
+		if (renamable) renamingPath = entry.path;
 	}
 
-	async function finishRename(commit: boolean): Promise<void> {
-		const path = renamingPath;
-		if (path === null) return;
-		const row = rows.find((candidate) => candidate.entry.path === path);
+	async function finishRename(entry: FileSystemEntry, name: string | null): Promise<void> {
 		renamingPath = null;
-		if (commit && row) {
-			const next = draftName.trim();
-			if (next && next !== row.entry.name) {
-				renames.set(path, next);
-				onRename?.(row.entry, next);
-			}
+		const next = name?.trim();
+		if (next && next !== entry.name) {
+			renames.set(entry.path, next);
+			onRename?.(entry, next);
 		}
 		await tick();
-		focusRow(path);
+		if (root && !root.contains(document.activeElement)) elementForPath(root, entry.path)?.focus();
 	}
 
-	function selectInput(node: HTMLInputElement): void {
-		node.focus();
-		node.select();
+	function openDateRangeDialog(type: FileSystemDateFilterType): void {
+		const existing = filters.find((filter) => filter.type === type);
+		dateRangeDialog = {
+			type,
+			initialRange:
+				existing && isCustomDateRangeValue(existing.value)
+					? { from: new Date(existing.value[0]), to: new Date(existing.value[1]) }
+					: undefined
+		};
 	}
 
-	function onRenameKeyDown(event: KeyboardEvent): void {
-		event.stopPropagation();
-		if (event.key === 'Enter') {
+	function onRootKeyDown(event: KeyboardEvent): void {
+		// ⌘F focuses the toolbar search while focus is inside the component.
+		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
 			event.preventDefault();
-			void finishRename(true);
-		} else if (event.key === 'Escape') {
-			event.preventDefault();
-			void finishRename(false);
+			void searchField?.focus();
 		}
 	}
 
-	function onRowKeyDown(event: KeyboardEvent, entry: FileSystemEntry): void {
-		const at = rows.findIndex((row) => row.entry.path === entry.path);
-		switch (event.key) {
-			case 'ArrowDown': {
-				event.preventDefault();
-				const next = rows[at + 1];
-				if (next) moveTo(next.entry);
-				break;
-			}
-			case 'ArrowUp': {
-				event.preventDefault();
-				const previous = rows[at - 1];
-				if (previous) moveTo(previous.entry);
-				break;
-			}
-			case 'Home': {
-				event.preventDefault();
-				const first = rows[0];
-				if (first) moveTo(first.entry);
-				break;
-			}
-			case 'End': {
-				event.preventDefault();
-				const last = rows[rows.length - 1];
-				if (last) moveTo(last.entry);
-				break;
-			}
-			case 'ArrowRight': {
-				if (entry.kind !== 'folder') break;
-				event.preventDefault();
-				if (!expanded.has(entry.path)) {
-					expanded.add(entry.path);
-				} else {
-					const child = index.children.get(entry.path)?.[0];
-					if (child) moveTo(child);
-				}
-				break;
-			}
-			case 'ArrowLeft': {
-				event.preventDefault();
-				if (entry.kind === 'folder' && expanded.has(entry.path)) {
-					expanded.delete(entry.path);
-				} else {
-					const parent = index.folders.get(entry.parentPath);
-					if (parent) moveTo(parent);
-				}
-				break;
-			}
-			// Like upstream, Enter opens: files go to onFileOpen, folders toggle
-			// (the tree's double-click action).
-			case 'Enter': {
-				event.preventDefault();
-				select(entry);
-				if (entry.kind === 'folder') toggle(entry);
-				else void openFile(entry);
-				break;
-			}
-			case 'F2': {
-				event.preventDefault();
-				startRename(entry);
-				break;
-			}
-			default:
-				typeAhead(event, at);
-		}
+	function onTabKeyDown(event: KeyboardEvent, at: number): void {
+		const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+		let next = -1;
+		if (step) next = (at + step + VIEW_OPTIONS.length) % VIEW_OPTIONS.length;
+		else if (event.key === 'Home') next = 0;
+		else if (event.key === 'End') next = VIEW_OPTIONS.length - 1;
+		if (next === -1) return;
+		event.preventDefault();
+		setView(VIEW_OPTIONS[next].value);
+		const tabs = (event.currentTarget as HTMLElement).parentElement?.querySelectorAll<HTMLElement>(
+			'[role="tab"]'
+		);
+		tabs?.[next]?.focus();
 	}
+
+	const viewProps: FileSystemViewProps = $derived({
+		currentPath,
+		entries: currentEntries,
+		index: viewIndex,
+		selectedPath,
+		selectedEntry,
+		onSelect: selectAndPrefetch,
+		onOpen: openEntry,
+		renderFilePreview,
+		loadPreviewImageUrl,
+		pageUrlCache,
+		loadingFolders: loading,
+		renamingPath,
+		onRenameStart: startRename,
+		onRenameCommit: (entry, name) => void finishRename(entry, name),
+		onRenameCancel: () => {
+			const entry = renamingPath ? (index.files.get(renamingPath) ?? index.folders.get(renamingPath)) : null;
+			if (entry) void finishRename(entry, null);
+			else renamingPath = null;
+		}
+	});
 </script>
 
+{#snippet viewIcon(value: FileSystemView)}
+	<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+		{#if value === 'icons'}
+			<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
+		{:else if value === 'list'}
+			<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+		{:else if value === 'columns'}
+			<path d="M4 4h16v16H4zM9.5 4v16M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
+		{:else}
+			<path d="M4 4h16v11H4zM4 19h3M10.5 19h3M17 19h3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+		{/if}
+	</svg>
+{/snippet}
+
+{#snippet closePreview()}
+	<button
+		type="button"
+		aria-label="Close preview"
+		class="fs-icon-button fs-close-preview"
+		onclick={() => (openedFile = null)}
+	>
+		<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+			<path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+		</svg>
+	</button>
+{/snippet}
+
+<!-- The root only catches ⌘F from its focused descendants. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
+	bind:this={root}
+	tabindex="-1"
+	data-slot="file-system"
 	data-testid="file-system"
-	class={['file-system', classProp, className].filter(Boolean).join(' ')}
+	data-header-layout={headerLayout}
+	class={['file-system', classProp, className]}
 	class:dark
 	data-theme={dark ? 'dark' : 'light'}
+	style={fileIconColorVariables(dark ? 1 : 0)}
+	onkeydown={onRootKeyDown}
+	{@attach observeSize((size) => (width = size.width))}
 >
-	<div class="file-system-header">
-		<h2>{title}</h2>
-	</div>
-
-	{#if rows.length === 0}
-		<p class="file-system-empty">No files</p>
-	{:else}
-		<div bind:this={treeElement} role="tree" aria-label={title}>
-			{#each rows as row (row.entry.path)}
-				{@const entry = row.entry}
-				{@const isExpanded = entry.kind === 'folder' && expanded.has(entry.path)}
-				{@const isRenaming = renamingPath === entry.path}
-				<div
-					role="treeitem"
-					data-path={entry.path}
-					aria-selected={selectedPath === entry.path}
-					aria-expanded={entry.kind === 'folder' ? isExpanded : undefined}
-					aria-level={row.depth + 1}
-					tabindex={tabbedPath === entry.path ? 0 : -1}
-					class="file-system-row"
-					class:selected={selectedPath === entry.path}
-					style={`--fs-depth: ${row.depth}`}
-					onclick={() => select(entry)}
-					ondblclick={() => (entry.kind === 'folder' ? toggle(entry) : void openFile(entry))}
-					onfocus={() => {
-						focusPath = entry.path;
-					}}
-					onkeydown={(event) => onRowKeyDown(event, entry)}
-				>
-					{#if entry.kind === 'folder'}
-						<!-- Like upstream, the chevron is decoration: the row's aria-expanded
-							carries the state and ArrowRight, ArrowLeft, or Enter toggle it, so this
-							mouse target stays out of the accessibility tree. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-						<span
-							class="file-system-chevron"
-							class:open={isExpanded}
-							aria-hidden="true"
-							data-testid="file-system-toggle"
-							onclick={(event) => {
-								event.stopPropagation();
-								toggle(entry);
-							}}
-						>
-							<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-								<path
-									d="m9 18 6-6-6-6"
-									fill="none"
-									stroke="currentColor"
-									stroke-width="2"
-									stroke-linecap="round"
-									stroke-linejoin="round"
-								/>
-							</svg>
-						</span>
-						<svg
-							class="file-system-icon"
-							viewBox="0 0 24 24"
-							width="16"
-							height="16"
-							aria-hidden="true"
-						>
-							<path
-								d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="2"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							/>
-						</svg>
-					{:else}
-						<span class="file-system-spacer" aria-hidden="true"></span>
-						<svg
-							class="file-system-icon"
-							viewBox="0 0 24 24"
-							width="16"
-							height="16"
-							aria-hidden="true"
-						>
-							<path
-								d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="2"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							/>
-							<path
-								d="M14 2v4a2 2 0 0 0 2 2h4"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="2"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							/>
-						</svg>
-					{/if}
-					{#if isRenaming}
-						<input
-							type="text"
-							aria-label={`Rename ${entry.name}`}
-							value={draftName}
-							oninput={(event) => {
-								draftName = event.currentTarget.value;
-							}}
-							onkeydown={onRenameKeyDown}
-							onblur={() => {
-								if (renamingPath !== null) void finishRename(true);
-							}}
-							onclick={(event) => event.stopPropagation()}
-							ondblclick={(event) => event.stopPropagation()}
-							use:selectInput
-						/>
-					{:else}
-						<span class="file-system-name">{entry.name}</span>
-					{/if}
-				</div>
-			{/each}
+	<div class="fs-header">
+		<div class="fs-header-start">
+			<button
+				type="button"
+				aria-label="Back"
+				title="Back"
+				class="fs-icon-button"
+				disabled={!canGoBack}
+				onclick={goBack}
+			>
+				<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+					<path d="m15 18-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+				</svg>
+			</button>
+			<button
+				type="button"
+				aria-label="Forward"
+				title="Forward"
+				class="fs-icon-button"
+				disabled={!canGoForward}
+				onclick={goForward}
+			>
+				<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+					<path d="m9 18 6-6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+				</svg>
+			</button>
+			{#if headerLayout !== 'minimal'}
+				<span class="fs-folder-name">{currentFolderName}</span>
+			{/if}
 		</div>
+		{#if headerLayout !== 'full' || isBelowIpadWidth}
+			<FileSystemSelect
+				label="View"
+				value={currentView}
+				options={VIEW_OPTIONS}
+				onValueChange={setView}
+				align="start"
+			>
+				{#snippet triggerContent()}
+					{@render viewIcon(currentView)}
+				{/snippet}
+				{#snippet optionContent(option)}
+					{@render viewIcon(option.value)}
+					{option.label}
+				{/snippet}
+			</FileSystemSelect>
+		{:else}
+			<div role="tablist" aria-label="View" class="fs-tabs">
+				{#each VIEW_OPTIONS as option, at (option.value)}
+					<button
+						type="button"
+						role="tab"
+						aria-label={`${option.label} view`}
+						aria-selected={currentView === option.value}
+						tabindex={currentView === option.value ? 0 : -1}
+						title={option.label}
+						class="fs-tab"
+						class:active={currentView === option.value}
+						onclick={() => setView(option.value)}
+						onkeydown={(event) => onTabKeyDown(event, at)}
+					>
+						{@render viewIcon(option.value)}
+					</button>
+				{/each}
+			</div>
+		{/if}
+		<div class="fs-header-end">
+			<FileSystemSelect
+				label="Sort by"
+				value={sort.key}
+				options={SORT_OPTIONS.map((option) => ({ value: option.key, label: option.label }))}
+				onValueChange={(key: FileSystemSortKey) => (sort = applySortKey(sort, key))}
+				align="end"
+			>
+				{#snippet triggerContent()}
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+						<path d="M3 7h10M3 12h7M3 17h4M17 4v16m0 0-3-3m3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+					{#if headerLayout === 'full' && !isBelowIpadWidth}
+						{SORT_OPTIONS.find((option) => option.key === sort.key)?.triggerLabel}
+					{/if}
+				{/snippet}
+			</FileSystemSelect>
+			<FileSystemFilterMenu
+				{fileTypeOptions}
+				{filters}
+				onOpenCustomRange={openDateRangeDialog}
+				onSelectDatePreset={(type, preset) =>
+					setFilters(setDatePresetFilter(filters, type, preset, nextFilterId()))}
+				onToggleFileType={(mime, checked) =>
+					setFilters(toggleFileTypeFilter(filters, mime, checked, nextFilterId()))}
+			/>
+			<FileSystemSearchField
+				bind:this={searchField}
+				bind:expanded={searchExpanded}
+				layout={headerLayout}
+				value={searchInput}
+				onValueChange={setSearch}
+			/>
+		</div>
+	</div>
+	{#if hasActiveFilters}
+		<div class="fs-filter-bar">
+			{#each filters as filter (filter.id)}
+				<FileSystemFilterPill
+					{fileTypeOptions}
+					{filter}
+					onOpenCustomRange={filter.type === 'fileType'
+						? undefined
+						: () => openDateRangeDialog(filter.type as FileSystemDateFilterType)}
+					onOperatorChange={(operator: FileSystemFilterOperator) =>
+						setFilters(setFilterOperator(filters, filter.id, operator))}
+					onRemove={() => setFilters(removeFilter(filters, filter.id))}
+					onSelectDatePreset={(preset) => setFilters(setFilterDatePreset(filters, filter.id, preset))}
+					onToggleFileType={(mime, checked) =>
+						setFilters(toggleFileTypeFilter(filters, mime, checked, nextFilterId()))}
+				/>
+			{/each}
+			<button type="button" class="fs-clear-filters" onclick={() => setFilters([])}>Clear</button>
+		</div>
+	{/if}
+	<div class="fs-body">
+		{#if isLoadingCurrentFolder && currentEntries.length === 0}
+			<div class="fs-empty fs-loading">Loading…</div>
+		{:else if currentEntries.length === 0 && (currentView !== 'columns' || isSearching || hasActiveFilters)}
+			<div class="fs-empty">
+				{isSearching
+					? `No results for “${searchInput.trim()}”`
+					: hasActiveFilters
+						? 'No items match the active filters'
+						: 'This folder is empty'}
+			</div>
+		{:else if currentView === 'icons'}
+			<FileSystemIconsView {...viewProps} />
+		{:else if currentView === 'list'}
+			<FileSystemListView
+				{...viewProps}
+				label={currentFolderName}
+				{sort}
+				onSortColumnClick={(key) => (sort = toggleSortColumn(sort, key))}
+				{searchQuery}
+				{revealKey}
+				expanded={listExpanded}
+				onExpand={ensureChildren}
+			/>
+		{:else if currentView === 'columns'}
+			<FileSystemColumnsView {...viewProps} />
+		{:else}
+			<FileSystemGalleryView
+				{...viewProps}
+				{getFileUrl}
+				{urlCache}
+				isDark={dark}
+				{onIsDarkChange}
+			/>
+		{/if}
+	</div>
+	<div class="fs-status" aria-live="polite">
+		<span>
+			{currentEntries.length}
+			{isSearching
+				? currentEntries.length === 1
+					? 'result'
+					: 'results'
+				: currentEntries.length === 1
+					? 'item'
+					: 'items'}
+		</span>
+		{#if selectedEntry}
+			<span>· “{selectedEntry.name}” selected</span>
+		{/if}
+	</div>
+	{#if openedFile}
+		{@const opened = openedFile}
+		<FileSystemModal
+			label={opened.file.name}
+			onClose={() => (openedFile = null)}
+			class={`fs-viewer-dialog fs-viewer-dialog-${opened.kind}`}
+		>
+			{@const inToolbar = opened.kind === 'pdf' || opened.kind === 'docx' || opened.kind === 'pptx'}
+			{#if !inToolbar && opened.kind !== 'image'}
+				<!-- Viewers without a toolbarActions slot get a title bar for the close button. -->
+				<div class="fs-dialog-bar">
+					<span class="fs-dialog-title">{opened.file.name}</span>
+					{@render closePreview()}
+				</div>
+			{/if}
+			<FileSystemViewer
+				file={opened.file}
+				kind={opened.kind}
+				url={opened.url}
+				variant="dialog"
+				isDark={dark}
+				{onIsDarkChange}
+				toolbarActions={inToolbar ? closePreview : undefined}
+			/>
+			{#if opened.kind === 'image'}
+				<div class="fs-dialog-close">{@render closePreview()}</div>
+			{/if}
+		</FileSystemModal>
+	{/if}
+	{#if dateRangeDialog}
+		{@const dialog = dateRangeDialog}
+		<FileSystemDateRangeDialog
+			initialRange={dialog.initialRange}
+			onApply={(from, to) => {
+				setFilters(applyCustomDateRange(filters, dialog.type, from, to, nextFilterId()));
+				dateRangeDialog = null;
+			}}
+			onClose={() => (dateRangeDialog = null)}
+		/>
 	{/if}
 </div>
 
 <style>
 	.file-system {
-		border: 1px solid #d4d4d4;
-		border-radius: 0.5rem;
-		background: #ffffff;
-		color: #171717;
+		--fs-bg: #ffffff;
+		--fs-fg: #0a0a0a;
+		--fs-muted: #737373;
+		--fs-border: #e5e5e5;
+		--fs-input: #e5e5e5;
+		--fs-accent: #f5f5f5;
+		--fs-primary: #171717;
+		--fs-primary-fg: #fafafa;
+		--fs-ring: #a3a3a3;
+		--fs-popover: #ffffff;
+		--fs-chrome: #fafafa;
+		--fs-highlight: rgb(250 204 21 / 0.45);
+		box-sizing: border-box;
+		display: flex;
+		flex-direction: column;
+		height: 480px;
+		min-height: 0;
+		overflow: hidden;
+		border: 1px solid var(--fs-border);
+		border-radius: 0.75rem;
+		background: var(--fs-bg);
+		color: var(--fs-fg);
 		font-size: 0.875rem;
+		outline: none;
 	}
 
 	.file-system.dark {
-		border-color: #404040;
-		background: #171717;
-		color: #e5e5e5;
+		--fs-bg: #0a0a0a;
+		--fs-fg: #fafafa;
+		--fs-muted: #a3a3a3;
+		--fs-border: rgb(255 255 255 / 0.1);
+		--fs-input: rgb(255 255 255 / 0.15);
+		--fs-accent: #262626;
+		--fs-primary: #e5e5e5;
+		--fs-primary-fg: #171717;
+		--fs-ring: #737373;
+		--fs-popover: #171717;
+		--fs-chrome: #141414;
+		--fs-highlight: rgb(250 204 21 / 0.35);
 	}
 
-	.file-system-header {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: 0.5rem 0.75rem;
-		border-bottom: 1px solid #d4d4d4;
-	}
-
-	.dark .file-system-header {
-		border-bottom-color: #404040;
-	}
-
-	.file-system-header h2 {
-		margin: 0;
-		font-size: 0.875rem;
-		font-weight: 600;
-	}
-
-	.file-system-empty {
-		margin: 0;
-		padding: 1rem 0.75rem;
-		color: #737373;
-	}
-
-	.file-system-row {
-		display: flex;
-		align-items: center;
-		gap: 0.375rem;
-		padding: 0.25rem 0.75rem 0.25rem calc(var(--fs-depth, 0) * 1.25rem + 0.5rem);
-		cursor: default;
-		border-radius: 0.25rem;
-	}
-
-	.file-system-row.selected {
-		background: #e5e5e5;
-	}
-
-	.dark .file-system-row.selected {
-		background: #404040;
-	}
-
-	.file-system-row:focus-visible {
-		outline: 2px solid #2563eb;
-		outline-offset: -2px;
-	}
-
-	.file-system-chevron {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0.125rem;
-		border: none;
-		border-radius: 0.25rem;
-		background: transparent;
-		color: inherit;
-		cursor: pointer;
-	}
-
-	.file-system-chevron svg {
-		transform: rotate(0deg);
-		transition: transform 0.1s ease-in-out;
-	}
-
-	.file-system-chevron.open svg {
-		transform: rotate(90deg);
-	}
-
-	.file-system-spacer {
-		display: inline-block;
-		width: 22px;
-	}
-
-	.file-system-icon {
+	.fs-header {
+		position: relative;
+		z-index: 2;
+		display: grid;
 		flex: none;
+		grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+		align-items: center;
+		gap: 0.5rem;
+		height: 3rem;
+		padding: 0 0.5rem;
+		border-bottom: 1px solid var(--fs-border);
+		background: var(--fs-chrome);
 	}
 
-	.file-system-name {
+	.fs-header-start {
+		display: flex;
+		align-items: center;
+		gap: 0.125rem;
+		min-width: 0;
+	}
+
+	.fs-header-end {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 0.25rem;
+		min-width: 0;
+	}
+
+	.fs-folder-name {
+		margin-left: 0.375rem;
 		overflow: hidden;
+		font-weight: 600;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.fs-icon-button {
+		display: flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		padding: 0;
+		border: none;
+		border-radius: 0.375rem;
+		background: none;
+		color: var(--fs-muted);
+		cursor: pointer;
+		outline: none;
+		transition: background-color 0.1s, color 0.1s;
+	}
+
+	.fs-icon-button:hover {
+		background: var(--fs-accent);
+		color: var(--fs-fg);
+	}
+
+	.fs-icon-button:focus-visible {
+		box-shadow: 0 0 0 2px var(--fs-ring);
+	}
+
+	.fs-icon-button:disabled {
+		opacity: 0.4;
+		pointer-events: none;
+	}
+
+	.fs-tabs {
+		display: flex;
+		height: 2rem;
+		padding: 0.125rem;
+		box-sizing: border-box;
+		border-radius: 0.5rem;
+		background: color-mix(in oklab, var(--fs-accent) 80%, var(--fs-border));
+	}
+
+	.fs-tab {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		height: 1.75rem;
+		padding: 0 0.625rem;
+		border: none;
+		border-radius: 0.375rem;
+		background: none;
+		color: var(--fs-muted);
+		cursor: pointer;
+		outline: none;
+	}
+
+	.fs-tab.active {
+		background: var(--fs-bg);
+		color: var(--fs-fg);
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+	}
+
+	.fs-tab:focus-visible {
+		box-shadow: 0 0 0 2px var(--fs-ring);
+	}
+
+	.fs-filter-bar {
+		display: flex;
+		flex: none;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.375rem 0.5rem;
+		border-bottom: 1px solid var(--fs-border);
+		background: color-mix(in oklab, var(--fs-chrome) 50%, transparent);
+		font-size: 0.75rem;
+		color: var(--fs-muted);
+		position: relative;
+		z-index: 1;
+	}
+
+	.fs-clear-filters {
+		padding: 0.125rem 0.375rem;
+		border: none;
+		border-radius: 0.375rem;
+		background: none;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+		outline: none;
+	}
+
+	.fs-clear-filters:hover {
+		color: var(--fs-fg);
+	}
+
+	.fs-clear-filters:focus-visible {
+		box-shadow: 0 0 0 2px var(--fs-ring);
+	}
+
+	.fs-body {
+		position: relative;
+		flex: 1;
+		min-height: 0;
+	}
+
+	.fs-empty {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		height: 100%;
+		color: var(--fs-muted);
+	}
+
+	.fs-loading {
+		animation: fs-pulse 1.5s ease-in-out infinite;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.fs-loading {
+			animation: none;
+		}
+	}
+
+	@keyframes fs-pulse {
+		50% {
+			opacity: 0.5;
+		}
+	}
+
+	.fs-status {
+		display: flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		gap: 0.25rem;
+		height: 1.75rem;
+		padding: 0 0.75rem;
+		border-top: 1px solid var(--fs-border);
+		background: var(--fs-chrome);
+		font-size: 0.75rem;
+		color: var(--fs-muted);
+	}
+
+	.file-system :global(.fs-modal.fs-viewer-dialog) {
+		padding: 0;
+		overflow: hidden;
+	}
+
+	.file-system :global(.fs-viewer-dialog-pdf),
+	.file-system :global(.fs-viewer-dialog-docx) {
+		width: min(96vw, 68rem);
+		height: 88vh;
+	}
+
+	.file-system :global(.fs-viewer-dialog-pptx) {
+		width: min(96vw, 84rem);
+		height: 88vh;
+	}
+
+	.file-system :global(.fs-viewer-dialog-xlsx),
+	.file-system :global(.fs-viewer-dialog-csv) {
+		width: min(96vw, 100rem);
+		height: 85vh;
+	}
+
+	.file-system :global(.fs-viewer-dialog-text) {
+		width: min(96vw, 68rem);
+		height: 85vh;
+	}
+
+	.file-system :global(.fs-viewer-dialog-image) {
+		width: fit-content;
+		max-width: min(96vw, 64rem);
+		max-height: 88vh;
+	}
+
+	.fs-dialog-bar {
+		display: flex;
+		flex: none;
+		align-items: center;
+		gap: 0.5rem;
+		height: 2.75rem;
+		padding: 0 0.5rem 0 1rem;
+		border-bottom: 1px solid var(--fs-border);
+	}
+
+	.fs-dialog-title {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		font-size: 0.8125rem;
+		font-weight: 600;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.fs-dialog-close {
+		position: absolute;
+		top: 0.5rem;
+		right: 0.5rem;
+		z-index: 1;
+		border-radius: 0.375rem;
+		background: var(--fs-popover);
 	}
 </style>

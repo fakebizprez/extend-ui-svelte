@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
 	buildFileSystemIndex,
 	flattenVisibleEntries,
+	folderHasChildren,
 	normalizeFolderPath,
 	pathName,
-	pathParent
+	pathParent,
+	renameEntries
 } from './tree.js';
-import type { FileSystemItem } from './types.js';
+import type { FileSystemEntry, FileSystemItem } from './types.js';
 
 const ITEMS: FileSystemItem[] = [
 	{ kind: 'file', path: 'invoices/2026/jan.pdf', contentType: 'application/pdf' },
@@ -122,5 +124,83 @@ describe('flattenVisibleEntries', () => {
 			'readme.txt'
 		]);
 		expect(visible.map((row) => row.depth)).toEqual([0, 1, 0]);
+	});
+});
+
+describe('folder modified dates', () => {
+	it('folders without updatedAt inherit their newest descendant date, like upstream', () => {
+		const index = buildFileSystemIndex([
+			{ kind: 'file', path: 'a/b/old.txt', updatedAt: '2026-01-01T00:00:00Z' },
+			{ kind: 'file', path: 'a/b/new.txt', createdAt: '2026-03-01T00:00:00Z' },
+			{ kind: 'file', path: 'a/top.txt', updatedAt: '2026-02-01T00:00:00Z' },
+			{ kind: 'folder', path: 'c/', updatedAt: '2025-05-05T00:00:00Z' },
+			{ kind: 'file', path: 'c/later.txt', updatedAt: '2026-05-05T00:00:00Z' }
+		]);
+
+		expect(index.folders.get('a/b/')?.updatedAt).toBe('2026-03-01T00:00:00Z');
+		expect(index.folders.get('a/')?.updatedAt).toBe('2026-03-01T00:00:00Z');
+		// An explicit folder date wins.
+		expect(index.folders.get('c/')?.updatedAt).toBe('2025-05-05T00:00:00Z');
+	});
+});
+
+describe('flattenVisibleEntries options', () => {
+	it('starts at a root folder and orders each level with the given function', () => {
+		const index = buildFileSystemIndex([
+			{ kind: 'file', path: 'docs/a.txt' },
+			{ kind: 'file', path: 'docs/b.txt' },
+			{ kind: 'file', path: 'docs/sub/c.txt' }
+		]);
+		const reversed = (entries: readonly FileSystemEntry[]) => [...entries].reverse();
+		const rows = flattenVisibleEntries(index, new Set(['docs/sub/']), {
+			rootPath: 'docs/',
+			order: reversed
+		});
+
+		expect(rows.map((row) => [row.entry.path, row.depth])).toEqual([
+			['docs/b.txt', 0],
+			['docs/a.txt', 0],
+			['docs/sub/', 0],
+			['docs/sub/c.txt', 1]
+		]);
+	});
+
+	it('reports whether a folder has children, counting hasChildren for lazy folders', () => {
+		const index = buildFileSystemIndex([
+			{ kind: 'folder', path: 'lazy/', hasChildren: true },
+			{ kind: 'folder', path: 'empty/' },
+			{ kind: 'file', path: 'full/x.txt' }
+		]);
+		expect(folderHasChildren(index, index.folders.get('lazy/')!)).toBe(true);
+		expect(folderHasChildren(index, index.folders.get('empty/')!)).toBe(false);
+		expect(folderHasChildren(index, index.folders.get('full/')!)).toBe(true);
+	});
+});
+
+describe('renameEntries', () => {
+	it('returns the same index when nothing is renamed', () => {
+		const index = buildFileSystemIndex(ITEMS);
+		expect(renameEntries(index, new Map())).toBe(index);
+	});
+
+	it('overrides names in every lookup without touching paths', () => {
+		const index = buildFileSystemIndex(ITEMS);
+		const renamed = renameEntries(
+			index,
+			new Map([
+				['readme.txt', 'notes.txt'],
+				['invoices/2026/', 'Current']
+			])
+		);
+		expect(renamed.files.get('readme.txt')?.name).toBe('notes.txt');
+		expect(renamed.folders.get('invoices/2026/')?.name).toBe('Current');
+		expect(renamed.children.get('')?.find((entry) => entry.path === 'readme.txt')?.name).toBe(
+			'notes.txt'
+		);
+		expect(
+			renamed.children.get('invoices/')?.find((entry) => entry.path === 'invoices/2026/')?.name
+		).toBe('Current');
+		// The source index is left as built.
+		expect(index.files.get('readme.txt')?.name).toBe('readme.txt');
 	});
 });

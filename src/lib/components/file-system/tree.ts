@@ -118,22 +118,93 @@ export function buildFileSystemIndex(items: FileSystemItem[]): FileSystemIndex {
 	}
 
 	for (const list of children.values()) list.sort(compareEntries);
+	inheritFolderDates(folders, children);
 	return { children, files, folders };
+}
+
+/**
+ * Folders without an explicit modified date inherit their newest child's:
+ * object stores carry no folder metadata, yet the list view shows the column
+ * and the date sorts compare it. Deepest first, so dates propagate up.
+ */
+function inheritFolderDates(
+	folders: Map<string, FolderEntry>,
+	children: Map<string, FileSystemEntry[]>
+): void {
+	const deepestFirst = [...folders.values()].sort(
+		(left, right) => right.path.length - left.path.length
+	);
+	for (const folder of deepestFirst) {
+		if (folder.updatedAt) continue;
+		let newestTime = Number.NEGATIVE_INFINITY;
+		let newestValue: string | undefined;
+		for (const child of children.get(folder.path) ?? []) {
+			const value = child.updatedAt ?? child.createdAt;
+			const time = value ? Date.parse(value) : Number.NaN;
+			if (!Number.isNaN(time) && time > newestTime) {
+				newestTime = time;
+				newestValue = value;
+			}
+		}
+		if (newestValue) folder.updatedAt = newestValue;
+	}
+}
+
+/**
+ * The index with inline renames (port addition) applied: `renames` maps a
+ * path to its new display name. Paths stay put; the source index is left
+ * untouched, and an empty map returns it as is.
+ */
+export function renameEntries(
+	index: FileSystemIndex,
+	renames: ReadonlyMap<string, string>
+): FileSystemIndex {
+	if (renames.size === 0) return index;
+	const rename = <T extends FileSystemEntry>(entry: T): T => {
+		const name = renames.get(entry.path);
+		return name === undefined ? entry : { ...entry, name };
+	};
+	const files = new Map([...index.files].map(([path, file]) => [path, rename(file)]));
+	const folders = new Map([...index.folders].map(([path, folder]) => [path, rename(folder)]));
+	const children = new Map(
+		[...index.children].map(([path, entries]) => [
+			path,
+			entries.map((entry) =>
+				entry.kind === 'file' ? files.get(entry.path)! : folders.get(entry.path)!
+			)
+		])
+	);
+	return { children, files, folders };
+}
+
+/** Whether a folder has loaded children or announces lazy ones (`hasChildren`). */
+export function folderHasChildren(index: FileSystemIndex, folder: FolderEntry): boolean {
+	return (index.children.get(folder.path)?.length ?? 0) > 0 || folder.hasChildren === true;
+}
+
+export interface FlattenOptions {
+	/** Folder whose children form depth 0. Defaults to the root (`""`). */
+	rootPath?: string;
+	/** Orders each level's entries (e.g. the active sort, folders first). */
+	order?: (entries: readonly FileSystemEntry[]) => readonly FileSystemEntry[];
 }
 
 export function flattenVisibleEntries(
 	index: FileSystemIndex,
-	expanded: ReadonlySet<string>
+	expanded: ReadonlySet<string>,
+	options: FlattenOptions = {}
 ): VisibleRow[] {
+	const { rootPath = '', order } = options;
 	const rows: VisibleRow[] = [];
 	function visit(parentPath: string, depth: number): void {
-		for (const entry of index.children.get(parentPath) ?? []) {
+		const entries = index.children.get(parentPath) ?? [];
+		for (const entry of order ? order(entries) : entries) {
 			rows.push({ entry, depth });
 			if (entry.kind === 'folder' && expanded.has(entry.path)) {
 				visit(entry.path, depth + 1);
 			}
 		}
 	}
-	visit('', 0);
+	visit(rootPath, 0);
 	return rows;
 }

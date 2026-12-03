@@ -1,0 +1,191 @@
+// MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
+// The built-in viewer dialog: FileSystem opens files in the port's own
+// viewers (lazily imported), images as <img>, and text as plain text.
+// The heavy viewers are replaced by ViewerStubHarness so jsdom never loads
+// PDF.js, SheetJS, or docx-preview.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import FileSystem from './FileSystem.svelte';
+import type { FileSystemItem } from './types.js';
+
+vi.mock('../pdf-viewer/PdfViewer.svelte', async () => ({
+	default: (await import('./ViewerStubHarness.svelte')).default
+}));
+vi.mock('../docx-viewer/DocxViewer.svelte', async () => ({
+	default: (await import('./ViewerStubHarness.svelte')).default
+}));
+vi.mock('../xlsx-viewer/XlsxViewer.svelte', async () => ({
+	default: (await import('./ViewerStubHarness.svelte')).default
+}));
+vi.mock('../pptx-viewer/PptxViewer.svelte', async () => ({
+	default: (await import('./ViewerStubHarness.svelte')).default
+}));
+vi.mock('../csv-tsv-viewer/CsvTsvViewer.svelte', async () => ({
+	default: (await import('./ViewerStubHarness.svelte')).default
+}));
+
+const ITEMS: FileSystemItem[] = [
+	{ kind: 'file', path: 'report.pdf', url: '/files/report.pdf' },
+	{ kind: 'file', path: 'memo.docx', url: '/files/memo.docx' },
+	{ kind: 'file', path: 'budget.xlsx', url: '/files/budget.xlsx' },
+	{ kind: 'file', path: 'deck.pptx', url: '/files/deck.pptx' },
+	{ kind: 'file', path: 'photo.png', url: '/files/photo.png' },
+	{ kind: 'file', path: 'notes.txt', url: '/files/notes.txt' },
+	{ kind: 'file', path: 'rows.csv', url: '/files/rows.csv' },
+	{ kind: 'file', path: 'archive.zip', url: '/files/archive.zip' },
+	{ kind: 'file', path: 'signed.pdf' }
+];
+
+function tile(name: string): HTMLElement {
+	return within(screen.getByRole('listbox', { name: 'Files' })).getByRole('option', { name });
+}
+
+function mockFetch(body: string): void {
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async () => new Response(body, { status: 200 }))
+	);
+}
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
+
+describe('FileSystem built-in viewer', () => {
+	it('opens a PDF in PdfViewer inside a dialog with Close preview in its toolbar', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('report.pdf'));
+		const dialog = await screen.findByRole('dialog', { name: 'report.pdf' });
+		expect(dialog).toHaveAttribute('aria-modal', 'true');
+		const stub = await within(dialog).findByTestId('viewer-stub');
+		expect(stub).toHaveAttribute('data-src', '/files/report.pdf');
+		expect(stub).toHaveAttribute('data-toolbar', 'shown');
+		expect(stub).toHaveTextContent('report.pdf');
+
+		await fireEvent.click(within(stub).getByRole('button', { name: 'Close preview' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it.each([
+		['memo.docx', 'docx'],
+		['budget.xlsx', 'xlsx'],
+		['deck.pptx', 'pptx']
+	])('opens %s in the %s viewer', async (name, kind) => {
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.keyDown(tile(name), { key: 'Enter' });
+		const dialog = await screen.findByRole('dialog', { name });
+		expect(dialog).toHaveClass(`fs-viewer-dialog-${kind}`);
+		expect(await within(dialog).findByTestId('viewer-stub')).toHaveAttribute(
+			'data-src',
+			`/files/${name}`
+		);
+		expect(within(dialog).getByRole('button', { name: 'Close preview' })).toBeInTheDocument();
+	});
+
+	it('shows an image as <img> and closes with Escape', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('photo.png'));
+		const dialog = await screen.findByRole('dialog', { name: 'photo.png' });
+		expect(within(dialog).getByRole('img', { name: 'photo.png' })).toHaveAttribute(
+			'src',
+			'/files/photo.png'
+		);
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('shows text files as plain text (port addition)', async () => {
+		mockFetch('hello from notes');
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('notes.txt'));
+		const dialog = await screen.findByRole('dialog', { name: 'notes.txt' });
+		expect(await within(dialog).findByText('hello from notes')).toBeInTheDocument();
+		expect(fetch).toHaveBeenCalledWith('/files/notes.txt');
+	});
+
+	it('passes fetched CSV text to CsvTsvViewer (port addition)', async () => {
+		mockFetch('a,b\n1,2');
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('rows.csv'));
+		const dialog = await screen.findByRole('dialog', { name: 'rows.csv' });
+		const stub = await within(dialog).findByTestId('viewer-stub');
+		expect(stub.querySelector('pre')?.textContent).toBe('a,b\n1,2');
+	});
+
+	it('reports a failed text load', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => new Response('', { status: 404 }))
+		);
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('notes.txt'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load notes.txt');
+	});
+
+	it('opens files without a built-in viewer in a new tab, like upstream', async () => {
+		const open = vi.spyOn(window, 'open').mockReturnValue(null);
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.dblClick(tile('archive.zip'));
+		await vi.waitFor(() =>
+			expect(open).toHaveBeenCalledWith('/files/archive.zip', '_blank', 'noopener,noreferrer')
+		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('resolves URLs with getFileUrl once and caches them', async () => {
+		const getFileUrl = vi.fn(async () => '/signed/signed.pdf');
+		render(FileSystem, { items: ITEMS, getFileUrl });
+
+		await fireEvent.dblClick(tile('signed.pdf'));
+		const dialog = await screen.findByRole('dialog', { name: 'signed.pdf' });
+		expect(await within(dialog).findByTestId('viewer-stub')).toHaveAttribute(
+			'data-src',
+			'/signed/signed.pdf'
+		);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+		await fireEvent.dblClick(tile('signed.pdf'));
+		await screen.findByRole('dialog', { name: 'signed.pdf' });
+		expect(getFileUrl).toHaveBeenCalledTimes(1);
+	});
+
+	it('hands opening to onFileOpen instead of the viewer, like upstream', async () => {
+		const onFileOpen = vi.fn();
+		render(FileSystem, { items: ITEMS, onFileOpen });
+
+		await fireEvent.dblClick(tile('report.pdf'));
+		await vi.waitFor(() =>
+			expect(onFileOpen).toHaveBeenCalledWith(
+				expect.objectContaining({ path: 'report.pdf' }),
+				'/files/report.pdf'
+			)
+		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('passes the parent-controlled isDark to the viewer', async () => {
+		render(FileSystem, { items: ITEMS, isDark: true });
+
+		await fireEvent.dblClick(tile('report.pdf'));
+		const stub = await screen.findByTestId('viewer-stub');
+		expect(stub).toHaveAttribute('data-dark', 'dark');
+	});
+
+	it('previews the settled file in the gallery stage without the viewer toolbar', async () => {
+		render(FileSystem, { items: ITEMS, defaultView: 'gallery' });
+
+		const strip = screen.getByRole('listbox', { name: 'Files' });
+		expect(strip).toHaveAttribute('aria-orientation', 'horizontal');
+		await fireEvent.click(within(strip).getByRole('option', { name: 'report.pdf' }));
+		const stub = await screen.findByTestId('viewer-stub', {}, { timeout: 2000 });
+		expect(stub).toHaveAttribute('data-src', '/files/report.pdf');
+		expect(stub).toHaveAttribute('data-toolbar', 'hidden');
+	});
+});

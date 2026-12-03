@@ -1,0 +1,70 @@
+// MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
+import { describe, expect, it } from 'vitest';
+import { knownFileUrl, resolveFileUrl, viewerKindForFile } from './viewer.js';
+
+describe('viewerKindForFile', () => {
+	it('opens PDF, Word, PowerPoint, Excel, and images in the built-in viewer, like upstream', () => {
+		expect(viewerKindForFile({ kind: 'file', path: 'a/b.pdf' })).toBe('pdf');
+		expect(viewerKindForFile({ kind: 'file', path: 'x', contentType: 'application/pdf' })).toBe('pdf');
+		expect(viewerKindForFile({ kind: 'file', path: 'Deck.PPTX' })).toBe('pptx');
+		expect(viewerKindForFile({ kind: 'file', path: 'letter.docx' })).toBe('docx');
+		expect(viewerKindForFile({ kind: 'file', path: 'sheet.xlsx' })).toBe('xlsx');
+		expect(viewerKindForFile({ kind: 'file', path: 'pic.jpeg' })).toBe('image');
+		expect(viewerKindForFile({ kind: 'file', path: 'blob', contentType: 'image/heic' })).toBe('image');
+		expect(viewerKindForFile({ kind: 'file', path: 'a', name: 'named.png' })).toBe('image');
+	});
+
+	it('adds CSV/TSV and plain-text viewers as port additions', () => {
+		expect(viewerKindForFile({ kind: 'file', path: 'data.csv' })).toBe('csv');
+		expect(viewerKindForFile({ kind: 'file', path: 'data.tsv' })).toBe('csv');
+		expect(viewerKindForFile({ kind: 'file', path: 'notes.txt' })).toBe('text');
+		expect(viewerKindForFile({ kind: 'file', path: 'README.md' })).toBe('text');
+		expect(viewerKindForFile({ kind: 'file', path: 'main.py' })).toBe('text');
+	});
+
+	it('leaves other files to open in a new tab', () => {
+		expect(viewerKindForFile({ kind: 'file', path: 'archive.zip' })).toBeNull();
+		expect(viewerKindForFile({ kind: 'file', path: 'legacy.doc' })).toBeNull();
+		expect(viewerKindForFile({ kind: 'file', path: 'Makefile' })).toBeNull();
+	});
+});
+
+describe('resolveFileUrl', () => {
+	const file = { kind: 'file' as const, path: 'docs/a.pdf' };
+
+	it('prefers the file url, then the cache, without calling getFileUrl', async () => {
+		const cache = new Map([['docs/a.pdf', '/cached.pdf']]);
+		let calls = 0;
+		const getFileUrl = () => {
+			calls += 1;
+			return '/fresh.pdf';
+		};
+		expect(knownFileUrl({ ...file, url: '/direct.pdf' }, cache)).toBe('/direct.pdf');
+		expect(knownFileUrl(file, cache)).toBe('/cached.pdf');
+		expect(await resolveFileUrl(file, getFileUrl, cache)).toBe('/cached.pdf');
+		expect(calls).toBe(0);
+	});
+
+	it('resolves through getFileUrl once and caches the result', async () => {
+		const cache = new Map<string, string>();
+		let calls = 0;
+		const getFileUrl = async () => {
+			calls += 1;
+			return '/signed.pdf';
+		};
+		expect(await resolveFileUrl(file, getFileUrl, cache)).toBe('/signed.pdf');
+		expect(await resolveFileUrl(file, getFileUrl, cache)).toBe('/signed.pdf');
+		expect(calls).toBe(1);
+		expect(cache.get('docs/a.pdf')).toBe('/signed.pdf');
+	});
+
+	it('returns null when nothing resolves or getFileUrl fails', async () => {
+		const cache = new Map<string, string>();
+		expect(knownFileUrl(file, cache)).toBeNull();
+		expect(await resolveFileUrl(file, undefined, cache)).toBeNull();
+		expect(
+			await resolveFileUrl(file, () => Promise.reject(new Error('denied')), cache)
+		).toBeNull();
+		expect(cache.size).toBe(0);
+	});
+});
