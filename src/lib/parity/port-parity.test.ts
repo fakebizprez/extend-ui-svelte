@@ -213,8 +213,7 @@ const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {
 		'onPagePointerMove',
 		'onPagePointerUp',
 		'onPagePointerCancel'
-	],
-	'toggle/ToggleGroupItem.svelte': ['className', 'variant', 'size']
+	]
 };
 
 describe('port parity: props', () => {

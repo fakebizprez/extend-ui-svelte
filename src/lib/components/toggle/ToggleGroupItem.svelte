@@ -2,7 +2,8 @@
 	MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 	Ported from apps/v4/components/ui/toggle.tsx (ToggleGroupItem): a Toggle
 	that participates in the enclosing ToggleGroup selection and renders the
-	`toggle-group-item` data slot.
+	`toggle-group-item` data slot. Takes upstream's `className`, `variant`, and
+	`size`, plus `class`.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -20,9 +21,9 @@
 		[key: string]: unknown;
 	}
 
-	let { value, children, ...rest }: ToggleGroupItemProps = $props();
+	let { className, variant, size, value, children, ...rest }: ToggleGroupItemProps = $props();
 </script>
 
-<Toggle {...rest} {value} data-slot="toggle-group-item">
+<Toggle {...rest} {className} {variant} {size} {value} data-slot="toggle-group-item">
 	{@render children?.()}
 </Toggle>

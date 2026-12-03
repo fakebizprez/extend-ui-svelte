@@ -645,6 +645,19 @@ describe('upstream class contract', () => {
 		}
 	});
 
+	it('ToggleGroupItem takes className, variant and size like upstream', () => {
+		render(ToggleGroupItem, {
+			value: 'under',
+			'aria-label': 'Underline',
+			className: 'item-extra',
+			variant: 'outline',
+			size: 'lg'
+		});
+		const item = screen.getByRole('button', { name: 'Underline' });
+		const expected = `${UPSTREAM_TOGGLE_SIZES.lg} ${UPSTREAM_TOGGLE_VARIANTS.outline} item-extra`;
+		for (const token of expected.split(' ')) expect(item.classList.contains(token), token).toBe(true);
+	});
+
 	it('toggleGroupVariants matches upstream and spacing="none" joins items like a Group', () => {
 		expect(toggleGroupVariants()).toBe('inline-flex w-fit flex-row gap-1');
 		expect(toggleGroupVariants({ orientation: 'vertical', spacing: 'none' })).toBe(
