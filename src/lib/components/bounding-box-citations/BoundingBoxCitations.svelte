@@ -14,8 +14,6 @@
 	  a `pageOverlay` snippet instead of the @embedpdf plugin stack.
 	- Dark mode is parent-controlled (isDark + onIsDarkChange), replacing the
 	  upstream `theme` prop.
-	- Scroll-to-area computes the offset from the rendered page slots, because
-	  PdfViewer does not expose the upstream scrollToPageArea handle.
 	- `src` is the primary PDF prop; upstream's `file` is accepted as an alias.
 	- `class` and `className` are both accepted and merged.
 	- Additions: `bind:activeFieldKey`, `onActiveFieldChange`, `onFieldFocus`,
@@ -117,6 +115,7 @@
 
 	let root: HTMLDivElement | null = $state(null);
 	let shell: HTMLDivElement | null = $state(null);
+	let viewer = $state<PdfViewer>();
 	let rightSize = $state(42);
 	let dragging = false;
 	let hoverLocation: ReviewLocation | null = $state(null);
@@ -150,84 +149,9 @@
 		return resolveLocation?.(metadataPath) ?? getMetadataLocation(metadata, metadataPath);
 	}
 
-	/** Content offset (scrollTop space) of an element inside the PDF viewport. */
-	function offsetInViewport(viewport: HTMLElement, element: HTMLElement): number {
-		return (
-			viewport.scrollTop +
-			element.getBoundingClientRect().top -
-			viewport.getBoundingClientRect().top
-		);
-	}
-
-	/**
-	 * Centre of an area as fractions of the displayed page, after the page is
-	 * turned clockwise by `rotation` degrees (overlays turn with the page).
-	 */
-	function rotatedCenter(location: ReviewLocation, rotation: number): { x: number; y: number } {
-		const x = (location.area.left + location.area.width / 2) / 100;
-		const y = (location.area.top + location.area.height / 2) / 100;
-		const turns = ((Math.round(rotation / 90) % 4) + 4) % 4;
-		return [
-			{ x, y },
-			{ x: 1 - y, y: x },
-			{ x: 1 - x, y: 1 - y },
-			{ x: y, y: 1 - x }
-		][turns]!;
-	}
-
-	/** Content offset (scrollLeft space) of an element inside the PDF viewport. */
-	function leftInViewport(viewport: HTMLElement, element: HTMLElement): number {
-		return (
-			viewport.scrollLeft +
-			element.getBoundingClientRect().left -
-			viewport.getBoundingClientRect().left
-		);
-	}
-
-	/**
-	 * Centers a page area in the PDF viewport, measuring the rendered page so
-	 * the viewer's gaps and per-page sizes are respected. Pages outside the
-	 * viewer's render window are reached in two steps: jump to an estimate from
-	 * a rendered page, then aim exactly once the target page renders.
-	 */
-	function scrollToPageArea(location: ReviewLocation, behavior: ScrollBehavior, retry = true): void {
-		const viewport = root?.querySelector<HTMLElement>('[data-testid="pdf-viewport"]');
-		if (!viewport) return;
-		const page = viewport.querySelector<HTMLElement>(`[data-page-number="${location.page}"]`);
-		if (page) {
-			const center = rotatedCenter(location, Number(page.dataset.rotation ?? 0));
-			viewport.scrollTo?.({
-				top: Math.max(
-					0,
-					offsetInViewport(viewport, page) + center.y * page.offsetHeight - viewport.clientHeight / 2
-				),
-				left: Math.max(
-					0,
-					leftInViewport(viewport, page) + center.x * page.offsetWidth - viewport.clientWidth / 2
-				),
-				behavior
-			});
-			return;
-		}
-
-		const rendered = [...viewport.querySelectorAll<HTMLElement>('[data-page-number]')];
-		if (!retry || !rendered.length) return;
-		const first = rendered[0];
-		const last = rendered[rendered.length - 1];
-		const firstNumber = Number(first.dataset.pageNumber);
-		const lastNumber = Number(last.dataset.pageNumber);
-		const pitch =
-			lastNumber > firstNumber
-				? (offsetInViewport(viewport, last) - offsetInViewport(viewport, first)) /
-					(lastNumber - firstNumber)
-				: first.offsetHeight;
-		viewport.scrollTo?.({
-			top: Math.max(0, offsetInViewport(viewport, first) + (location.page - firstNumber) * pitch),
-			behavior: 'auto'
-		});
-		requestAnimationFrame(() =>
-			requestAnimationFrame(() => scrollToPageArea(location, behavior, false))
-		);
+	/** Upstream: scroll the cited area into view with the viewer handle. */
+	function scrollToPageArea(location: ReviewLocation, behavior: ScrollBehavior): void {
+		viewer?.scrollToPageArea(location.page, location.area, { behavior });
 	}
 
 	function focusField(field: ReviewField): void {
@@ -306,7 +230,7 @@
 >
 	<div class="bbc-shell" style={`--bbc-right: ${rightSize}%;`} bind:this={shell}>
 		<div class="bbc-left" data-testid="citations-viewer-pane">
-			<PdfViewer src={pdfSrc} {fileName} defaultZoom={1} {isDark} {onIsDarkChange} {height}>
+			<PdfViewer bind:this={viewer} src={pdfSrc} {fileName} defaultZoom={1} {isDark} {onIsDarkChange} {height}>
 				{#snippet pageOverlay(overlay)}
 					{#each boxesForPage(fields, overlay.pageNumber, resolveFieldLocation) as box (box.field.key)}
 						{@const isActive = box.field.key === activeField?.key}

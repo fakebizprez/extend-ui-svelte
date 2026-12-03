@@ -6,6 +6,7 @@
 		getOcrBlocks,
 		LayoutBlocks,
 		LayoutBlocksBlock,
+		OcrBlocks,
 		type OcrBlock,
 		type ParsedOcrOutput
 	} from '#lib/components/layout-blocks/index.js';
@@ -209,12 +210,23 @@
 	<LayoutBlocks blocks={longDocumentBlocks} {isDark} />
 </div>
 
+<h2>Upstream demo: OcrBlocks</h2>
+<p>
+	<code>OcrBlocks</code> lists the first twelve blocks of the bundled sample,
+	<code>ATTENTION_OCR_OUTPUT</code> (the OCR result of the "Attention Is All You Need" paper,
+	whose PDF is at <code>PDF_URL</code>). Both are exported like upstream.
+</p>
+<div data-testid="ocr-blocks-demo" style:max-width="640px">
+	<OcrBlocks {isDark} />
+</div>
+
 <h2>Highlight blocks on the PDF page</h2>
 <p>
 	<code>LayoutBlocksBlock</code> (upstream <code>OcrBlocksBlock</code>) outlines every block on
 	its page in its type's color, with the focused block drawn stronger. Hover or focus a block in
 	the list to highlight its box and scroll the PDF to it. Hover or click a box on the page to
-	focus that block; the list scrolls to it (port addition).
+	focus that block; the list scrolls to it (port addition). Drag the line between the PDF and the
+	list (or focus it and use the arrow keys) to resize the list; the width is remembered.
 </p>
 <p data-testid="pdf-focused-block">Focused block: {pdfActiveBlockId ?? 'none'}</p>
 <div data-testid="pdf-block">
@@ -248,14 +260,15 @@
 			the panel.
 		</li>
 		<li>
-			Not ported: upstream's sample data and demo, <code>ATTENTION_OCR_OUTPUT</code> (the
-			bundled Attention paper OCR result), <code>PDF_URL</code> (its sample PDF path), and the
-			<code>OcrBlocks</code> demo that renders the panel from them.
+			<code>OcrBlocks</code> accepts <code>isDark</code>/<code>onIsDarkChange</code> (upstream
+			takes no props). <code>PDF_URL</code> is <code>/samples/attention.pdf</code> like upstream,
+			so an app that uses it serves that file itself.
 		</li>
 		<li>
 			<code>OcrBlockOverlay</code> and the PDF block are ported; the block is exported as
 			<code>LayoutBlocksBlock</code> and the upstream name <code>OcrBlocksBlock</code>. Its
-			<code>file</code> and <code>output</code> have no sample defaults, and it adds
+			<code>file</code> and <code>output</code> default to <code>PDF_URL</code> and
+			<code>ATTENTION_OCR_OUTPUT</code> like upstream, and it adds
 			<code>src</code> (alias of <code>file</code>), <code>bind:activeBlockId</code>,
 			<code>onBlockFocus</code>, <code>fileName</code>, <code>height</code> (PDF viewport and
 			list px, default 600), <code>class</code>/<code>className</code>, and
@@ -269,13 +282,12 @@
 			to it.
 		</li>
 		<li>
-			The PDF viewer has no <code>scrollToPageArea</code> handle. The block measures the
-			rendered box and scrolls the viewer with upstream's alignment (box top 25% down the
-			viewport, <code>behavior: 'auto'</code>).
-		</li>
-		<li>
-			The list sits beside the PDF at a fixed 34% width and stacks below 900px; upstream's
-			resizable split (<code>PdfBlockResizableShell</code>) is not ported. Box colors are
+			<code>PdfBlockResizableShell</code> resizes with pointer and keyboard on a native
+			separator instead of <code>react-resizable-panels</code>, saves the split to
+			<code>localStorage</code> per <code>autoSaveId</code>, defaults to an inline 680px height
+			(dropped when <code>heightClassName</code> is given), and adds a <code>height</code> prop.
+			The block passes <code>height="auto"</code> because its panels have px heights, so below
+			900px it stacks the list under the PDF without a vertical resizable split. Box colors are
 			inline styles (<code>getOcrBlockOverlayColors</code>, <code>OCR_BLOCK_TYPE_RGB</code>)
 			with upstream's Tailwind 500 shades. Port-only helpers <code>blocksForPage</code>,
 			<code>pageAreaScrollTarget</code>, <code>revealScrollTop</code>, and

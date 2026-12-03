@@ -13,13 +13,16 @@ function pageIndicatorText(text: string) {
 		element.textContent?.replace(/\s+/g, ' ').trim() === text;
 }
 
+const loadedSources = vi.hoisted(() => [] as unknown[]);
+
 vi.mock('../../engines/pdf/index.js', () => ({
 	createPdfEngine: () => {
 		const listeners = new Set<(page: number) => void>();
 		const engine = {
 			pageCount: 0,
 			currentPage: 0,
-			load: async () => {
+			load: async (source: unknown) => {
+				loadedSources.push(source);
 				engine.pageCount = 3;
 				engine.currentPage = 1;
 				for (const listener of listeners) listener(engine.currentPage);
@@ -139,7 +142,8 @@ describe('LayoutBlocksBlock (upstream OcrBlocksBlock)', () => {
 		expect(overlay('results').style.borderColor).toBe('rgba(245, 158, 11, 0.7)');
 		expect(overlay('title')).toHaveAttribute('data-active', 'false');
 		expect(onBlockFocus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'results' }));
-		expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'auto' }));
+		// The viewer's scrollToPageArea handle moves to the block's page.
+		await screen.findByText(pageIndicatorText('Page 2 of 3'));
 	});
 
 	it('hovering or clicking a box on the page focuses that block in the list', async () => {
@@ -154,6 +158,7 @@ describe('LayoutBlocksBlock (upstream OcrBlocksBlock)', () => {
 		expect(onBlockFocus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'body' }));
 		// The box is already under the pointer: the PDF stays put.
 		expect(scrollTo).not.toHaveBeenCalled();
+		expect(screen.getByTestId('pdf-viewport').scrollTop).toBe(0);
 
 		await fireEvent.click(overlay('results'));
 		expect(row('results')).toHaveAttribute('data-active', 'true');
@@ -168,5 +173,26 @@ describe('LayoutBlocksBlock (upstream OcrBlocksBlock)', () => {
 		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		expect(screen.getByTestId('layout-blocks-block')).toHaveClass('dark');
 		expect(document.querySelectorAll('[data-testid="ocr-block-overlay"]').length).toBeGreaterThan(0);
+	});
+
+	it('defaults to the upstream sample PDF and OCR output', async () => {
+		render(LayoutBlocksBlock);
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+		expect(loadedSources.at(-1)).toBe('/samples/attention.pdf');
+		expect(
+			screen.getAllByText('arXiv:1706.03762v7 [cs.CL] 2 Aug 2023').length
+		).toBeGreaterThan(0);
+	});
+
+	it('puts the PDF and the list in upstream resizable shell, list 34% wide', async () => {
+		render(LayoutBlocksBlock, { src: SRC, output: OUTPUT });
+		const separator = screen.getByRole('separator', { name: 'Resize panels' });
+		expect(separator).toHaveAttribute('aria-valuenow', '34');
+		const viewport = await screen.findByTestId('pdf-viewport');
+		expect(viewport.closest('[data-panel]')).toHaveAttribute('data-panel', 'left');
+		expect(screen.getByTestId('layout-blocks').closest('[data-panel]')).toHaveAttribute(
+			'data-panel',
+			'right'
+		);
 	});
 });

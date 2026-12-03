@@ -112,6 +112,14 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 		upstream: 'OcrBlockOverlay',
 		props: ['block', 'isActive', 'pageHeight', 'pageWidth']
 	},
+	'layout-blocks/OcrBlocks.svelte': { upstream: 'OcrBlocks', props: [] },
+	'layout-blocks/PdfBlockResizableShell.svelte': {
+		upstream: 'PdfBlockResizableShell',
+		props: [
+			'autoSaveId', 'className', 'heightClassName', 'initialOrientation', 'left', 'leftDefaultSize',
+			'leftMinSize', 'right', 'rightDefaultSize', 'rightMaxSize', 'rightMinSize'
+		]
+	},
 	'bounding-box-citations/BoundingBoxCitations.svelte': {
 		upstream: 'HumanReviewPanel',
 		props: [

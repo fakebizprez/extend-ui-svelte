@@ -251,7 +251,7 @@ test('panel demo: the JSON diff highlights only the changed words', async ({ pag
 	await expect(diff.locator('[data-kind="context"] [data-diff-span]')).toHaveCount(0);
 });
 
-test('block: focusing a field on page 3 centers its box in the viewer', async ({ page }) => {
+test('block: focusing a field on page 3 scrolls its box 25% down the viewer, like upstream', async ({ page }) => {
 	await page.goto('/bounding-box-citations/multi-page');
 	await expect(page.getByTestId('pdf-page-indicator').first()).toContainText('Page 1 of 3', {
 		timeout: 30000
@@ -269,7 +269,7 @@ test('block: focusing a field on page 3 centers its box in the viewer', async ({
 				const view = await viewport.boundingBox();
 				const box = await highlight.boundingBox();
 				if (!view || !box) return Number.POSITIVE_INFINITY;
-				return Math.abs(box.y + box.height / 2 - (view.y + view.height / 2));
+				return Math.abs(box.y - (view.y + view.height * 0.25));
 			},
 			{ timeout: 10000 }
 		)

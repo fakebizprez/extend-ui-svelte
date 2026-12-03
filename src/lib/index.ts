@@ -75,11 +75,15 @@ export { FileSystem } from './components/file-system/index.js';
 export { FileThumbnail } from './components/file-thumbnail/index.js';
 export { FileUpload } from './components/file-upload/index.js';
 export {
+	ATTENTION_OCR_OUTPUT,
 	LayoutBlocks,
 	LayoutBlocksBlock,
 	OcrBlockOverlay,
+	OcrBlocks,
 	OcrBlocksBlock,
-	OcrBlocksPanel
+	OcrBlocksPanel,
+	PDF_URL,
+	PdfBlockResizableShell
 } from './components/layout-blocks/index.js';
 export {
 	PDFEditor,

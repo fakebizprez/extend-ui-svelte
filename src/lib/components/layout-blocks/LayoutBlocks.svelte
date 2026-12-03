@@ -8,10 +8,10 @@
 	  estimate and then size to their content (ResizeObserver).
 	- Adds `height` (viewport px, default 420 like upstream's h-[420px]) and
 	  `overscan` (default 6 like upstream) props.
-	- Exported as LayoutBlocks and as the upstream name OcrBlocksPanel. Not
-	  ported: the sample data ATTENTION_OCR_OUTPUT and PDF_URL and the
-	  OcrBlocks demo built on them. OcrBlockOverlay and OcrBlocksBlock are in
-	  OcrBlockOverlay.svelte and LayoutBlocksBlock.svelte.
+	- Exported as LayoutBlocks and as the upstream name OcrBlocksPanel. The
+	  sample data (ATTENTION_OCR_OUTPUT, PDF_URL) is in sample-data.ts, and
+	  OcrBlocks, OcrBlockOverlay, OcrBlocksBlock, and PdfBlockResizableShell
+	  are in their own files.
 	- Port addition: when the parent sets activeBlockId to a block the panel
 	  did not report itself (a box clicked on the PDF page), the list scrolls
 	  to it, including rows outside the virtual window.

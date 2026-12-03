@@ -3,6 +3,7 @@ import type { ComponentProps } from 'svelte';
 import type LayoutBlocks from './LayoutBlocks.svelte';
 import type LayoutBlocksBlock from './LayoutBlocksBlock.svelte';
 import type OcrBlockOverlay from './OcrBlockOverlay.svelte';
+import type PdfBlockResizableShell from './PdfBlockResizableShell.svelte';
 
 export { default as LayoutBlocks } from './LayoutBlocks.svelte';
 // Upstream name.
@@ -15,6 +16,10 @@ export { default as OcrBlocksBlock } from './LayoutBlocksBlock.svelte';
 export type LayoutBlocksBlockProps = ComponentProps<typeof LayoutBlocksBlock>;
 export { default as OcrBlockOverlay } from './OcrBlockOverlay.svelte';
 export type OcrBlockOverlayProps = ComponentProps<typeof OcrBlockOverlay>;
+export { default as OcrBlocks } from './OcrBlocks.svelte';
+export { default as PdfBlockResizableShell } from './PdfBlockResizableShell.svelte';
+export type PdfBlockResizableShellProps = ComponentProps<typeof PdfBlockResizableShell>;
+export { ATTENTION_OCR_OUTPUT, PDF_URL } from './sample-data.js';
 export {
 	blockToArea,
 	blocksForPage,

@@ -362,8 +362,17 @@
 					"path": "src/lib/components/layout-blocks/OcrBlockOverlay.svelte",
 					"type": "registry:component"
 				},
+				{
+					"path": "src/lib/components/layout-blocks/OcrBlocks.svelte",
+					"type": "registry:component"
+				},
+				{
+					"path": "src/lib/components/layout-blocks/PdfBlockResizableShell.svelte",
+					"type": "registry:component"
+				},
 				{ "path": "src/lib/components/layout-blocks/index.ts", "type": "registry:lib" },
-				{ "path": "src/lib/components/layout-blocks/layout-blocks.ts", "type": "registry:lib" }
+				{ "path": "src/lib/components/layout-blocks/layout-blocks.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/layout-blocks/sample-data.ts", "type": "registry:lib" }
 			],
 			"registryDependencies": ["dark-mode", "pdf-viewer", "virtual-list"],
 			"dependencies": [

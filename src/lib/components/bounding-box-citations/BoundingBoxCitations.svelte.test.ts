@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI bounding-box-citations. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import BoundingBoxCitations from './BoundingBoxCitations.svelte';
 import type { ReviewField } from './citations.js';
@@ -50,6 +50,16 @@ vi.mock('../../engines/pdf/index.js', () => ({
 }));
 
 const SRC = 'https://example.com/files/statement.pdf';
+
+// jsdom has no Element.scrollTo; the viewer's smooth scrolls go through it.
+let scrollTo: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+	scrollTo = vi.fn();
+	HTMLElement.prototype.scrollTo = scrollTo as unknown as HTMLElement['scrollTo'];
+});
+afterEach(() => {
+	delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
+});
 
 function card(key: string): HTMLElement {
 	const element = document.querySelector<HTMLElement>(`[data-review-field="${key}"]`);
@@ -120,6 +130,15 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		expect(
 			container.querySelector('[data-testid="citation-box"][data-field-key="overdraft_protection_enabled"]')
 		).toHaveAttribute('data-active', 'true');
+	});
+
+	it('scrolls the PDF to the citation with the viewer handle, like upstream', async () => {
+		render(BoundingBoxCitations, { src: SRC });
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.focusIn(card('overdraft_protection_enabled'));
+		await screen.findByText(pageIndicatorText('Page 2 of 3'));
+		expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ behavior: 'smooth' }));
 	});
 
 	it('clicking a citation box focuses its field in the panel', async () => {
