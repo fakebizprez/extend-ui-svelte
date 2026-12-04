@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-viewer. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it } from 'vitest';
-import { clipboardHtml, clipboardText, normalizeRange, rangeContains, rangeSize } from './cell-range.js';
+import { clipboardHtml, clipboardText, normalizeRange, rangeContains } from './cell-range.js';
 
 describe('cell ranges', () => {
 	it('normalizes two corners into a top-left to bottom-right range', () => {
@@ -8,7 +8,6 @@ describe('cell ranges', () => {
 		expect(range).toEqual({ start: { row: 2, col: 1 }, end: { row: 4, col: 3 } });
 		expect(rangeContains(range, 3, 2)).toBe(true);
 		expect(rangeContains(range, 1, 2)).toBe(false);
-		expect(rangeSize(range)).toEqual({ rows: 3, cols: 3 });
 	});
 
 	it('writes tab-separated text, quoting fields that need it, like spreadsheets', () => {

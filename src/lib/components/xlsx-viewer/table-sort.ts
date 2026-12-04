@@ -8,16 +8,9 @@ import type { XlsxSheetGrid } from '../../engines/xlsx/xlsx.js';
 
 export type TableSortDirection = 'ascending' | 'descending';
 
-/** Sorts in view: which column of which table, and which way. */
-export interface TableSort {
-	table: string;
-	/** Zero-based sheet column. */
-	col: number;
-	direction: TableSortDirection;
-}
-
 const isBlank = (value: unknown) => value === null || value === undefined || value === '';
 
+/** Excel's ascending order by type: numbers, text, booleans, then errors. */
 function typeRank(value: unknown): number {
 	if (typeof value === 'number') return 0;
 	if (typeof value === 'string') return 1;
@@ -25,12 +18,37 @@ function typeRank(value: unknown): number {
 	return 3;
 }
 
-function compareValues(a: unknown, b: unknown): number {
+/**
+ * Excel's ascending order of two values, with no special place for blanks
+ * (`''` is text): by type, then by value; text ignores case, errors tie.
+ */
+export function compareValues(a: unknown, b: unknown): number {
 	const rank = typeRank(a) - typeRank(b);
 	if (rank) return rank;
 	if (typeof a === 'number') return a - (b as number);
+	if (typeof a === 'string') return a.toLowerCase().localeCompare((b as string).toLowerCase());
 	if (typeof a === 'boolean') return Number(a) - Number(b);
-	return String(a).toLowerCase().localeCompare(String(b).toLowerCase());
+	return 0;
+}
+
+/** Compares two cell values as Excel's sort does: blanks (null, `''`) last either way. */
+export function compareCellValues(a: unknown, b: unknown, direction: TableSortDirection): number {
+	if (isBlank(a) || isBlank(b)) return Number(isBlank(a)) - Number(isBlank(b));
+	return (direction === 'ascending' ? 1 : -1) * compareValues(a, b);
+}
+
+/** Header cells of Excel tables by `row:col`, with the table and the column's index in it. */
+export function tableHeaderCells(
+	tables: readonly XlsxTable[]
+): Map<string, { table: XlsxTable; index: number }> {
+	const headers = new Map<string, { table: XlsxTable; index: number }>();
+	for (const table of tables) {
+		if (table.headerRowCount < 1) continue;
+		for (let col = table.range.startCol; col <= table.range.endCol; col += 1) {
+			headers.set(`${table.range.startRow}:${col}`, { table, index: col - table.range.startCol });
+		}
+	}
+	return headers;
 }
 
 /**
@@ -47,14 +65,9 @@ export function tableRowOrder(
 	const last = table.range.endRow - table.totalsRowCount;
 	const rows: number[] = [];
 	for (let row = first; row <= last; row += 1) rows.push(row);
-	const sign = direction === 'ascending' ? 1 : -1;
-	const sorted = [...rows].sort((a, b) => {
-		const left = values[a]?.[col];
-		const right = values[b]?.[col];
-		const blanks = Number(isBlank(left)) - Number(isBlank(right));
-		if (blanks || isBlank(left)) return blanks;
-		return sign * compareValues(left, right);
-	});
+	const sorted = [...rows].sort((a, b) =>
+		compareCellValues(values[a]?.[col], values[b]?.[col], direction)
+	);
 	return new Map(rows.map((row, index) => [row, sorted[index] as number]));
 }
 

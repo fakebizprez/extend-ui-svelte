@@ -160,6 +160,31 @@ describe('evaluateConditionalFormats', () => {
 		expect(expression('Sheet2!A1>0')).toEqual([]);
 	});
 
+	it('reads a $-pinned range once per rule, not once per cell', () => {
+		const count = 200;
+		let reads = 0;
+		const rule = {
+			type: 'expression',
+			priority: 1,
+			ranges: [range(0, 0, count - 1, 0)],
+			formulas: [`A1>AVERAGE($A$1:$A$${count})`],
+			style: HIT
+		} as XlsxConditionalRule;
+		const result = evaluateConditionalFormats(
+			[rule],
+			(row) => {
+				reads += 1;
+				return row;
+			},
+			count,
+			1
+		);
+		// Rows above the average 99.5 match; each cell is read once for the
+		// rule, once as A1 and once for the single AVERAGE.
+		expect([...result.keys()]).toHaveLength(100);
+		expect(reads).toBe(count * 3);
+	});
+
 	it('matches dates in time periods counted from today', () => {
 		// Today is Tuesday 2025-12-09 (serial 46000); weeks run Sunday to Saturday.
 		const today = new Date(2025, 11, 9, 15, 30);

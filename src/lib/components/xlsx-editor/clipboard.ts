@@ -26,29 +26,11 @@ export interface ClipboardPayload {
 	cells: ClipboardCell[];
 }
 
-/** Quotes a field holding a tab, line break or quote, doubling its quotes. */
-export function quoteClipboardField(value: string): string {
-	return /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-}
-
-export function toClipboardText(rows: readonly (readonly string[])[]): string {
-	return rows.map((row) => row.map(quoteClipboardField).join('\t')).join('\n');
-}
-
-function escapeHtml(text: string): string {
-	return text
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;');
-}
-
-export function toClipboardHtml(rows: readonly (readonly string[])[]): string {
-	const body = rows
-		.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`)
-		.join('');
-	return `<table style="border-collapse:collapse">${body}</table>`;
-}
+export {
+	quoteClipboardField,
+	clipboardText as toClipboardText,
+	clipboardHtml as toClipboardHtml
+} from '../xlsx-viewer/cell-range.js';
 
 /**
  * Rows of fields from tab-separated clipboard text. Quoted fields may hold

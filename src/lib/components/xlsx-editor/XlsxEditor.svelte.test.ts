@@ -304,6 +304,7 @@ describe("XlsxEditor formatting", () => {
       color: "#FF0000",
       vertical: "top",
       wrap: true,
+      numberFormat: "0.00%",
       border: { top: edge, right: edge, bottom: edge, left: edge },
     });
     expect(after.styles[revenue?.cellStyles["0:0"] ?? 0]?.fill).toBeUndefined();

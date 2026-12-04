@@ -142,12 +142,8 @@
 		MAX_COLUMN_WIDTH,
 		MIN_COLUMN_WIDTH
 	} from '../xlsx-viewer/column-sizing.js';
-	import {
-		formatNumber,
-		readCellNumberFormats,
-		resolveCellStyle,
-		type NumberFormatter
-	} from './cell-style.js';
+	import { formatNumber, resolveCellStyle, type NumberFormatter } from './cell-style.js';
+	import { tableHeaderCells } from '../xlsx-viewer/table-sort.js';
 	import { columnIndexToLetter, createSheetEvaluator, shiftFormula } from './formulas.js';
 	import WorkbookTableHeaderMenu from '../xlsx-viewer/WorkbookTableHeaderMenu.svelte';
 	import type { Snippet } from 'svelte';
@@ -285,7 +281,6 @@
 	// The file's own formats (fonts, fills, borders, alignment, merges, widths,
 	// frozen panes) and number format codes, indexed like its cellXfs.
 	let formatting = $state.raw<XlsxWorkbookFormatting>(EMPTY_XLSX_FORMATTING);
-	let numberFormats = $state.raw<string[]>([]);
 	let ssf = $state.raw<NumberFormatter | null>(null);
 	// Workbook-level state that undo and redo snapshot as a whole.
 	interface WorkbookState {
@@ -387,9 +382,11 @@
 		Array.from({ length: Math.max(columnCount, 1) }, (_, col) => baseColumnWidth(activeSheetName, col) * scale)
 	);
 	// Left edge of each column (and the grid's width at the end), row numbers included.
-	const colLefts = $derived(
-		colWidths.reduce((lefts, width) => [...lefts, (lefts.at(-1) as number) + width], [ROWNUM_WIDTH])
-	);
+	const colLefts = $derived.by(() => {
+		const lefts = [ROWNUM_WIDTH];
+		for (const width of colWidths) lefts.push((lefts.at(-1) as number) + width);
+		return lefts;
+	});
 	const gridTemplate = $derived(`${ROWNUM_WIDTH}px ${colWidths.map((width) => `${width}px`).join(' ')}`);
 	const gridMinWidth = $derived(colLefts.at(-1) as number);
 	// The file's frozen panes: rows above the split stay put, columns left of it stay in view.
@@ -467,7 +464,8 @@
 	/** The number format code a cell prints with: the edited one, else the file's. */
 	function numberFormatAt(row: number, col: number): string | undefined {
 		return (
-			styleAt(row, col)?.numberFormat ?? numberFormats[fileStyleIndex(activeSheetName, row, col)]
+			styleAt(row, col)?.numberFormat ??
+			formatting.styles[fileStyleIndex(activeSheetName, row, col)]?.numberFormat
 		);
 	}
 
@@ -1145,16 +1143,7 @@
 	/** Excel tables on the active sheet, as the file defines them. */
 	const activeTables = $derived(formatting.sheets[activeSheetName]?.tables ?? []);
 	/** Header cells of the active sheet's tables, by `row:col`. */
-	const tableHeaders = $derived.by(() => {
-		const headers = new Map<string, { table: XlsxTable; index: number }>();
-		for (const table of activeTables) {
-			if (table.headerRowCount < 1) continue;
-			for (let col = table.range.startCol; col <= table.range.endCol; col += 1) {
-				headers.set(styleKey(table.range.startRow, col), { table, index: col - table.range.startCol });
-			}
-		}
-		return headers;
-	});
+	const tableHeaders = $derived(tableHeaderCells(activeTables));
 	/** Whether a column belongs to a table, whose header cells then carry its menu. */
 	const inTable = (col: number) =>
 		activeTables.some((table) => col >= table.range.startCol && col <= table.range.endCol);
@@ -1778,7 +1767,6 @@
 		edited = {};
 		styles = {};
 		formatting = EMPTY_XLSX_FORMATTING;
-		numberFormats = [];
 		merges = {};
 		columnWidths = {};
 		sortState = null;
@@ -1848,10 +1836,9 @@
 		(async () => {
 			try {
 				const engine: EngineModule = await import('../../engines/xlsx/index.js');
-				// The file's formats; both readers give empty results for non-.xlsx sources.
-				const [fileFormatting, codes, XLSX] = await Promise.all([
+				// The file's formats, number formats included; empty for non-.xlsx sources.
+				const [fileFormatting, XLSX] = await Promise.all([
 					engine.readWorkbookFormatting(cached.bytes),
-					readCellNumberFormats(cached.bytes),
 					import('xlsx')
 				]);
 				const next: Record<string, CellValue[][]> = {};
@@ -1865,7 +1852,6 @@
 				}
 				if (cancelled) return;
 				formatting = fileFormatting;
-				numberFormats = codes;
 				ssf = XLSX.SSF as NumberFormatter;
 				merges = Object.fromEntries(
 					names.map((name) => [name, fileFormatting.sheets[name]?.merges ?? []])

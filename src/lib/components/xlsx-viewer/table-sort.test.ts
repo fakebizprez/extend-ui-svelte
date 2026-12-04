@@ -1,8 +1,23 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-viewer. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it } from 'vitest';
 import { emptySheetFormatting, type XlsxTable } from '../../engines/xlsx/formatting.js';
-import type { XlsxSheetGrid } from '../../engines/xlsx/xlsx.js';
-import { applyRowOrder, tableRowOrder } from './table-sort.js';
+import { XlsxCellError, type XlsxSheetGrid } from '../../engines/xlsx/xlsx.js';
+import { applyRowOrder, compareCellValues, tableHeaderCells, tableRowOrder } from './table-sort.js';
+
+describe('compareCellValues', () => {
+	const error = new XlsxCellError('#N/A');
+	const values = [true, '', 'b', error, 3, null, 'A', 1];
+
+	it('orders numbers, text ignoring case, booleans, then errors, with blanks last', () => {
+		const sorted = [...values].sort((a, b) => compareCellValues(a, b, 'ascending'));
+		expect(sorted).toEqual([1, 3, 'A', 'b', true, error, '', null]);
+	});
+
+	it('reverses everything but the blanks descending', () => {
+		const sorted = [...values].sort((a, b) => compareCellValues(a, b, 'descending'));
+		expect(sorted).toEqual([error, true, 'b', 'A', 3, 1, '', null]);
+	});
+});
 
 const TABLE: XlsxTable = {
 	name: 'Orders',
@@ -36,6 +51,14 @@ describe('tableRowOrder', () => {
 		expect(tableRowOrder(values, TABLE, 0, 'ascending')).toEqual(
 			new Map([[2, 3], [3, 2], [4, 4], [5, 5]])
 		);
+	});
+});
+
+describe('tableHeaderCells', () => {
+	it('maps each header cell to its table and column index, skipping headerless tables', () => {
+		const headers = tableHeaderCells([TABLE, { ...TABLE, name: 'Bare', headerRowCount: 0 }]);
+		expect([...headers.keys()]).toEqual(['1:0', '1:1']);
+		expect(headers.get('1:1')).toEqual({ table: TABLE, index: 1 });
 	});
 });
 

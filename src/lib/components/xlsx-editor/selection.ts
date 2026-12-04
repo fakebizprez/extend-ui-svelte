@@ -6,13 +6,10 @@
 // selections put the active cell at the range start, as upstream's
 // selectRanges(ranges, "start") does. Pure.
 import type { GridPosition } from '../xlsx-viewer/grid-navigation.js';
+import { normalizeRange, type CellRange } from '../xlsx-viewer/cell-range.js';
 import { columnIndexToLetter } from './formulas.js';
 
-/** Zero-based inclusive range with `start` top-left and `end` bottom-right. */
-export interface CellRange {
-	start: GridPosition;
-	end: GridPosition;
-}
+export { normalizeRange, rangeContains, type CellRange } from '../xlsx-viewer/cell-range.js';
 
 export interface GridSelection {
 	/** The corner that stays put while the selection extends. */
@@ -30,13 +27,6 @@ export function cellSelection(cell: GridPosition): GridSelection {
 /** Moves the focus (and the active cell) to `cell`, keeping the anchor. */
 export function extendSelection(selection: GridSelection, cell: GridPosition): GridSelection {
 	return { anchor: selection.anchor, focus: cell, active: cell };
-}
-
-export function normalizeRange(a: GridPosition, b: GridPosition): CellRange {
-	return {
-		start: { row: Math.min(a.row, b.row), col: Math.min(a.col, b.col) },
-		end: { row: Math.max(a.row, b.row), col: Math.max(a.col, b.col) }
-	};
 }
 
 export function selectionRange(selection: GridSelection): CellRange {
@@ -67,12 +57,6 @@ export function allSelection(lastRow: number, lastCol: number): GridSelection {
 		focus: { row: lastRow, col: lastCol },
 		active: { row: 0, col: 0 }
 	};
-}
-
-export function rangeContains(range: CellRange, row: number, col: number): boolean {
-	return (
-		row >= range.start.row && row <= range.end.row && col >= range.start.col && col <= range.end.col
-	);
 }
 
 export function isSingleCell(range: CellRange): boolean {

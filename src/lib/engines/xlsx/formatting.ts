@@ -55,6 +55,8 @@ export interface XlsxCellStyle {
 	/** Indent level (each level is about three characters). */
 	indent?: number;
 	border?: Partial<Record<'top' | 'right' | 'bottom' | 'left', XlsxBorderSide>>;
+	/** Number format code (`0.00%`); undefined for General. */
+	numberFormat?: string;
 }
 
 /** A merged range, zero-based and inclusive. */
@@ -403,8 +405,10 @@ export function parseDifferentialStyles(
 	themeXml?: string | null
 ): XlsxCellStyle[] {
 	const sheet = styleSheet(stylesXml);
-	if (!sheet) return [];
-	const context = colorContext(sheet, themeXml);
+	return sheet ? differentialStyles(sheet, colorContext(sheet, themeXml)) : [];
+}
+
+function differentialStyles(sheet: Element, context: ColorContext): XlsxCellStyle[] {
 	const dxfs = child(sheet, 'dxfs');
 	return (dxfs ? children(dxfs, 'dxf') : []).map((dxf) => {
 		const fontElement = child(dxf, 'font');
@@ -441,10 +445,18 @@ export function parseSharedStrings(
 	themeXml?: string | null,
 	stylesXml?: string | null
 ): (XlsxTextRun[] | undefined)[] {
-	if (!sharedStringsXml) return [];
+	return sharedStringRuns(sharedStringsXml, () => colorContext(styleSheet(stylesXml), themeXml));
+}
+
+function sharedStringRuns(
+	sharedStringsXml: string | null | undefined,
+	colors: () => ColorContext
+): (XlsxTextRun[] | undefined)[] {
+	// Without a single run (`<r>`) every string is plain; skip the DOM parse.
+	if (!sharedStringsXml || !/<(?:\w+:)?r[\s>]/.test(sharedStringsXml)) return [];
 	const root = parseXml(sharedStringsXml).documentElement;
 	if (!root || root.localName !== 'sst') return [];
-	const context = colorContext(styleSheet(stylesXml), themeXml);
+	const context = colors();
 	return children(root, 'si').map((item) => parseRuns(item, context));
 }
 
@@ -525,14 +537,23 @@ function parseConditionalRule(
 /**
  * Resolves every cellXfs entry of a styles part into an XlsxCellStyle.
  * `themeXml` supplies theme colors; without it, theme colors are dropped.
+ * `builtInFormats` (SheetJS's `SSF.get_table()`) names the built-in number
+ * format ids; without it only the file's own `<numFmt>` codes are read.
  */
 export function parseStylesXml(
 	stylesXml: string | null | undefined,
-	themeXml?: string | null
+	themeXml?: string | null,
+	builtInFormats?: Readonly<Record<number, string>>
 ): XlsxCellStyle[] {
 	const sheet = styleSheet(stylesXml);
-	if (!sheet) return [];
-	const context = colorContext(sheet, themeXml);
+	return sheet ? cellFormats(sheet, colorContext(sheet, themeXml), builtInFormats) : [];
+}
+
+function cellFormats(
+	sheet: Element,
+	context: ColorContext,
+	builtInFormats: Readonly<Record<number, string>> = {}
+): XlsxCellStyle[] {
 	const section = (name: string, item: string) => {
 		const container = child(sheet, name);
 		return container ? children(container, item) : [];
@@ -540,10 +561,19 @@ export function parseStylesXml(
 	const fonts = section('fonts', 'font').map((font) => parseFont(font, context));
 	const fills = section('fills', 'fill').map((fill) => parseFill(fill, context));
 	const borders = section('borders', 'border').map((border) => parseBorder(border, context));
+	const customFormats = new Map<number, string>();
+	for (const fmt of section('numFmts', 'numFmt')) {
+		const id = numberAttr(fmt, 'numFmtId');
+		const code = fmt.getAttribute('formatCode');
+		if (id !== undefined && code) customFormats.set(id, code);
+	}
 
 	return section('cellXfs', 'xf').map((xf) => {
 		// Excel applies the font, fill and border ids whatever the apply* flags say.
 		const style: XlsxCellStyle = { ...fonts[numberAttr(xf, 'fontId') ?? 0] };
+		const formatId = numberAttr(xf, 'numFmtId') ?? 0;
+		const numberFormat = customFormats.get(formatId) ?? builtInFormats[formatId];
+		if (numberFormat && numberFormat !== 'General') style.numberFormat = numberFormat;
 		const fill = fills[numberAttr(xf, 'fillId') ?? 0];
 		if (fill) style.fill = fill;
 		const border = borders[numberAttr(xf, 'borderId') ?? 0];
@@ -613,16 +643,7 @@ export function parseSheetFormatting(
 	}
 
 	for (const merge of descendants(root, 'mergeCell')) {
-		const [start, end] = (merge.getAttribute('ref') ?? '').split(':');
-		const from = start ? decodeCellRef(start) : null;
-		const to = end ? decodeCellRef(end) : from;
-		if (!from || !to) continue;
-		result.merges.push({
-			startRow: Math.min(from.row, to.row),
-			startCol: Math.min(from.col, to.col),
-			endRow: Math.max(from.row, to.row),
-			endCol: Math.max(from.col, to.col)
-		});
+		result.merges.push(...parseSqref(merge.getAttribute('ref') ?? ''));
 	}
 
 	const data = descendants(root, 'sheetData')[0];
@@ -707,21 +728,23 @@ export async function readWorkbookFormatting(
 	data: ArrayBuffer | Uint8Array
 ): Promise<XlsxWorkbookFormatting> {
 	try {
-		const { default: JSZip } = await import('jszip');
+		const [{ default: JSZip }, { SSF }] = await Promise.all([import('jszip'), import('xlsx')]);
 		const zip = await JSZip.loadAsync(data);
 		const parts = await readWorkbookParts(zip);
 		if (!parts) return EMPTY_XLSX_FORMATTING;
-		const stylesXml = await readPart(zip, parts.relOfType('/styles'));
-		const themeXml = await readPart(zip, parts.relOfType('/theme'));
-		const styles = parseStylesXml(stylesXml, themeXml);
+		// The styles part and theme are parsed once and shared by every reader below.
+		const stylesSheet = styleSheet(await readPart(zip, parts.relOfType('/styles')));
+		const colors = colorContext(stylesSheet, await readPart(zip, parts.relOfType('/theme')));
+		const styles = stylesSheet
+			? cellFormats(stylesSheet, colors, SSF.get_table() as Record<number, string>)
+			: [];
 		const context = {
-			dxfs: parseDifferentialStyles(stylesXml, themeXml),
-			richStrings: parseSharedStrings(
+			dxfs: stylesSheet ? differentialStyles(stylesSheet, colors) : [],
+			richStrings: sharedStringRuns(
 				await readPart(zip, parts.relOfType('/sharedStrings')),
-				themeXml,
-				stylesXml
+				() => colors
 			),
-			colors: colorContext(styleSheet(stylesXml), themeXml)
+			colors
 		};
 		const sheets: Record<string, XlsxSheetFormatting> = {};
 		for (const sheet of parts.sheets) {

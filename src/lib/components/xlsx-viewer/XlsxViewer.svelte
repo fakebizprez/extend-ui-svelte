@@ -105,7 +105,12 @@
 		rangeContains,
 		type CellRange
 	} from './cell-range.js';
-	import { applyRowOrder, tableRowOrder, type TableSortDirection } from './table-sort.js';
+	import {
+		applyRowOrder,
+		tableHeaderCells,
+		tableRowOrder,
+		type TableSortDirection
+	} from './table-sort.js';
 	import { computeVariableWindow, prefixOffsets } from '../../virtual-list/window.js';
 	import WorkbookSheetTabs from './WorkbookSheetTabs.svelte';
 	import { navigateGrid, usedRange, type GridPosition } from './grid-navigation.js';
@@ -373,12 +378,22 @@
 		const styles = workbookCache?.formatting.styles ?? [];
 		const fitted: Record<number, number> = {};
 		if (!styles.some((style) => style?.wrap)) return fitted;
+		// Merged cells, clamped to the grid, so each wrapped cell is one lookup.
+		const merged = new Set<string>();
+		for (const merge of format.merges) {
+			for (let row = merge.startRow; row <= Math.min(merge.endRow, grid.values.length - 1); row += 1) {
+				const width = grid.values[row]?.length ?? 0;
+				for (let col = merge.startCol; col <= Math.min(merge.endCol, width - 1); col += 1) {
+					merged.add(`${row}:${col}`);
+				}
+			}
+		}
 		for (const [row, values] of grid.values.entries()) {
 			if (grid.rowHeights[row] !== undefined) continue;
 			for (const col of values.keys()) {
 				const style = styles[cellStyleIndex(format, row, col)];
 				if (!style?.wrap) continue;
-				if (format.merges.some((m) => row >= m.startRow && row <= m.endRow && col >= m.startCol && col <= m.endCol)) continue;
+				if (merged.has(`${row}:${col}`)) continue;
 				const text = displayText(grid, row, col);
 				if (!text) continue;
 				measurer ??= createTextMeasurer();
@@ -488,16 +503,7 @@
 			: new Map<string, ConditionalCellFormat>()
 	);
 	/** Header cells of the shown sheet's Excel tables, by `row:col`. */
-	const tableHeaders = $derived.by(() => {
-		const headers = new Map<string, { table: (typeof sheetFormat.tables)[number]; index: number }>();
-		for (const table of sheetFormat.tables) {
-			if (table.headerRowCount < 1) continue;
-			for (let col = table.range.startCol; col <= table.range.endCol; col += 1) {
-				headers.set(`${table.range.startRow}:${col}`, { table, index: col - table.range.startCol });
-			}
-		}
-		return headers;
-	});
+	const tableHeaders = $derived(tableHeaderCells(sheetFormat.tables));
 	const isRowHidden = (row: number) => Boolean(sheetFormat.hiddenRows[row]);
 	const isColHidden = (col: number) => Boolean(sheetFormat.hiddenColumns[col]);
 

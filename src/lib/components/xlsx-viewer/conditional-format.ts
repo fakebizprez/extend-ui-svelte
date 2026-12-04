@@ -7,7 +7,7 @@
 // unique values, color scales, data bars and icon sets. Pure and DOM-free.
 // Formulas (expression rules and cellIs operands) run on a small evaluator:
 // references and ranges on the same sheet, arithmetic, comparisons, & and
-// the functions in EXPRESSION_FUNCTIONS. Relative references count from the
+// the functions evaluateCall handles. Relative references count from the
 // top-left cell of the rule's first range, as in Excel.
 // shortcut: other functions, other sheets and names make a formula match no
 // cell; add functions to evaluateCall when a workbook needs them.
@@ -16,6 +16,8 @@ import type {
 	XlsxConditionalRule,
 	XlsxConditionalThreshold
 } from '../../engines/xlsx/formatting.js';
+import { decodeCellRef } from '../../engines/xlsx/package.js';
+import { compareValues } from './table-sort.js';
 
 /** What conditional formatting adds to one cell. */
 export interface ConditionalCellFormat {
@@ -93,18 +95,6 @@ function textOf(value: CellValue): string {
 	return String(value);
 }
 
-/** Excel's sort order across types: numbers, then text, then booleans. */
-function typeRank(value: string | number | boolean): number {
-	return typeof value === 'number' ? 0 : typeof value === 'string' ? 1 : 2;
-}
-
-function compare(a: string | number | boolean, b: string | number | boolean): number {
-	const rank = typeRank(a) - typeRank(b);
-	if (rank) return rank;
-	if (typeof a === 'string') return a.toLowerCase().localeCompare((b as string).toLowerCase());
-	return Number(a) - Number(b);
-}
-
 /** A constant formula operand (`10`, `"text"`, `TRUE`); undefined for anything else. */
 function parseOperand(formula: string | undefined): string | number | boolean | undefined {
 	const text = formula?.trim() ?? '';
@@ -149,12 +139,12 @@ function cellIsMatcher(
 		return (row: number, col: number): Operand => formulaAt(tokens, row, col) ?? 0;
 	});
 	if (operands.length < (between ? 2 : 1)) return null;
-	const versus = (value: CellValue, operand: Operand) => compare(comparable(value, operand), operand);
+	const versus = (value: CellValue, operand: Operand) => compareValues(comparable(value, operand), operand);
 	return (value, row, col) => {
 		const [first, second] = operands.map((operand) => operand(row, col)) as Operand[];
 		if (!between) return (test as (order: number) => boolean)(versus(value, first as Operand));
 		const [low, high] =
-			compare(first as Operand, second as Operand) <= 0 ? [first, second] : [second, first];
+			compareValues(first as Operand, second as Operand) <= 0 ? [first, second] : [second, first];
 		const inside = versus(value, low as Operand) >= 0 && versus(value, high as Operand) <= 0;
 		return rule.operator === 'between' ? inside : !inside;
 	};
@@ -208,16 +198,24 @@ interface ExpressionContext {
 	baseRow: number;
 	baseCol: number;
 	today: Date;
+	/**
+	 * Results of calls that read only `$`-pinned references, per formula and
+	 * call position, so AVERAGE($A$2:$A$500) runs once per rule, not per cell.
+	 */
+	memo: Map<Token[], Map<number, { end: number; value?: Scalar; error?: ExcelError }>>;
 }
+
+/** Whether a token reads the same thing from every cell. */
+const isCellIndependent = (token: Token) =>
+	token.kind === 'ref'
+		? /^\$[A-Za-z]+\$\d+$/.test(token.text)
+		: !(token.kind === 'name' && (token.text === 'ROW' || token.text === 'COLUMN'));
 
 /** A reference's zero-based cell, moved by the formatted cell's offset unless `$` pins it. */
 function resolveRef(text: string, context: ExpressionContext): { row: number; col: number } {
-	const [, colAbs, letters, rowAbs, digits] = /^(\$?)([A-Za-z]+)(\$?)(\d+)$/.exec(text) as string[];
-	let col = -1;
-	for (const char of (letters as string).toUpperCase()) col = (col + 1) * 26 + char.charCodeAt(0) - 65;
-	let row = Number(digits) - 1;
-	if (!colAbs) col += context.col - context.baseCol;
-	if (!rowAbs) row += context.row - context.baseRow;
+	let { row, col } = decodeCellRef(text) as { row: number; col: number };
+	if (!text.startsWith('$')) col += context.col - context.baseCol;
+	if (!/\$\d/.test(text)) row += context.row - context.baseRow;
 	if (row < 0 || col < 0) throw new ExcelError('#REF!');
 	return { row, col };
 }
@@ -249,16 +247,8 @@ function toBoolean(value: Scalar): boolean {
 function compareScalars(a: Scalar, b: Scalar): number {
 	const blankLike = (other: Scalar): Operand =>
 		typeof other === 'string' ? '' : typeof other === 'boolean' ? false : 0;
-	return compare(a ?? blankLike(b), b ?? blankLike(a));
+	return compareValues(a ?? blankLike(b), b ?? blankLike(a));
 }
-
-/** Functions a conditional format formula may call. */
-export const EXPRESSION_FUNCTIONS = [
-	'AND', 'OR', 'NOT', 'IF', 'IFERROR', 'ISBLANK', 'ISNUMBER', 'ISTEXT', 'ISERROR', 'ROW', 'COLUMN',
-	'MOD', 'ABS', 'INT', 'ROUND', 'SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA', 'LEN', 'LEFT',
-	'RIGHT', 'UPPER', 'LOWER', 'TRIM', 'EXACT', 'SEARCH', 'FIND', 'TODAY', 'NOW', 'WEEKDAY', 'YEAR',
-	'MONTH', 'DAY'
-] as const;
 
 /** An argument: a value, a range's values, or the error it evaluated to. */
 type Argument = Scalar | Scalar[] | ExcelError;
@@ -418,10 +408,30 @@ function evaluateTokens(tokens: Token[], context: ExpressionContext): Scalar {
 			expectOp(')');
 			return (name === 'ROW' ? cell.row : cell.col) + 1;
 		}
+		const start = pos;
+		let memo = context.memo.get(tokens)?.get(start);
+		if (!memo) {
+			try {
+				memo = { value: evaluateCall(name, readArgs(), context), end: pos };
+			} catch (failure) {
+				if (!(failure instanceof ExcelError)) throw failure;
+				memo = { error: failure, end: pos };
+			}
+			if (tokens.slice(start, memo.end).every(isCellIndependent)) {
+				const byPosition = context.memo.get(tokens) ?? new Map();
+				context.memo.set(tokens, byPosition.set(start, memo));
+			}
+		}
+		pos = memo.end;
+		if (memo.error) throw memo.error;
+		return memo.value as Scalar;
+	}
+
+	function readArgs(): Argument[] {
 		const args: Argument[] = [];
 		if (isOp(')')) {
 			pos += 1;
-			return evaluateCall(name, args, context);
+			return args;
 		}
 		for (;;) {
 			// An error is kept as the argument so IF, IFERROR and ISERROR can see it.
@@ -441,7 +451,7 @@ function evaluateTokens(tokens: Token[], context: ExpressionContext): Scalar {
 			}
 			expectOp(',');
 		}
-		return evaluateCall(name, args, context);
+		return args;
 	}
 
 	function primary(): Scalar | Scalar[] {
@@ -663,6 +673,7 @@ export function evaluateConditionalFormats(
 	const formats = new Map<string, ConditionalCellFormat>();
 	const stopped = new Set<string>();
 	const ordered = [...rules].sort((a, b) => a.priority - b.priority);
+	const memo: ExpressionContext['memo'] = new Map();
 
 	for (const rule of ordered) {
 		const cells: { key: string; row: number; col: number; value: CellValue }[] = [];
@@ -690,7 +701,8 @@ export function evaluateConditionalFormats(
 				col,
 				baseRow: base?.startRow ?? 0,
 				baseCol: base?.startCol ?? 0,
-				today
+				today,
+				memo
 			});
 		try {
 			switch (rule.type) {

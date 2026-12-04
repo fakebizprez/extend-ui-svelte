@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
-import { utils, write } from 'xlsx';
+import { SSF, utils, write } from 'xlsx';
 import {
 	applyTint,
 	cellStyleIndex,
@@ -93,6 +93,19 @@ describe('parseStylesXml', () => {
 		expect(styles[10]?.strike).toBe(true);
 		expect(styles[11]).toMatchObject({ fill: '#FFF2CC', horizontal: 'right' });
 		expect(styles[12]?.color).toBe('#4472C4');
+	});
+
+	it("records each cell format's number format code, resolving built-in ids", async () => {
+		const xml = await fixturePart('xl/styles.xml');
+		const styles = parseStylesXml(xml, null, SSF.get_table() as Record<number, string>);
+		expect(styles[0]?.numberFormat).toBeUndefined();
+		expect(styles[2]?.numberFormat).toBe('"$"#,##0.00');
+		expect(styles[4]?.numberFormat).toBe('0.0%');
+		// readWorkbookFormatting resolves built-in ids itself.
+		const formatting = await readWorkbookFormatting(fixture());
+		expect(formatting.styles.map((style) => style.numberFormat)).toEqual(
+			styles.map((style) => style.numberFormat)
+		);
 	});
 
 	it('drops theme colors without a theme and ignores unreadable parts', async () => {

@@ -22,17 +22,13 @@ export function rangeContains(range: CellRange, row: number, col: number): boole
 	return row >= range.start.row && row <= range.end.row && col >= range.start.col && col <= range.end.col;
 }
 
-export function rangeSize(range: CellRange): { rows: number; cols: number } {
-	return { rows: range.end.row - range.start.row + 1, cols: range.end.col - range.start.col + 1 };
-}
-
 /** Quotes a field holding a tab, line break or quote, doubling its quotes. */
-function quoteField(value: string): string {
+export function quoteClipboardField(value: string): string {
 	return /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
 export function clipboardText(rows: readonly (readonly string[])[]): string {
-	return rows.map((row) => row.map(quoteField).join('\t')).join('\n');
+	return rows.map((row) => row.map(quoteClipboardField).join('\t')).join('\n');
 }
 
 function escapeHtml(text: string): string {
