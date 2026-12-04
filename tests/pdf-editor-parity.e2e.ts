@@ -333,6 +333,41 @@ test.describe('encrypted files', () => {
 		await expect(editor.getByText('Password required')).toHaveCount(0);
 	});
 
+	test('decrypts a file with an empty open password, keeps it protected, and removes the protection', async ({ page }) => {
+		const upload = async (editor: Locator, name: string, buffer: Buffer) => {
+			await editor.getByLabel('Upload PDF').setInputFiles({ name, mimeType: 'application/pdf', buffer });
+			await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+			await expect(editor.getByText('Password required')).toHaveCount(0);
+		};
+		const editor = await openEditor(page);
+		await upload(editor, 'owner-only.pdf', await readFile('tests/fixtures/encrypted-owner-only.pdf'));
+		// The file's permissions apply although PDF.js asked for no password.
+		await expect(editor.getByRole('button', { name: 'Rotate left' })).toBeDisabled();
+		await editor.getByRole('button', { name: 'Security' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Security' });
+		await expect(dialog.getByTestId('pdf-editor-security-owner')).toHaveText('Owner locked');
+		await dialog.getByLabel('Owner password').fill('extend-owner');
+		await dialog.getByRole('button', { name: 'Unlock' }).click();
+		await expect(dialog.getByTestId('pdf-editor-security-owner')).toHaveText('Owner unlocked');
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await editor.getByRole('button', { name: 'Rotate left' }).click();
+
+		const kept = await downloadBytes(page, editor);
+		expect(kept.toString('latin1')).toContain('/AESV3');
+		await upload(editor, 'kept.pdf', kept);
+		await expect(editor.getByRole('button', { name: 'Rotate left' })).toBeDisabled();
+
+		await editor.getByRole('button', { name: 'Security' }).click();
+		await dialog.getByLabel('Owner password').fill('extend-owner');
+		await dialog.getByRole('button', { name: 'Unlock' }).click();
+		await dialog.getByRole('button', { name: 'Remove protection' }).click();
+		await expect(dialog).toBeHidden();
+		const open = await downloadBytes(page, editor);
+		expect(open.toString('latin1')).not.toContain('/Encrypt');
+		await upload(editor, 'open.pdf', open);
+		await expect(editor.getByRole('button', { name: 'Rotate left' })).toBeEnabled();
+	});
+
 	test('limits an AES-256 file in object streams by its permissions until the owner unlocks it', async ({ page }) => {
 		const editor = await openEncrypted(page, 'encrypted-aes256.pdf', 'extend');
 		await expect(editor.getByRole('group', { name: 'Editor mode' })).toHaveCount(0);

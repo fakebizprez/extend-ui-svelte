@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it } from 'vitest';
-import { readAttachmentContent, readAttachments, resolveOutline, type PdfDocumentInfoSource } from './document-info';
+import { readAttachmentContent, readAttachments, readEncrypted, resolveOutline, type PdfDocumentInfoSource } from './document-info';
 
 const page2 = { num: 12, gen: 0 };
 
@@ -55,5 +55,14 @@ describe('attachments', () => {
 		expect(await readAttachmentContent(fakeDoc(), 'a')).toEqual(new Uint8Array([1, 2, 3]));
 		expect(await readAttachmentContent(fakeDoc(), 'b')).toEqual(new Uint8Array([9]));
 		await expect(readAttachmentContent(fakeDoc(), 'zzz')).rejects.toThrow();
+	});
+});
+
+describe('readEncrypted', () => {
+	it("is true when PDF.js reports the document's encryption filter", async () => {
+		const withInfo = (info: unknown) => ({ ...fakeDoc(), getMetadata: async () => ({ info }) });
+		expect(await readEncrypted(withInfo({ EncryptFilterName: 'Standard' }))).toBe(true);
+		expect(await readEncrypted(withInfo({ EncryptFilterName: null }))).toBe(false);
+		expect(await readEncrypted(withInfo({}))).toBe(false);
 	});
 });

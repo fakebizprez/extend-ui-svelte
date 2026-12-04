@@ -14,7 +14,9 @@ const mockState = vi.hoisted(() => ({
 	attachments: [] as unknown[],
 	content: new Uint8Array([72, 105]),
 	/** The document's password, like PDF.js's PasswordException for a wrong one. */
-	password: null as string | null
+	password: null as string | null,
+	/** PDF.js reports an Encrypt dictionary (a file with an empty open password opens without one). */
+	encrypted: false
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -37,7 +39,8 @@ vi.mock('../../engines/pdf/index.js', () => ({
 			destroy: async () => {},
 			getOutline: async () => mockState.outline,
 			getAttachments: async () => mockState.attachments,
-			getAttachmentContent: async () => mockState.content
+			getAttachmentContent: async () => mockState.content,
+			isEncrypted: async () => mockState.encrypted || mockState.password !== null
 		};
 		return engine;
 	}
@@ -61,6 +64,7 @@ beforeEach(() => {
 	mockState.outline = OUTLINE;
 	mockState.attachments = [];
 	mockState.password = null;
+	mockState.encrypted = false;
 	scrollTo = vi.fn();
 	Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollTo, configurable: true, writable: true });
 });
@@ -382,6 +386,38 @@ describe('Security dialog', () => {
 		expect(reopened.security?.ownerUnlocked).toBe(false);
 		const doc = await PDFDocument.load(reopened.bytes, { updateMetadata: false });
 		expect(doc.getPage(0).getRotation().angle).toBe(270);
+	});
+
+	it('decrypts a file with an empty open password: limits, owner unlock, a protected download and Remove protection', async () => {
+		// encrypted-owner-only.pdf: no open password; readers may print and copy (see generate-pdf-encrypted.py).
+		mockState.encrypted = true;
+		const { onSave, onToast } = catchDownloads();
+		await ready({ src: fixture('encrypted-owner-only.pdf'), onSave, onToast });
+		expect(screen.queryByText('Password required')).toBeNull();
+		expect(screen.queryByRole('group', { name: 'Editor mode' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Rotate left' })).toBeDisabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const dialog = screen.getByRole('dialog', { name: 'Security' });
+		expect(within(dialog).getByTestId('pdf-editor-security-status')).toHaveTextContent('Encrypted');
+		expect(within(dialog).getByTestId('pdf-editor-security-owner')).toHaveTextContent('Owner locked');
+		await fireEvent.input(within(dialog).getByLabelText('Owner password'), { target: { value: 'extend-owner' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock' }));
+		await waitFor(() => expect(within(dialog).getByTestId('pdf-editor-security-owner')).toHaveTextContent('Owner unlocked'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Rotate left' }));
+
+		// Still protected: it opens without a password, with the same limits, and has the edit.
+		const kept = await unlockPdf(await savedBytes(onSave), '');
+		expect(kept.security).toMatchObject({ revision: 6, ownerUnlocked: false });
+		expect((await PDFDocument.load(kept.bytes, { updateMetadata: false })).getPage(0).getRotation().angle).toBe(270);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		await fireEvent.click(within(screen.getByRole('dialog', { name: 'Security' })).getByRole('button', { name: 'Remove protection' }));
+		onSave.mockClear();
+		const open = await PDFDocument.load(await savedBytes(onSave), { updateMetadata: false });
+		expect(open.context.trailerInfo.Encrypt).toBeUndefined();
+		expect(open.getPage(0).getRotation().angle).toBe(270);
 	});
 
 	it("removes an encrypted file's own protection when opened with the owner password", async () => {

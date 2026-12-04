@@ -28,6 +28,13 @@ export interface PdfDocumentInfoSource {
 	getPageIndex(ref: never): Promise<number>;
 	getAttachments(): Promise<Map<string, { filename: string; description?: string; content?: Uint8Array | null }> | null>;
 	getAttachmentContent?(id: string): Promise<Uint8Array | null>;
+	getMetadata?(): Promise<{ info: unknown }>;
+}
+
+/** The document has an Encrypt dictionary: PDF.js reports its filter, even when no password was needed. */
+export async function readEncrypted(doc: PdfDocumentInfoSource): Promise<boolean> {
+	const info = (await doc.getMetadata?.())?.info as { EncryptFilterName?: string | null } | undefined;
+	return info?.EncryptFilterName != null;
 }
 
 export interface PdfRawOutlineItem {

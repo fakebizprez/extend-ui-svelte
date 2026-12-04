@@ -15,8 +15,11 @@
 	- An encrypted PDF shows upstream's password prompt and opens with the
 	  right password. pdf-lib cannot decrypt, so security.ts decrypts the
 	  standard security handler (RC4 40/128-bit, AES-128, AES-256) and the
-	  editor edits and saves the decrypted copy. A file under another handler
-	  (certificates) opens but download, print and capture show a notice.
+	  editor edits and saves the decrypted copy. A file encrypted with an
+	  empty open password (owner password only) opens without the prompt and
+	  is decrypted the same way, with its permission limits. Certificate
+	  (public-key) security is not supported: if PDF.js opens such a file,
+	  download, print and capture show a notice.
 	- Print (toolbar button, ⌘/Ctrl P) opens upstream's Print dialog (all
 	  pages, current page or a range in the edited order; annotations and
 	  form values on or off). The exported pages are rendered with PDF.js at
@@ -1860,17 +1863,18 @@
 			// The editor edits and saves the decrypted file; its encryption is kept to write again.
 			let security: PdfSourceSecurity | null = null;
 			let blocked = false;
-			if (password !== undefined) {
-				try {
-					const unlocked = await unlockPdf(await getSourceBytes(source), password);
+			try {
+				// A file with an empty open password opens without the prompt; it is decrypted with that empty password.
+				if (password !== undefined || (await eng.isEncrypted?.())) {
+					const unlocked = await unlockPdf(await getSourceBytes(source), password ?? '');
 					security = unlocked.security;
 					if (security) source = { kind: 'bytes', bytes: unlocked.bytes, name: source.name };
-				} catch (failure) {
-					console.error(failure);
-					blocked = true;
 				}
-				if (cancelled) return;
+			} catch (failure) {
+				console.error(failure);
+				blocked = true;
 			}
+			if (cancelled) return;
 			// Unreadable sizes fall back to pageWidth/pageHeight instead of failing the load.
 			const sizes = await Promise.resolve()
 				.then(() => eng.getPageSizes())

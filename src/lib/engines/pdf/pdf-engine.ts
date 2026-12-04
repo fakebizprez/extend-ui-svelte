@@ -14,6 +14,7 @@ import type {
 import {
 	readAttachmentContent,
 	readAttachments,
+	readEncrypted,
 	resolveOutline,
 	type PdfAttachment,
 	type PdfDocumentInfoSource,
@@ -110,6 +111,8 @@ export interface PdfEngine {
 	getAttachments?(): Promise<PdfAttachment[]>;
 	/** One embedded file's bytes, by the id getAttachments() gave. */
 	getAttachmentContent?(id: string): Promise<Uint8Array>;
+	/** The document is encrypted, including files that opened without a password. */
+	isEncrypted?(): Promise<boolean>;
 }
 
 /** PDF.js's document proxy in the shape document-info.ts reads. */
@@ -435,6 +438,10 @@ export function createPdfEngine(): PdfEngine {
 
 		getAttachmentContent(id: string): Promise<Uint8Array> {
 			return readAttachmentContent(infoSource(loadedDocument('getAttachmentContent')), id);
+		},
+
+		isEncrypted(): Promise<boolean> {
+			return readEncrypted(infoSource(loadedDocument('isEncrypted')));
 		}
 	};
 

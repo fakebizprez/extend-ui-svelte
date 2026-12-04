@@ -190,6 +190,20 @@ describe('unlockPdf', () => {
 		doc.context.trailerInfo.Encrypt = doc.context.register(doc.context.obj({ Filter: 'Adobe.PubSec', V: 4, R: 4 }));
 		await expect(unlockPdf(await doc.save(), 'x')).rejects.toThrow('This encryption is not supported.');
 	});
+
+	it('decrypts a file with an empty open password, keeping its permissions until the owner password', async () => {
+		const name = 'encrypted-owner-only.pdf';
+		const { print, copyContents, extractForAccessibility, printHighQuality } = PDF_EDITOR_PERMISSIONS;
+		const { bytes, security } = await unlockPdf(fixture(name), '');
+		expect(security).toMatchObject({ revision: 6, ownerUnlocked: false, permissions: print | copyContents | extractForAccessibility | printHighQuality });
+		expect(await firstPageContent(bytes)).toBe(await firstPageContent(fixture('sample.pdf')));
+		expect(await checkOwnerPassword(security!, 'extend-owner')).toBe(true);
+		expect((await unlockPdf(fixture(name), 'extend-owner')).security?.ownerUnlocked).toBe(true);
+
+		// Saved again, it still opens without a password and keeps the limits.
+		const again = await unlockPdf(await reprotectPdf(bytes, security!), '');
+		expect(again.security).toMatchObject({ ownerUnlocked: false, permissions: security!.permissions });
+	});
 });
 
 describe('checkOwnerPassword', () => {
