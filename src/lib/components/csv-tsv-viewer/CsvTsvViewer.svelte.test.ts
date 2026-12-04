@@ -543,6 +543,65 @@ describe("CsvTsvViewer", () => {
       }
     });
 
+    it("shows an error when the download cannot be prepared", async () => {
+      const saved = captureDownloads();
+      const create = vi
+        .spyOn(URL, "createObjectURL")
+        .mockImplementationOnce(() => {
+          throw new Error("out of memory");
+        });
+      try {
+        render(CsvTsvViewer, { data: SAMPLE_CSV });
+        await screen.findByRole("cell", { name: "INV-1001" });
+
+        await fireEvent.click(
+          within(await openMenu()).getByRole("menuitem", { name: "Download" }),
+        );
+        expect(
+          await screen.findByTestId("csv-download-error"),
+        ).toHaveTextContent("out of memory");
+        expect(saved).toHaveLength(0);
+        // The table stays usable, and a later download clears the error.
+        expect(screen.getByRole("cell", { name: "INV-1001" })).toBeVisible();
+        await fireEvent.click(
+          within(await openMenu()).getByRole("menuitem", { name: "Download" }),
+        );
+        await waitFor(() => expect(saved).toHaveLength(1));
+        expect(
+          screen.queryByTestId("csv-download-error"),
+        ).not.toBeInTheDocument();
+      } finally {
+        create.mockRestore();
+        saved.restore();
+      }
+    });
+
+    it("hides a failed download error once new data is loaded", async () => {
+      const saved = captureDownloads();
+      const create = vi
+        .spyOn(URL, "createObjectURL")
+        .mockImplementationOnce(() => {
+          throw new Error("out of memory");
+        });
+      try {
+        const { rerender } = render(CsvTsvViewer, { data: SAMPLE_CSV });
+        await screen.findByRole("cell", { name: "INV-1001" });
+        await fireEvent.click(
+          within(await openMenu()).getByRole("menuitem", { name: "Download" }),
+        );
+        await screen.findByTestId("csv-download-error");
+
+        await rerender({ data: "id,total\nINV-2002,5" });
+        await screen.findByRole("cell", { name: "INV-2002" });
+        expect(
+          screen.queryByTestId("csv-download-error"),
+        ).not.toBeInTheDocument();
+      } finally {
+        create.mockRestore();
+        saved.restore();
+      }
+    });
+
     it("uploads a file in place of data, and new data replaces it again", async () => {
       const { rerender } = render(CsvTsvViewer, {
         data: SAMPLE_CSV,

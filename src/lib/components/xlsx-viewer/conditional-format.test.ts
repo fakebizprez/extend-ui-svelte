@@ -264,3 +264,30 @@ describe('evaluateConditionalFormats', () => {
 		expect(result.size).toBe(0);
 	});
 });
+
+describe('evaluateConditionalFormats in a 1904 date system workbook', () => {
+	it('counts dates from 1904-01-01, for timePeriod rules and the date functions', () => {
+		// Serial 44538 is 2025-12-09 in the 1904 system (46000 in the 1900 system).
+		const today = new Date(2025, 11, 9, 15, 30);
+		const dates = [44538, 46000];
+		const todayRule: XlsxConditionalRule = {
+			type: 'timePeriod',
+			timePeriod: 'today',
+			priority: 1,
+			ranges: [range(0, 0, 1, 0)],
+			formulas: [],
+			style: HIT
+		};
+		const formulaRule: XlsxConditionalRule = {
+			type: 'expression',
+			priority: 2,
+			ranges: [range(0, 0, 1, 0)],
+			formulas: ['AND(YEAR(A1)=2025,A1=TODAY())'],
+			style: HIT
+		};
+		const keys = (rule: XlsxConditionalRule) =>
+			hits(evaluateConditionalFormats([rule], (row) => dates[row] ?? null, 2, 1, today, true));
+		expect(keys(todayRule)).toEqual(['0:0']);
+		expect(keys(formulaRule)).toEqual(['0:0']);
+	});
+});

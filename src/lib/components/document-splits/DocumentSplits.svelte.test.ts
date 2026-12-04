@@ -462,10 +462,9 @@ describe('DocumentSplits', () => {
 			setup();
 			render(DocumentSplits, { ...REQUIRED, splits: SPLITS, pdfUrl: '/fixtures/sample.pdf' });
 
-			// Nothing is near the viewport yet: no page renders.
-			await new Promise((resolve) => setTimeout(resolve, 20));
-			expect(pdfMock.rendered).toEqual([]);
-
+			// Nothing else is near the viewport. Pages render one at a time from the
+			// shared document in request order, so a page rendered without being in
+			// view would already be listed once page 3 renders.
 			scrollIntoView(screen.getByTestId('split-page-page-3'));
 			await vi.waitFor(() => expect(pdfMock.rendered).toContain(3));
 			expect(new Set(pdfMock.rendered)).toEqual(new Set([3]));

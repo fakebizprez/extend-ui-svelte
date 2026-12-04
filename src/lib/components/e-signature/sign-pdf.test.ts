@@ -1,7 +1,15 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Unit tests for the framework-free e-signature PDF helpers (node project).
 import { describe, expect, it } from 'vitest';
-import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
+import {
+	decodePDFRawStream,
+	degrees,
+	PDFArray,
+	PDFDict,
+	PDFDocument,
+	PDFName,
+	PDFRawStream
+} from 'pdf-lib';
 import type { SignatureField } from './fields.js';
 import {
 	clampPage,
@@ -71,7 +79,9 @@ function multiply(m: Matrix, n: Matrix): Matrix {
 }
 
 /** Every image drawn on a page, as the unit square mapped through the CTM. */
-function drawnImages(content: string): { name: string; x: number; y: number; width: number; height: number }[] {
+function drawnImages(
+	content: string
+): { name: string; x: number; y: number; width: number; height: number; ctm: Matrix }[] {
 	const images = [];
 	const stack: Matrix[] = [];
 	let ctm = IDENTITY;
@@ -82,7 +92,7 @@ function drawnImages(content: string): { name: string; x: number; y: number; wid
 		else if (op === 'Q') ctm = stack.pop() ?? IDENTITY;
 		else if (op === 'cm') ctm = multiply(parts.slice(0, 6).map(Number) as Matrix, ctm);
 		else if (op === 'Do') {
-			images.push({ name: parts[0], x: ctm[4], y: ctm[5], width: ctm[0], height: ctm[3] });
+			images.push({ name: parts[0], x: ctm[4], y: ctm[5], width: ctm[0], height: ctm[3], ctm });
 		}
 	}
 	return images;
@@ -300,6 +310,113 @@ describe('stampSignedFields', () => {
 		await expect(stampSignedFields(pdfBytes, [signatureField({ page: 2 })])).rejects.toThrow(
 			RangeError
 		);
+	});
+});
+
+/** User-space bounds of the unit square mapped through a matrix. */
+function bounds(m: Matrix): { left: number; bottom: number; right: number; top: number } {
+	const xs = [0, 1, 0, 1].map((u, i) => m[0] * u + m[2] * [0, 0, 1, 1][i] + m[4]);
+	const ys = [0, 1, 0, 1].map((u, i) => m[1] * u + m[3] * [0, 0, 1, 1][i] + m[5]);
+	return { left: Math.min(...xs), bottom: Math.min(...ys), right: Math.max(...xs), top: Math.max(...ys) };
+}
+
+/** The text matrix of every text run drawn on a page. */
+function textMatrices(content: string): Matrix[] {
+	return content
+		.split('\n')
+		.map((line) => line.trim().split(/\s+/))
+		.filter((parts) => parts.at(-1) === 'Tm')
+		.map((parts) => parts.slice(0, 6).map(Number) as Matrix);
+}
+
+async function pdfWithPage(setup: (page: ReturnType<PDFDocument['addPage']>) => void) {
+	const doc = await PDFDocument.create();
+	setup(doc.addPage([612, 792]));
+	return await doc.save();
+}
+
+// The viewer shows the CropBox turned clockwise by /Rotate (PDF.js getViewport),
+// so a field's 612x792 bbox is measured on that shown page.
+describe('stampSignedFields on rotated and cropped pages', () => {
+	// Top-left quarter-width band of the shown page: half its width, a tenth of its height.
+	const band = { x: 0, y: 0, width: 306, height: 79.2 };
+
+	it('stamps on a /Rotate 90 page where the field shows, turned upright', async () => {
+		const pdf = await pdfWithPage((page) => page.setRotation(degrees(90)));
+		const doc = await PDFDocument.load(await stampSignedFields(pdf, [signatureField({ bbox: band })]));
+
+		const [image] = drawnImages(pageContent(doc, 0));
+		// Shown 792x612: the band is 396 wide, 61.2 tall. Its top-left is the
+		// unrotated bottom-left, and "right" on screen is "up" in the file.
+		const box = bounds(image.ctm);
+		expect(box.left).toBeCloseTo(0, 5);
+		expect(box.right).toBeCloseTo(61.2, 5);
+		expect(box.bottom).toBeCloseTo(0, 5);
+		expect(box.top).toBeCloseTo(396, 5);
+		// Image x axis runs along +y (upright on screen), y axis along -x.
+		expect(image.ctm.slice(0, 4).map((v) => Math.round(v))).toEqual([0, 396, -61, 0]);
+	});
+
+	it('stamps on /Rotate 270 and 180 pages where the field shows', async () => {
+		const at270 = await PDFDocument.load(
+			await stampSignedFields(
+				await pdfWithPage((page) => page.setRotation(degrees(270))),
+				[signatureField({ bbox: band })]
+			)
+		);
+		// Shown top-left is the unrotated top-right corner.
+		expect(bounds(drawnImages(pageContent(at270, 0))[0].ctm)).toEqual({
+			left: expect.closeTo(612 - 61.2, 5),
+			right: expect.closeTo(612, 5),
+			bottom: expect.closeTo(792 - 396, 5),
+			top: expect.closeTo(792, 5)
+		});
+
+		const at180 = await PDFDocument.load(
+			await stampSignedFields(
+				await pdfWithPage((page) => page.setRotation(degrees(180))),
+				[signatureField({ bbox: band })]
+			)
+		);
+		expect(bounds(drawnImages(pageContent(at180, 0))[0].ctm)).toEqual({
+			left: expect.closeTo(306, 5),
+			right: expect.closeTo(612, 5),
+			bottom: expect.closeTo(0, 5),
+			top: expect.closeTo(79.2, 5)
+		});
+	});
+
+	it('stamps relative to a CropBox inset from the MediaBox', async () => {
+		const pdf = await pdfWithPage((page) => page.setCropBox(100, 200, 306, 396));
+		const doc = await PDFDocument.load(
+			await stampSignedFields(pdf, [
+				signatureField({ bbox: { x: 306, y: 396, width: 306, height: 396 } })
+			])
+		);
+		// The bottom-right quarter of the shown crop area.
+		expect(drawnImages(pageContent(doc, 0))[0]).toMatchObject({
+			x: 253,
+			y: 200,
+			width: 153,
+			height: 198
+		});
+	});
+
+	it('writes a date on a /Rotate 90 page inside the field, turned upright', async () => {
+		const pdf = await pdfWithPage((page) => page.setRotation(degrees(90)));
+		const doc = await PDFDocument.load(
+			await stampSignedFields(pdf, [
+				signatureField({ type: 'date', imageDataUrl: undefined, value: '12/3/2026', bbox: band })
+			])
+		);
+		const [tm] = textMatrices(pageContent(doc, 0));
+		// Baseline runs along +y, glyphs grow toward -x.
+		expect(tm.slice(0, 4).map((v) => Math.round(v))).toEqual([0, 1, -1, 0]);
+		// Origin sits inside the field's file-space box x 0..61.2, y 0..396.
+		expect(tm[4]).toBeGreaterThan(0);
+		expect(tm[4]).toBeLessThan(61.2);
+		expect(tm[5]).toBeGreaterThan(0);
+		expect(tm[5]).toBeLessThan(10);
 	});
 });
 

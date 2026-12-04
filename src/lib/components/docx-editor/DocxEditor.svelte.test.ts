@@ -10,6 +10,12 @@ import { blocksToEditorHtml, elementToBlocks } from './export.js';
 import { DocxEditorPreview } from './index.js';
 import { paragraphText, type ParagraphNode } from './model.js';
 import { openDocxPackage } from './package.js';
+
+// Pass-through spy, so a test can await a load the editor has abandoned.
+vi.mock('./package.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('./package.js')>();
+	return { ...actual, openDocxPackage: vi.fn(actual.openDocxPackage) };
+});
 import { writeDomSelection } from './render.js';
 
 /** Required upstream props: dark mode is parent-controlled. */
@@ -159,11 +165,16 @@ describe('DocxEditor', () => {
 				await gate;
 				return respond(FILES[url]);
 			});
+			const parse = vi.mocked(openDocxPackage);
+			parse.mockClear();
 			const { rerender } = render(DocxEditor, { ...DARK, src: 'https://example.com/rich.docx' });
 			await screen.findByTestId('docx-editor-loading');
 			await rerender({ ...DARK, src: undefined });
 			release();
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			// Let the abandoned load finish parsing, then flush the handlers chained after it.
+			await vi.waitFor(() => expect(parse).toHaveBeenCalledOnce());
+			await expect(parse.mock.results[0].value).resolves.toBeTruthy();
+			await new Promise((resolve) => setTimeout(resolve, 0));
 			expect(screen.getByText('Upload a DOCX to edit')).toBeVisible();
 			expect(content()).toBeEmptyDOMElement();
 		});
@@ -357,19 +368,57 @@ describe('DocxEditor', () => {
 	});
 
 	describe('images', () => {
-		it('inserts an image file and resizes it from the width field', async () => {
-			await renderRich();
-			place(paragraphWith('Closing remarks'), 0);
+		/** jsdom never loads images: this stand-in loads when `load` is called with its natural size. */
+		let load: (width: number, height: number) => void;
+		beforeEach(() => {
+			class FakeImage {
+				naturalWidth = 0;
+				naturalHeight = 0;
+				onload: (() => void) | null = null;
+				onerror: (() => void) | null = null;
+				set src(_url: string) {
+					load = (width, height) => {
+						this.naturalWidth = width;
+						this.naturalHeight = height;
+						this.onload?.();
+					};
+				}
+			}
+			vi.stubGlobal('Image', FakeImage);
+		});
+
+		async function chooseImage(): Promise<void> {
 			const png = new File([RICH.slice(0, 64)], 'chart.png', { type: 'image/png' });
 			await fireEvent.change(screen.getByTestId('docx-editor-image-input'), {
 				target: { files: [png] }
 			});
-			await vi.waitFor(() => expect(content().querySelectorAll('img')).toHaveLength(2), {
-				timeout: 3000
+			await vi.waitFor(() => expect(load).toBeTypeOf('function'));
+		}
+
+		it('keeps the natural aspect ratio of an image that loads slowly', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			onTestFinished(() => {
+				vi.useRealTimers();
 			});
+			await chooseImage();
+			await vi.advanceTimersByTimeAsync(2000);
+			load(400, 100);
+			vi.useRealTimers();
+			await vi.waitFor(() => expect(content().querySelectorAll('img')).toHaveLength(2));
+			const added = paragraphWith('Closing').querySelector('img')!;
+			expect([added.style.width, added.style.height]).toEqual(['400px', '100px']);
+		});
+
+		it('inserts an image file and resizes it from the width field', async () => {
+			await renderRich();
+			place(paragraphWith('Closing remarks'), 0);
+			await chooseImage();
+			load(320, 240);
+			await vi.waitFor(() => expect(content().querySelectorAll('img')).toHaveLength(2));
 			const added = paragraphWith('Closing').querySelector('img')!;
 			expect(added.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
-			// jsdom cannot decode images: the 320x240 fallback size applies.
 			expect(added.style.width).toBe('320px');
 
 			await fireEvent.click(added);

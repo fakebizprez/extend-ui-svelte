@@ -448,10 +448,12 @@
 		return String(value);
 	}
 
+	const date1904 = $derived(Boolean(workbookCache?.workbook.Workbook?.WBProps?.date1904));
+
 	function displayAt(row: number, col: number): string {
 		const value = activeEvaluator(row, col);
 		return typeof value === 'number'
-			? formatNumber(value, numberFormatAt(row, col), ssf)
+			? formatNumber(value, numberFormatAt(row, col), ssf, date1904)
 			: valueText(value ?? null);
 	}
 
@@ -1724,16 +1726,14 @@
 	/**
 	 * Writes the edits into the original package so the file keeps its
 	 * formatting; SheetJS rewrites the workbook (values and formulas only)
-	 * when the source is not an .xlsx package, e.g. .xls or .ods.
+	 * when the source is not an .xlsx package, e.g. .xls or .ods. A failed
+	 * patch of an .xlsx source throws rather than dropping its styles.
 	 */
 	async function exportBytes(): Promise<Uint8Array> {
-		const source = workbookCache?.bytes;
-		if (source) {
-			try {
-				return await patchWorkbookBytes(source, sheetNames.map(sheetPatch), { sheetNames });
-			} catch {
-				// Fall through to the SheetJS writer.
-			}
+		const cache = workbookCache;
+		// SheetJS sets bookType 'xlsx' for .xlsx and .xlsm packages only.
+		if (cache && cache.workbook.bookType === 'xlsx') {
+			return patchWorkbookBytes(cache.bytes, sheetNames.map(sheetPatch), { sheetNames });
 		}
 		return sheetsToXlsxBytes(editableSheets());
 	}

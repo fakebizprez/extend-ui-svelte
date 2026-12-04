@@ -572,12 +572,28 @@ export function evaluateCell(
 const QUOTED_PATTERN = /("(?:[^"]|"")*"|'(?:[^']|'')*')/;
 const A1_PATTERN =
   /(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])/g;
+const COLUMN_RANGE_PATTERN =
+  /(?<![A-Za-z0-9_.$:])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.(:!])/g;
+const ROW_RANGE_PATTERN =
+  /(?<![A-Za-z0-9_.$:])(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_.(:])/g;
+const BROKEN_RANGE_PATTERN =
+  /#REF!:(?:#REF!|\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)|\$?[A-Za-z]{1,3}\$?[1-9][0-9]*:#REF!/g;
+/** Last zero-based column (XFD) and row (1048576) of an Excel sheet. */
+const MAX_COL = 16_383;
+const MAX_ROW = 1_048_575;
+
+/** The index after the move, or null when it leaves the sheet. */
+function movedIndex(abs: string, index: number, offset: number, max: number): number | null {
+  const next = abs ? index : index + offset;
+  return next < 0 || next > max ? null : next;
+}
 
 /**
- * Moves a formula's relative A1 references by rows and columns, as Excel does
- * when a formula is filled or its row is sorted elsewhere. `$` parts stay put;
- * text in quotes and quoted sheet names are left alone. A reference pushed off
- * the sheet becomes #REF!.
+ * Moves a formula's relative references (A1 cells, whole columns such as
+ * A:A and whole rows such as 1:1) by rows and columns, as Excel does when a
+ * formula is filled or its row is sorted elsewhere. `$` parts stay put;
+ * text in quotes and quoted sheet names are left alone. A reference pushed
+ * off the sheet becomes #REF!.
  */
 export function shiftFormula(
   formula: string,
@@ -585,30 +601,44 @@ export function shiftFormula(
   colOffset: number,
 ): string {
   if (rowOffset === 0 && colOffset === 0) return formula;
+  const letter = (abs: string, index: number | null) =>
+    index === null ? null : `${abs}${columnIndexToLetter(index)}`;
+  const number = (abs: string, index: number | null) =>
+    index === null ? null : `${abs}${index + 1}`;
+  const range = (start: string | null, end: string | null) =>
+    start === null || end === null ? "#REF!" : `${start}:${end}`;
   return formula
     .split(QUOTED_PATTERN)
     .map((part, index) =>
       index % 2 === 1
         ? part
-        : part.replace(
-            A1_PATTERN,
-            (
-              _match,
-              colAbs: string,
-              letters: string,
-              rowAbs: string,
-              digits: string,
-            ) => {
-              const col = colAbs
-                ? columnLetterToIndex(letters)
-                : columnLetterToIndex(letters) + colOffset;
-              const row = rowAbs
-                ? Number(digits) - 1
-                : Number(digits) - 1 + rowOffset;
-              if (row < 0 || col < 0) return "#REF!";
-              return `${colAbs}${columnIndexToLetter(col)}${rowAbs}${row + 1}`;
-            },
-          ),
+        : part
+            .replace(
+              COLUMN_RANGE_PATTERN,
+              (_match, startAbs: string, start: string, endAbs: string, end: string) =>
+                range(
+                  letter(startAbs, movedIndex(startAbs, columnLetterToIndex(start), colOffset, MAX_COL)),
+                  letter(endAbs, movedIndex(endAbs, columnLetterToIndex(end), colOffset, MAX_COL)),
+                ),
+            )
+            .replace(
+              ROW_RANGE_PATTERN,
+              (_match, startAbs: string, start: string, endAbs: string, end: string) =>
+                range(
+                  number(startAbs, movedIndex(startAbs, Number(start) - 1, rowOffset, MAX_ROW)),
+                  number(endAbs, movedIndex(endAbs, Number(end) - 1, rowOffset, MAX_ROW)),
+                ),
+            )
+            .replace(
+              A1_PATTERN,
+              (_match, colAbs: string, letters: string, rowAbs: string, digits: string) => {
+                const col = letter(colAbs, movedIndex(colAbs, columnLetterToIndex(letters), colOffset, MAX_COL));
+                const row = number(rowAbs, movedIndex(rowAbs, Number(digits) - 1, rowOffset, MAX_ROW));
+                return col === null || row === null ? "#REF!" : `${col}${row}`;
+              },
+            )
+            // Excel drops the whole range, not just the end that left the sheet.
+            .replace(BROKEN_RANGE_PATTERN, "#REF!"),
     )
     .join("");
 }

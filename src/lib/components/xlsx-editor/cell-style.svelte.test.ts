@@ -45,4 +45,19 @@ describe('number formats', () => {
 		expect(formatNumber(1234.5, 'General', SSF)).toBe('1234.5');
 		expect(formatNumber(1234.5, '0.00', null)).toBe('1234.5');
 	});
+
+	it('prints dates from the 1900 system, or the 1904 system when the workbook uses it', () => {
+		expect(formatNumber(45000, 'yyyy-mm-dd', SSF)).toBe('2023-03-15');
+		expect(formatNumber(45000, 'yyyy-mm-dd', SSF, false)).toBe('2023-03-15');
+		expect(formatNumber(45000, 'yyyy-mm-dd', SSF, true)).toBe('2027-03-16');
+		expect(formatNumber(0, 'yyyy-mm-dd', SSF, true)).toBe('1904-01-01');
+	});
+
+	it('picks the section for negatives, prints text as is, and counts elapsed hours', () => {
+		expect(formatNumber(1234, '#,##0;[Red]-#,##0', SSF)).toBe('1,234');
+		expect(formatNumber(-1234, '#,##0;[Red]-#,##0', SSF)).toBe('-1,234');
+		expect(formatNumber(12.5, '@', SSF)).toBe('12.5');
+		expect(formatNumber(1.5, '[h]:mm', SSF)).toBe('36:00');
+		expect(formatNumber(1.5, '[h]:mm', SSF, true)).toBe('36:00');
+	});
 });

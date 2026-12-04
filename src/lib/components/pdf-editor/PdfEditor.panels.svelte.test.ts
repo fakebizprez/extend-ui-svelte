@@ -357,6 +357,44 @@ describe('Security dialog', () => {
 		expect(saved.context.trailerInfo.Encrypt).toBeUndefined();
 	});
 
+	it("does not carry one document's pending protection into the next document", async () => {
+		const { onSave } = catchDownloads();
+		const first = await realPdf();
+		const { rerender } = render(PdfEditor, { src: first, defaultZoom: 1, onSave });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const dialog = screen.getByRole('dialog', { name: 'Security' });
+		await fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Require a password to open the document' }));
+		await fireEvent.input(within(dialog).getByLabelText('Password'), { target: { value: 'secret' } });
+		await fireEvent.input(within(dialog).getByLabelText('Confirm password'), { target: { value: 'secret' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply protection' }));
+
+		// Open a different document in the same editor.
+		await rerender({ src: await realPdf(), defaultZoom: 1, onSave });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const reopened = screen.getByRole('dialog', { name: 'Security' });
+		expect(within(reopened).getByTestId('pdf-editor-security-status')).toHaveTextContent('Not encrypted');
+		await fireEvent.click(within(reopened).getByRole('button', { name: 'Cancel' }));
+
+		// pdf-lib refuses encrypted files, so this load proves the download has no /Encrypt.
+		const doc = await PDFDocument.load(await savedBytes(onSave), { updateMetadata: false });
+		expect(doc.context.trailerInfo.Encrypt).toBeUndefined();
+	});
+
+	it('fails the load instead of blocking saves when the encryption check itself errors', async () => {
+		// PDF.js reports encryption, but reading the file's bytes for decryption fails (here: getData throws).
+		mockState.encrypted = true;
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const onDocumentLoadError = vi.fn();
+		const onDocumentLoadSuccess = vi.fn();
+		render(PdfEditor, { src: 'https://example.com/locked.pdf', onDocumentLoadError, onDocumentLoadSuccess });
+		await waitFor(() => expect(onDocumentLoadError).toHaveBeenCalledWith('getData: no bytes in this test.'));
+		expect(screen.getByRole('alert')).toHaveTextContent('getData: no bytes in this test.');
+		expect(onDocumentLoadSuccess).not.toHaveBeenCalled();
+		expect(screen.queryByText(/encryption is not supported/)).toBeNull();
+	});
+
 	it("keeps an encrypted file's limits until the owner password unlocks them, and saves it encrypted", async () => {
 		// encrypted-aes256.pdf: readers may print and copy, nothing else (see generate-pdf-encrypted.py).
 		const { onSave, onToast } = catchDownloads();

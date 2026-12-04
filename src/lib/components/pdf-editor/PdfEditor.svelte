@@ -179,6 +179,7 @@
 		reprotectPdf,
 		restrictFeatures,
 		unlockPdf,
+		UnsupportedEncryptionError,
 		type PdfEditorProtection,
 		type PdfSourceSecurity
 	} from './security.js';
@@ -502,6 +503,11 @@
 	// security.ts decrypts the standard security handler; a file under another one
 	// (public-key certificates) opens in PDF.js but cannot be saved.
 	const PROTECTED_MESSAGE = "This document's encryption is not supported, so it cannot be saved or printed.";
+	/** An export failure for the user: the fallback plus the cause (e.g. which form fields failed). */
+	function exportFailureMessage(failure: unknown, fallback: string): string {
+		if (!(failure instanceof Error) || !failure.message) return fallback;
+		return failure.message === PROTECTED_MESSAGE || failure.message === fallback ? failure.message : `${fallback} ${failure.message}`;
+	}
 
 	let engine: PdfEngine | null = $state.raw(null);
 	// svelte-ignore state_referenced_locally: `src` intentionally seeds the initial status only.
@@ -557,7 +563,7 @@
 	let searchResults: PdfEditorSearchResults = $state.raw({ matches: [], active: 0 });
 	// AcroForm fields, read with pdf-lib the first time Forms mode opens.
 	let sourceFormFields: PdfEditorFormField[] = $state.raw([]);
-	let formFieldsStatus: 'idle' | 'loading' | 'ready' = $state('idle');
+	let formFieldsStatus: 'idle' | 'loading' | 'ready' | 'error' = $state('idle');
 	// Upstream's form design mode, and the field selected in it.
 	let formDesign = $state(false);
 	let selectedField: string | null = $state(null);
@@ -1653,7 +1659,7 @@
 				if (loaded !== source) return;
 				console.warn('pdf-editor: could not read the form fields.', failure);
 				sourceFormFields = [];
-				formFieldsStatus = 'ready';
+				formFieldsStatus = 'error';
 			});
 		formFieldsLoad = { source, done };
 		return done;
@@ -1817,6 +1823,9 @@
 		saveBlocked = false;
 		sourceSecurity = null;
 		sourceProtectionRemoved = false;
+		// Protection set for the previous document must not be written into this one.
+		protection = null;
+		securityDialogOpen = false;
 		attachmentEdits = { added: [], removed: [] };
 		pageSizes = [];
 		sourceFormFields = [];
@@ -1856,6 +1865,8 @@
 					if (security) source = { kind: 'bytes', bytes: unlocked.bytes, name: source.name };
 				}
 			} catch (failure) {
+				// Only an encryption security.ts cannot decrypt blocks saving; any other failure fails the load.
+				if (!(failure instanceof UnsupportedEncryptionError)) throw failure;
 				console.error(failure);
 				blocked = true;
 			}
@@ -2283,7 +2294,7 @@
 			notify(`Extracted ${indices.length} page${indices.length === 1 ? '' : 's'}.`, 'success');
 		} catch (failure) {
 			console.error(failure);
-			notify(failure instanceof Error && failure.message === PROTECTED_MESSAGE ? PROTECTED_MESSAGE : 'Extract pages failed.', 'error');
+			notify(exportFailureMessage(failure, 'Extract pages failed.'), 'error');
 		} finally {
 			assembling = null;
 		}
@@ -2409,7 +2420,7 @@
 			captured = { pageNumber: page.sourcePage, blob };
 		} catch (failure: unknown) {
 			console.error(failure);
-			notify('The area could not be captured.', 'error');
+			notify(exportFailureMessage(failure, 'The area could not be captured.'), 'error');
 		} finally {
 			capturing = false;
 		}
@@ -2516,7 +2527,7 @@
 			onSave?.({ buffer, fileName: name });
 		} catch (failure: unknown) {
 			console.error(failure);
-			exportError = saveBlocked ? PROTECTED_MESSAGE : 'The document could not be saved.';
+			exportError = saveBlocked ? PROTECTED_MESSAGE : exportFailureMessage(failure, 'The document could not be saved.');
 		} finally {
 			exporting = false;
 		}
@@ -2880,8 +2891,8 @@
 			</p>
 		</div>
 	{:else}
-		{#if exportError}
-			<div class="pdf-editor-state pdf-editor-error" role="alert">{exportError}</div>
+		{#if exportError || saveBlocked}
+			<div class="pdf-editor-state pdf-editor-error" role="alert">{exportError || PROTECTED_MESSAGE}</div>
 		{/if}
 		{#if notice}
 			<div class="pdf-editor-notice" data-tone={notice.tone} role={notice.tone === 'error' ? 'alert' : 'status'}>
@@ -3173,6 +3184,8 @@
 							onPlace={togglePlacement}
 							onDelete={deleteSignature}
 						/>
+					{:else if sidePanel === 'forms' && formFieldsStatus === 'error'}
+						<div class="pdf-editor-state pdf-editor-error" role="alert">The form fields could not be read.</div>
 					{:else if sidePanel === 'forms'}
 						<PdfEditorFormsPanel
 							fields={formFields}

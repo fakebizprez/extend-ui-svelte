@@ -254,6 +254,90 @@ describe('FileSystem', () => {
 		expect(loadChildren).toHaveBeenCalledWith({ cursor: 'page-2', path: 'remote/' });
 	});
 
+	it('shows a retry when a later page of a lazy folder fails, and resumes from that page', async () => {
+		let failPage2 = true;
+		const loadChildren = vi.fn(async ({ cursor, path }: FileSystemLoadChildrenArgs) => {
+			if (!cursor) return { items: [{ kind: 'file' as const, path: `${path}a.txt` }], nextCursor: 'page-2' };
+			if (failPage2) throw new Error('network');
+			return { items: [{ kind: 'file' as const, path: `${path}b.txt` }] };
+		});
+		render(FileSystem, {
+			items: [{ kind: 'folder', path: 'remote/', hasChildren: true }],
+			loadChildren
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(/could not be loaded/i);
+		expect(optionNames()).toEqual(['a.txt']);
+
+		failPage2 = false;
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(optionNames()).toEqual(['a.txt', 'b.txt']));
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(loadChildren).toHaveBeenLastCalledWith({ cursor: 'page-2', path: 'remote/' });
+		expect(loadChildren).toHaveBeenCalledTimes(3);
+	});
+
+	it('retries an incomplete lazy folder when it is opened again', async () => {
+		let fail = true;
+		const loadChildren = vi.fn(async ({ cursor, path }: FileSystemLoadChildrenArgs) => {
+			if (!cursor) return { items: [{ kind: 'file' as const, path: `${path}a.txt` }], nextCursor: 'page-2' };
+			if (fail) throw new Error('network');
+			return { items: [{ kind: 'file' as const, path: `${path}b.txt` }] };
+		});
+		render(FileSystem, {
+			items: [{ kind: 'folder', path: 'remote/', hasChildren: true }],
+			loadChildren
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		await screen.findByRole('alert');
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+		fail = false;
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		await vi.waitFor(() => expect(optionNames()).toEqual(['a.txt', 'b.txt']));
+	});
+
+	it('ignores a file URL that resolves after a newer open or after navigation', async () => {
+		const pending = new Map<string, (url: string) => void>();
+		const getFileUrl = vi.fn(
+			(file: { path: string }) =>
+				new Promise<string>((resolve) => pending.set(file.path, resolve))
+		);
+		const onFileOpen = vi.fn();
+		render(FileSystem, {
+			items: [
+				{ kind: 'folder', path: 'docs/' },
+				{ kind: 'file', path: 'slow.pdf' },
+				{ kind: 'file', path: 'fast.pdf' },
+				{ kind: 'file', path: 'third.pdf' }
+			],
+			getFileUrl,
+			onFileOpen
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'slow.pdf' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'fast.pdf' }));
+		pending.get('fast.pdf')!('/signed/fast.pdf');
+		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(1));
+		pending.get('slow.pdf')!('/signed/slow.pdf');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(onFileOpen).toHaveBeenCalledTimes(1);
+		expect(onFileOpen.mock.calls[0][1]).toBe('/signed/fast.pdf');
+
+		// A third file opens, then the user navigates away before it resolves.
+		pending.clear();
+		getFileUrl.mockClear();
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'docs' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'third.pdf' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'docs' }));
+		pending.get('third.pdf')!('/signed/third.pdf');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(onFileOpen).toHaveBeenCalledTimes(1);
+	});
+
 	it('collapses the toolbar below 560px: a View select and a Search button', async () => {
 		vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(500);
 		render(FileSystem, { items: ITEMS });

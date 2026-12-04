@@ -304,4 +304,43 @@ describe("shiftFormula", () => {
   it("turns a reference moved off the sheet into #REF!", () => {
     expect(shiftFormula("A1+B2", -1, 0)).toBe("#REF!+B1");
   });
+
+  it("turns references moved off the left or top edge into #REF!", () => {
+    expect(shiftFormula("A1+B2", 0, -1)).toBe("#REF!+A2");
+    expect(shiftFormula("$A1+A$1", -1, -1)).toBe("#REF!+#REF!");
+  });
+
+  it("turns a whole A1 range into #REF! when either end leaves the sheet", () => {
+    expect(shiftFormula("SUM(A1:B2)", -1, 0)).toBe("SUM(#REF!)");
+    expect(shiftFormula("SUM(B2:XFD3)", 0, 1)).toBe("SUM(#REF!)");
+    expect(shiftFormula("SUM(A2:B3)", -1, 0)).toBe("SUM(A1:B2)");
+  });
+
+  it("turns references moved past column XFD or row 1048576 into #REF!", () => {
+    expect(shiftFormula("XFC1+XFD1", 0, 1)).toBe("XFD1+#REF!");
+    expect(shiftFormula("A1048575+A1048576", 1, 0)).toBe("A1048576+#REF!");
+    expect(shiftFormula("$XFD$1048576", 5, 5)).toBe("$XFD$1048576");
+  });
+
+  it("moves only the relative parts of mixed absolute ranges", () => {
+    expect(shiftFormula("SUM($A1:B$2)", 2, 3)).toBe("SUM($A3:E$2)");
+  });
+
+  it("moves whole-column references, keeping $ columns", () => {
+    expect(shiftFormula("SUM(A:A)", 5, 1)).toBe("SUM(B:B)");
+    expect(shiftFormula("SUM($B:C)+Sheet2!D:E", 0, 2)).toBe("SUM($B:E)+Sheet2!F:G");
+    expect(shiftFormula("SUM(B:C)", 0, -2)).toBe("SUM(#REF!)");
+    expect(shiftFormula("SUM(XFD:XFD)", 0, 1)).toBe("SUM(#REF!)");
+  });
+
+  it("moves whole-row references, keeping $ rows", () => {
+    expect(shiftFormula("SUM(1:1)", 2, 7)).toBe("SUM(3:3)");
+    expect(shiftFormula("SUM(3:$5)*2", 1, 0)).toBe("SUM(4:$5)*2");
+    expect(shiftFormula("SUM(1:2)", -1, 0)).toBe("SUM(#REF!)");
+    expect(shiftFormula("SUM(1048576:1048576)", 1, 0)).toBe("SUM(#REF!)");
+  });
+
+  it("leaves numbers, decimals and A1 ranges for the A1 rules", () => {
+    expect(shiftFormula("A1:B2*1.5+10", 1, 1)).toBe("B2:C3*1.5+10");
+  });
 });

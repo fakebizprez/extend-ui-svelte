@@ -13,7 +13,9 @@ type TextItem = { str: string; hasEOL: boolean; x: number; y: number; width: num
 
 const mockState = vi.hoisted(() => ({
 	pageCount: 3,
-	text: [] as TextItem[][]
+	text: [] as TextItem[][],
+	/** getTextItems rejects, like a page whose text PDF.js cannot read. */
+	textError: false
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -26,7 +28,10 @@ vi.mock('../../engines/pdf/index.js', () => ({
 				return engine.pageCount;
 			},
 			getPageSizes: async () => Array.from({ length: mockState.pageCount }, () => ({ width: 612, height: 792 })),
-			getTextItems: async (page: number) => mockState.text[page - 1] ?? [],
+			getTextItems: async (page: number) => {
+				if (mockState.textError) throw new Error('text layer failed');
+				return mockState.text[page - 1] ?? [];
+			},
 			renderTextLayer: async () => {},
 			renderPage: async () => ({ width: 612, height: 792 }),
 			setCurrentPage: () => {},
@@ -46,6 +51,7 @@ function item(str: string, x: number, y: number): TextItem {
 beforeEach(() => {
 	mockState.pageCount = 3;
 	mockState.text = [];
+	mockState.textError = false;
 });
 
 afterEach(() => {
@@ -179,6 +185,16 @@ describe('search', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
 		expect(input.value).toBe('');
 		expect(screen.queryAllByTestId('pdf-search-highlight')).toHaveLength(0);
+	});
+
+	it('reports a failed search instead of no results when the text cannot be read', async () => {
+		mockState.textError = true;
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		render(PdfEditor, { src: SRC });
+		await ready();
+		const input = await openSearch();
+		await fireEvent.input(input, { target: { value: '4111' } });
+		await waitFor(() => expect(status()).toBe('Search failed'), { timeout: 2000 });
 	});
 
 	it('opens with mod+F and closes with Escape', async () => {
@@ -446,6 +462,15 @@ describe('forms', () => {
 		await fireEvent.click(screen.getByRole('option', { name: 'Page 2' }));
 		expect(await screen.findByRole('textbox', { name: 'notes' })).toBeInTheDocument();
 		expect(screen.getByRole('listbox', { name: 'colors' })).toBeInTheDocument();
+	});
+
+	it('shows an error in the Forms panel when the fields cannot be read', async () => {
+		vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))));
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		render(PdfEditor, { src: SRC, defaultMode: 'forms', defaultZoom: 1 });
+		await ready();
+		expect(await screen.findByText('The form fields could not be read.')).toHaveAttribute('role', 'alert');
+		expect(screen.queryByText('No form fields')).toBeNull();
 	});
 
 	it('typing in one field is one undo step; the Forms panel lists and clears fields', async () => {

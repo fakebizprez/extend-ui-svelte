@@ -320,7 +320,7 @@
 		let view = { grid, format };
 		for (const [name, sort] of Object.entries(tableSorts[sheetName] ?? {})) {
 			const table = format.tables.find((candidate) => candidate.name === name);
-			if (table) view = applyRowOrder(view.grid, view.format, tableRowOrder(view.grid.values, table, sort.col, sort.direction));
+			if (table) view = applyRowOrder(view.grid, view.format, tableRowOrder(view.grid.values, table, sort.col, sort.direction), table.range);
 		}
 		return view;
 	}
@@ -491,6 +491,8 @@
 	const styleViews = $derived(
 		(workbookCache?.formatting.styles ?? []).map((style) => cellStyleView(style, scale))
 	);
+	/** Whether the workbook counts date serials from 1904-01-01 (Mac Excel's date system). */
+	const date1904 = $derived(Boolean(workbookCache?.workbook.Workbook?.WBProps?.date1904));
 	/** Conditional formats of the shown sheet, by `row:col`. */
 	const conditional = $derived(
 		shown
@@ -498,7 +500,9 @@
 					sheetFormat.conditionalFormats,
 					(row, col) => shown.grid.values[row]?.[col] ?? null,
 					rows.length,
-					colCount
+					colCount,
+					undefined,
+					date1904
 				)
 			: new Map<string, ConditionalCellFormat>()
 	);
@@ -888,7 +892,9 @@
 			format.conditionalFormats,
 			(row, col) => grid.values[row]?.[col] ?? null,
 			grid.values.length,
-			grid.values.reduce((max, values) => Math.max(max, values.length), 0)
+			grid.values.reduce((max, values) => Math.max(max, values.length), 0),
+			undefined,
+			date1904
 		);
 		const plan = planSheetThumbnail({
 			used: usedRange(grid.values),
@@ -1328,6 +1334,7 @@
 	let searchResults = $state.raw<SearchResult[]>([]);
 	let activeResultIndex = $state(0);
 	let isSearching = $state(false);
+	let searchFailed = $state(false);
 	let searchRequest = 0;
 	let appliedResultKey = '';
 	let searchRoot: HTMLDivElement | null = $state(null);
@@ -1337,11 +1344,13 @@
 	const resultLabel = $derived(
 		isSearching
 			? 'Searching'
-			: !searchQuery
-				? 'No search'
-				: searchResults.length
-					? `${activeResultIndex + 1} / ${searchResults.length}`
-					: 'No results'
+			: searchFailed
+				? 'Search failed'
+				: !searchQuery
+					? 'No search'
+					: searchResults.length
+						? `${activeResultIndex + 1} / ${searchResults.length}`
+						: 'No results'
 	);
 
 	async function findResults(query: string): Promise<SearchResult[]> {
@@ -1371,6 +1380,7 @@
 		appliedResultKey = '';
 		searchQuery = query;
 		activeResultIndex = 0;
+		searchFailed = false;
 		if (!query) {
 			searchResults = [];
 			isSearching = false;
@@ -1382,7 +1392,9 @@
 				if (request === searchRequest) searchResults = results;
 			})
 			.catch(() => {
-				if (request === searchRequest) searchResults = [];
+				if (request !== searchRequest) return;
+				searchResults = [];
+				searchFailed = true;
 			})
 			.finally(() => {
 				if (request === searchRequest) isSearching = false;
@@ -1413,6 +1425,7 @@
 		searchResults = [];
 		activeResultIndex = 0;
 		isSearching = false;
+		searchFailed = false;
 		appliedResultKey = '';
 	}
 

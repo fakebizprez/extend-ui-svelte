@@ -913,12 +913,14 @@
 			const finish = (width: number, height: number) => {
 				if (settled) return;
 				settled = true;
+				clearTimeout(timer);
 				resolve(width > 0 && height > 0 ? { width, height } : { width: 320, height: 240 });
 			};
 			const img = new Image();
 			img.onload = () => finish(img.naturalWidth, img.naturalHeight);
 			img.onerror = () => finish(0, 0);
-			setTimeout(() => finish(0, 0), 300);
+			// Safety net only for a decode that never settles; large images can take seconds.
+			const timer = setTimeout(() => finish(0, 0), 30_000);
 			img.src = url;
 		});
 	}

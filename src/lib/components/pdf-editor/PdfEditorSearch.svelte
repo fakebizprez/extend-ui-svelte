@@ -52,6 +52,8 @@
 	let query = $state('');
 	let searching = $state(false);
 	let found: PdfTextMatch[] = $state.raw([]);
+	/** Some page's text could not be read, so "No results" would not be true. */
+	let failed = $state(false);
 	let active = $state(0);
 	let request = 0;
 
@@ -76,7 +78,9 @@
 				? 'Type to search'
 				: matches.length
 					? `${activeIndex + 1} / ${matches.length}`
-					: 'No results'
+					: failed
+						? 'Search failed'
+						: 'No results'
 	);
 
 	$effect(() => {
@@ -90,20 +94,27 @@
 		const eng = engine;
 		if (!text || !eng || pageCount === 0) {
 			found = [];
+			failed = false;
 			active = 0;
 			searching = false;
 			return;
 		}
 		searching = true;
-		// A page whose text cannot be read simply has no matches.
+		// A page whose text cannot be read has no matches, but the search is reported as failed.
+		let unreadable = false;
 		const items = await Promise.all(
 			Array.from({ length: pageCount }, (_, index) =>
 				Promise.resolve()
 					.then(() => eng.getTextItems(index + 1))
-					.catch((): PdfTextItem[] => [])
+					.catch((failure: unknown): PdfTextItem[] => {
+						console.warn(`pdf-editor: could not read the text of page ${index + 1}.`, failure);
+						unreadable = true;
+						return [];
+					})
 			)
 		);
 		if (current !== request) return;
+		failed = unreadable;
 		found = findTextMatches(items, text);
 		active = 0;
 		searching = false;
@@ -133,6 +144,7 @@
 		draft = '';
 		query = '';
 		searching = false;
+		failed = false;
 		found = [];
 		active = 0;
 	}

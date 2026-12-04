@@ -98,8 +98,16 @@ interface InlineBase {
 
 export interface TextInline extends InlineBase {
 	type: 'text';
-	/** Text with "\t" for tabs and "\n" for line breaks. */
+	/** Text with "\t" for tabs and "\n" for line breaks ("\f", rare, is a page break). */
 	text: string;
+}
+
+// Characters XML 1.0 forbids, except \v and \f, which export writes as breaks.
+const XML_ILLEGAL = /[\u0000-\u0008\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/** Drops characters XML 1.0 forbids (and unpaired surrogates); keeps \v and \f. */
+export function stripXmlIllegal(text: string): string {
+	return text.replace(XML_ILLEGAL, '');
 }
 
 export interface ImageInline extends InlineBase {

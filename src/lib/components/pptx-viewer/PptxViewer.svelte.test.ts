@@ -542,6 +542,54 @@ describe('PptxViewer', () => {
 		}
 	});
 
+	it('shows an error when the download fetch fails, then clears it on success', async () => {
+		vi.stubGlobal(
+			'URL',
+			Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:pptx'), revokeObjectURL: vi.fn() })
+		);
+		const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		try {
+			render(PptxViewer, { src: '/decks/quarterly' });
+			expect(await screen.findByTestId('slide-count')).toHaveTextContent('2');
+			const fetchMock = vi.fn(async () => ({ ok: false, status: 500, blob: async () => new Blob() }));
+			vi.stubGlobal('fetch', fetchMock);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			expect(await screen.findByTestId('pptx-download-error')).toHaveTextContent(
+				'Failed to download presentation (500)'
+			);
+			expect(click).not.toHaveBeenCalled();
+
+			fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() =>
+				expect(screen.getByTestId('pptx-download-error')).toHaveTextContent('Failed to fetch')
+			);
+
+			fetchMock.mockResolvedValueOnce({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() => expect(click).toHaveBeenCalledOnce());
+			expect(screen.queryByTestId('pptx-download-error')).not.toBeInTheDocument();
+		} finally {
+			click.mockRestore();
+		}
+	});
+
+	it('hides a failed download error once another deck is loaded', async () => {
+		const { rerender } = render(PptxViewer, { src: '/decks/quarterly' });
+		expect(await screen.findByTestId('slide-count')).toHaveTextContent('2');
+		vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500, blob: async () => new Blob() })));
+		try {
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await screen.findByTestId('pptx-download-error');
+
+			await rerender({ src: '/decks/annual' });
+			expect(screen.queryByTestId('pptx-download-error')).not.toBeInTheDocument();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('hides download and upload controls when disabled', async () => {
 		render(PptxViewer, { src: '/sample.pptx', showDownload: false, showUpload: false });
 

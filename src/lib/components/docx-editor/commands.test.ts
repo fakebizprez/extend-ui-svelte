@@ -26,6 +26,7 @@ import {
 	insertTableColumn,
 	insertTableRow,
 	insertText,
+	pasteText,
 	listChanges,
 	listComments,
 	rangeOf,
@@ -78,6 +79,14 @@ describe('typing and deleting', () => {
 		state = insertText(state, ',');
 		expect(text(state, 0)).toBe('Hello, world');
 		expect(state.selection).toEqual(caretAt(first.id, 6));
+	});
+
+	it('turns pasted \\v into a line break and drops characters XML 1.0 forbids', () => {
+		const first = createParagraph('');
+		const typed = insertText({ ...doc(first), selection: caretAt(first.id, 0) }, 'A\u000BB\u000CC\u0001D\uFFFFE\uD800F');
+		expect(text(typed, 0)).toBe('A\nB\u000CCDEF');
+		const pasted = pasteText({ ...doc(first), selection: caretAt(first.id, 0) }, 'x\u0002\ny');
+		expect([text(pasted, 0), text(pasted, 1)]).toEqual(['x', 'y']);
 	});
 
 	it('typed text takes the formatting of the text before the caret', () => {

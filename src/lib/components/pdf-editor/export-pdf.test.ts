@@ -1,9 +1,10 @@
 // MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	PDFArray,
 	PDFDict,
 	PDFDocument,
+	PDFForm,
 	PDFName,
 	PDFNumber,
 	PDFRawStream,
@@ -155,6 +156,44 @@ describe('exportEditorPdf: pages', () => {
 		const { bytes } = await exported(doc);
 		expect((await readFormFields(bytes)).map((field) => field.name)).toEqual(['name', 'agree']);
 	});
+	it('leaves no trace of a deleted page that outlines, links, named dests and the structure tree point at', async () => {
+		const MARKER = 'DELETED-PAGE-MARKER-7731';
+		const source = await PDFDocument.create();
+		const kept = source.addPage([600, 800]);
+		const gone = source.addPage([600, 800]);
+		const { context } = source;
+		// Uncompressed, so the marker would show in the saved bytes if the page survived.
+		gone.node.set(PDFName.of('Contents'), context.register(context.stream(`BT /F1 12 Tf 72 700 Td (${MARKER}) Tj ET`)));
+		const dest = () => context.obj([gone.ref, PDFName.of('Fit')]);
+		const outlines = context.nextRef();
+		const item = context.register(context.obj({ Title: PDFString.of('Gone'), Parent: outlines, Dest: dest() }));
+		context.assign(outlines, context.obj({ Type: 'Outlines', First: item, Last: item, Count: 1 }));
+		source.catalog.set(PDFName.of('Outlines'), outlines);
+		source.catalog.set(PDFName.of('Names'), context.obj({ Dests: context.obj({ Names: [PDFString.of('gone'), dest()] }) }));
+		source.catalog.set(PDFName.of('OpenAction'), dest());
+		const link = context.register(
+			context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [0, 0, 10, 10], A: { S: 'GoTo', D: dest() } })
+		);
+		kept.node.set(PDFName.of('Annots'), context.obj([link]));
+		const root = context.nextRef();
+		const element = context.register(context.obj({ S: 'P', P: root, Pg: gone.ref, K: 0 }));
+		context.assign(root, context.obj({ Type: 'StructTreeRoot', K: [element] }));
+		source.catalog.set(PDFName.of('StructTreeRoot'), root);
+		const sourceBytes = await source.save();
+		expect(new TextDecoder('latin1').decode(sourceBytes)).toContain(MARKER);
+
+		let doc = createDocumentState(2);
+		doc = withPages(doc, deleteEditPage(doc, 1));
+		const bytes = await exportEditorPdf(sourceBytes, doc);
+		expect(new TextDecoder('latin1').decode(bytes)).not.toContain(MARKER);
+		const pdf = await PDFDocument.load(bytes);
+		expect(pdf.getPageCount()).toBe(1);
+		const pageObjects = pdf.context
+			.enumerateIndirectObjects()
+			.filter(([, object]) => object instanceof PDFDict && object.get(PDFName.of('Type')) === PDFName.of('Page'));
+		expect(pageObjects).toHaveLength(1);
+		expect(await textOf(bytes)).toHaveLength(1);
+	});
 });
 
 describe('exportEditorPdf: form values', () => {
@@ -184,6 +223,41 @@ describe('exportEditorPdf: form values', () => {
 		);
 		const values = Object.fromEntries((await readFormFields(cleared)).map((field) => [field.name, field.value]));
 		expect(values).toMatchObject({ name: '', agree: 'Off', plan: 'Off' });
+	});
+
+	it('fails the save, naming the field, when a typed value cannot be written', async () => {
+		const source = await PDFDocument.load(await sourcePdf());
+		source.getForm().createCheckBox('ghost'); // no widget, so no on-value: check() cannot tick it
+		const doc = setFormValues(createDocumentState(3), { name: 'Ada', ghost: 'Yes' });
+		await expect(exportEditorPdf(await source.save(), doc)).rejects.toThrow(/"ghost"/);
+	});
+
+	it('fails the save when the form cannot be read but values were typed', async () => {
+		const source = await sourcePdf();
+		const spy = vi.spyOn(PDFDocument.prototype, 'getForm').mockImplementation(() => {
+			throw new Error('broken AcroForm');
+		});
+		try {
+			const doc = setFormValues(createDocumentState(3), { name: 'Ada' });
+			await expect(exportEditorPdf(source, doc)).rejects.toThrow(/form/i);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it('asks viewers to draw appearances when the default font cannot be loaded', async () => {
+		const source = await sourcePdf();
+		const spy = vi.spyOn(PDFForm.prototype, 'getDefaultFont').mockImplementation(() => {
+			throw new Error('no font');
+		});
+		try {
+			const bytes = await exportEditorPdf(source, setFormValues(createDocumentState(3), { name: 'Ada' }));
+			const pdf = await PDFDocument.load(bytes);
+			const acroForm = pdf.catalog.lookup(PDFName.of('AcroForm'), PDFDict);
+			expect(String(acroForm.get(PDFName.of('NeedAppearances')))).toBe('true');
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
 

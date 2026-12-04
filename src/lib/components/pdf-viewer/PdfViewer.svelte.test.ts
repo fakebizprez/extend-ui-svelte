@@ -24,6 +24,7 @@ const mockState = vi.hoisted(() => ({
 	loadError: null as Error | null,
 	// Text per page for search: one horizontal text item per string.
 	text: [] as string[][],
+	textError: false,
 	textLayers: [] as { page: number; scale: number; rotation: number }[],
 	renders: [] as { page: number; scale?: number; region?: { x: number; y: number } }[]
 }));
@@ -50,8 +51,9 @@ vi.mock('../../engines/pdf/index.js', () => ({
 				mockState.renders.push({ page, scale: options?.scale, region: options?.region });
 				return { width: 612, height: 792 };
 			},
-			getTextItems: async (page: number) =>
-				(mockState.text[page - 1] ?? []).map((str, line) => ({
+			getTextItems: async (page: number) => {
+				if (mockState.textError) throw new Error('text unavailable');
+				return (mockState.text[page - 1] ?? []).map((str, line) => ({
 					str,
 					hasEOL: true,
 					x: 72,
@@ -59,7 +61,8 @@ vi.mock('../../engines/pdf/index.js', () => ({
 					width: str.length * 6,
 					height: 12,
 					angle: 0
-				})),
+				}));
+			},
 			renderTextLayer: async (
 				page: number,
 				_container: HTMLElement,
@@ -98,6 +101,7 @@ beforeEach(() => {
 	mockState.loads = [];
 	mockState.loadError = null;
 	mockState.text = [];
+	mockState.textError = false;
 	mockState.textLayers = [];
 	mockState.renders = [];
 });
@@ -433,6 +437,31 @@ describe('PdfViewer', () => {
 		expect(alert.textContent).not.toContain('secret.pdf');
 	});
 
+	it('shows a password-protected state instead of the generic load error', async () => {
+		mockState.loadError = Object.assign(new Error('No password given'), { name: 'PasswordException' });
+		render(PdfViewer, { src: SRC });
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('This PDF is password protected and cannot be previewed.');
+	});
+
+	it('shows a visible error when the download fails', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { rerender } = render(PdfViewer, { src: SRC });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 3'))).toBeVisible();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('Unable to download the PDF.');
+		expect(logged).toHaveBeenCalled();
+
+		// A new document hides the previous document's download error.
+		await rerender({ src: 'https://example.com/files/other.pdf' });
+		await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+	});
+
 	it('applies pageClassName to the matching page wrapper', async () => {
 		const { container } = render(PdfViewer, {
 			src: SRC,
@@ -747,6 +776,22 @@ describe('PdfViewer thumbnails, page jump and search', () => {
 		expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('No search');
 	});
 
+	it('reports a search error when the page text cannot be read', async () => {
+		mockState.textError = true;
+		mockState.pageCount = 1;
+		render(PdfViewer, { src: SRC });
+		expect(await screen.findByText(pageIndicatorText('Page 1 of 1'))).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search text' }));
+		await fireEvent.input(screen.getByRole('searchbox', { name: 'Search text' }), {
+			target: { value: 'Invoice' }
+		});
+		await vi.waitFor(() =>
+			expect(screen.getByTestId('pdf-search-status')).toHaveTextContent('Search failed')
+		);
+		expect(screen.getByRole('button', { name: 'Next result' })).toBeDisabled();
+	});
+
 	it('renders a selectable text layer for each visible page at the current zoom and rotation', async () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		const { container } = render(PdfViewer, { src: SRC, height: 4000 });
@@ -914,9 +959,13 @@ describe('PdfViewer page pointer callbacks, scroll viewport, handle and tiling',
 		const viewport = screen.getByTestId('pdf-viewport');
 		viewport.scrollTop = 10;
 		await fireEvent.scroll(viewport);
-		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(tileKeys()).toEqual(['0:0', '1:0']);
-		expect(tileRenders()).toBe(before);
+		// Scrolling on to new tiles is the signal that rendering has settled: once
+		// those two land, any restart from the 10px scroll would already be counted.
+		viewport.scrollTop = 800;
+		await fireEvent.scroll(viewport);
+		await vi.waitFor(() => expect(tileKeys()).toEqual(['0:1', '1:1']));
+		expect(tileRenders()).toBe(before + 2);
 	});
 
 	it('keeps a single canvas per page at 100%', async () => {

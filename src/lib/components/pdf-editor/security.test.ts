@@ -27,7 +27,8 @@ import {
 	reprotectPdf,
 	restrictFeatures,
 	unlockFileKey,
-	unlockPdf
+	unlockPdf,
+	UnsupportedEncryptionError
 } from './security.js';
 
 async function samplePdf(): Promise<Uint8Array> {
@@ -189,6 +190,7 @@ describe('unlockPdf', () => {
 		const doc = await PDFDocument.load(await samplePdf());
 		doc.context.trailerInfo.Encrypt = doc.context.register(doc.context.obj({ Filter: 'Adobe.PubSec', V: 4, R: 4 }));
 		await expect(unlockPdf(await doc.save(), 'x')).rejects.toThrow('This encryption is not supported.');
+		await expect(unlockPdf(await doc.save(), 'x')).rejects.toBeInstanceOf(UnsupportedEncryptionError);
 	});
 
 	it('decrypts a file with an empty open password, keeping its permissions until the owner password', async () => {

@@ -3,8 +3,11 @@
 // through EmbedPDF (PDFium); this port rewrites the source PDF with pdf-lib:
 //
 // - Pages: kept, reordered and rotated in place; deleted pages are cut from
-//   the page tree and their objects dropped from the file.
+//   the page tree, every outline, link, named destination, open action and
+//   structure-tree reference to them is removed, and their objects are
+//   dropped from the file.
 // - Form values: written with pdf-lib's form API, appearances regenerated.
+//   A value that cannot be written fails the export, naming the field.
 // - Annotations: real PDF annotations (Highlight, Underline, StrikeOut,
 //   Squiggly, Ink, Square, Circle, Line, FreeText, Text, Stamp) with author
 //   (/T), color, opacity, contents and an appearance stream, so any viewer
@@ -575,12 +578,15 @@ async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Pr
 /* Forms                                                                                          */
 /* ---------------------------------------------------------------------------------------------- */
 
-function getForm(pdf: PDFDocument, lib: PdfLib): PDFForm | null {
+/** The document's form, or null without one. An unreadable form throws when values must be written. */
+function getForm(pdf: PDFDocument, lib: PdfLib, mustWrite = false): PDFForm | null {
 	// getForm() would add an empty AcroForm to documents without one.
 	if (!pdf.catalog.get(lib.PDFName.of('AcroForm'))) return null;
 	try {
 		return pdf.getForm();
-	} catch {
+	} catch (failure) {
+		if (mustWrite) throw new Error('The PDF form could not be read, so the form values cannot be saved.', { cause: failure });
+		console.warn('pdf-editor: the PDF form could not be read; its fields are saved as they are.', failure);
 		return null;
 	}
 }
@@ -598,6 +604,7 @@ function fieldValue(field: PDFField, lib: PdfLib): string {
 
 /** Write the values that differ from the document's own, like upstream's form plugin. */
 function fillForm(form: PDFForm, lib: PdfLib, values: PdfEditorFormValues): void {
+	const failed: Array<{ name: string; failure: unknown }> = [];
 	for (const [name, value] of Object.entries(values)) {
 		const field = form.getFieldMaybe(name);
 		if (!field || fieldValue(field, lib) === value) continue;
@@ -607,8 +614,11 @@ function fillForm(form: PDFForm, lib: PdfLib, values: PdfEditorFormValues): void
 				const text = max !== undefined ? value.slice(0, max) : value;
 				field.setText(text === '' ? undefined : text);
 			} else if (field instanceof lib.PDFCheckBox) {
-				if (value && value !== 'Off') field.check();
-				else field.uncheck();
+				if (value && value !== 'Off') {
+					field.check();
+					// pdf-lib skips check() on a box without an on-value.
+					if (!field.isChecked()) throw new Error('The checkbox has no checked state.');
+				} else field.uncheck();
 			} else if (field instanceof lib.PDFRadioGroup) {
 				if (field.getOptions().includes(value)) field.select(value);
 				else field.clear();
@@ -622,8 +632,14 @@ function fillForm(form: PDFForm, lib: PdfLib, values: PdfEditorFormValues): void
 				else field.clear();
 			}
 		} catch (failure) {
-			console.warn(`pdf-editor: could not write form field "${name}".`, failure);
+			failed.push({ name, failure });
 		}
+	}
+	if (failed.length) {
+		const names = failed.map(({ name }) => `"${name}"`).join(', ');
+		throw new Error(`Could not write form field${failed.length > 1 ? 's' : ''} ${names}.`, {
+			cause: failed.length > 1 ? failed.map(({ failure }) => failure) : failed[0]!.failure
+		});
 	}
 }
 
@@ -633,6 +649,7 @@ function updateAppearances(form: PDFForm, lib: PdfLib): void {
 	try {
 		font = form.getDefaultFont();
 	} catch {
+		form.acroForm.dict.set(lib.PDFName.of('NeedAppearances'), lib.PDFBool.True);
 		return;
 	}
 	let failed = false;
@@ -832,6 +849,47 @@ function rebuildPageTree(pdf: PDFDocument, lib: PdfLib, pages: PDFPage[]): void 
 	pdf.catalog.set(lib.PDFName.of('Pages'), treeRef);
 }
 
+/**
+ * Remove every reference to a deleted page reachable from the trailer: keys
+ * that point at the page (/P, /Pg, /Parent) or at a destination on it (/Dest,
+ * /D, /OpenAction, /Dests entries) go, array entries become null. Nothing then
+ * keeps the page, its content or the old page tree in the file.
+ */
+function unlinkPages(pdf: PDFDocument, lib: PdfLib, deleted: Set<PDFRef>): void {
+	if (deleted.size === 0) return;
+	const { context } = pdf;
+	const isDeleted = (value: PDFObject | undefined) => value instanceof lib.PDFRef && deleted.has(value);
+	const pointsAtDeleted = (value: PDFObject) => {
+		if (isDeleted(value)) return true;
+		// A destination: [page /XYZ ...], direct or indirect.
+		const target = value instanceof lib.PDFRef ? context.lookup(value) : value;
+		return target instanceof lib.PDFArray && target.size() > 0 && isDeleted(target.get(0));
+	};
+	const seen = new Set<PDFObject>();
+	const { Root, Info } = context.trailerInfo;
+	const stack: PDFObject[] = [Root, Info].filter((entry): entry is PDFObject => entry !== undefined);
+	while (stack.length) {
+		const entry = stack.pop()!;
+		const object = entry instanceof lib.PDFRef ? context.lookup(entry) : entry;
+		if (!object || seen.has(object)) continue;
+		seen.add(object);
+		if (object instanceof lib.PDFDict) {
+			for (const [key, value] of object.entries()) {
+				if (pointsAtDeleted(value)) object.delete(key);
+				else stack.push(value);
+			}
+		} else if (object instanceof lib.PDFArray) {
+			for (let index = 0; index < object.size(); index += 1) {
+				const value = object.get(index);
+				if (pointsAtDeleted(value)) object.set(index, lib.PDFNull);
+				else stack.push(value);
+			}
+		} else if (object instanceof lib.PDFStream) {
+			stack.push(object.dict);
+		}
+	}
+}
+
 /** Delete every indirect object the trailer cannot reach. */
 function collectGarbage(pdf: PDFDocument, lib: PdfLib): void {
 	const { context } = pdf;
@@ -917,7 +975,7 @@ export async function exportEditorPdf(
 
 	// Form design, values, then fields that would leave with deleted pages or sit under a mark.
 	if (doc.fields) applyFieldDesign(pdf, lib, doc.fields, sourcePages, matrices, keptSources);
-	const form = getForm(pdf, lib);
+	const form = getForm(pdf, lib, Object.keys(doc.formValues).length > 0);
 	if (form) {
 		fillForm(form, lib, doc.formValues);
 		const owners = widgetPageIndex(sourcePages, lib);
@@ -990,6 +1048,7 @@ export async function exportEditorPdf(
 		return page;
 	});
 	rebuildPageTree(pdf, lib, output);
+	unlinkPages(pdf, lib, new Set(sourcePages.filter((page) => !output.includes(page)).map((page) => page.ref)));
 	const firstPass = await saveCompact(pdf, lib, form);
 	if (marksByPage.size === 0) return firstPass;
 

@@ -281,13 +281,19 @@ export function fileMatchesFilter(file: FileEntry, filter: FileSystemFilter, now
 	return filter.operator === 'before' ? time <= cutoff : time >= cutoff;
 }
 
-/** Files must pass every active filter; `null` when no filter is active. */
+/**
+ * Files must pass every active filter; `null` when no filter is active.
+ * Without `now`, relative presets read the clock each time the filter runs.
+ */
 export function createFileFilter(
 	filters: FileSystemFilter[],
-	now: Date
+	now?: Date
 ): ((file: FileEntry) => boolean) | null {
 	if (filters.length === 0) return null;
-	return (file) => filters.every((filter) => fileMatchesFilter(file, filter, now));
+	return (file) => {
+		const at = now ?? new Date();
+		return filters.every((filter) => fileMatchesFilter(file, filter, at));
+	};
 }
 
 /** Checking or unchecking one MIME type in the file-type checklist. */

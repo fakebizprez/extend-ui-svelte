@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import FileSystem from './FileSystem.svelte';
+import FileSystemViewer from './FileSystemViewer.svelte';
 import type { FileSystemItem } from './types.js';
 
 vi.mock('../pdf-viewer/PdfViewer.svelte', async () => ({
@@ -127,6 +128,47 @@ describe('FileSystem built-in viewer', () => {
 
 		await fireEvent.dblClick(tile('notes.txt'));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load notes.txt');
+	});
+
+	it('recovers from a failed text load when the viewer gets a new URL', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (url: string) =>
+				url === '/bad.txt' ? new Response('', { status: 404 }) : new Response('second try')
+			)
+		);
+		const file = { kind: 'file' as const, path: 'notes.txt', key: 'notes.txt', name: 'notes.txt', parentPath: '' };
+		const view = render(FileSystemViewer, { file, kind: 'text', url: '/bad.txt' });
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load notes.txt');
+
+		await view.rerender({ file, kind: 'text', url: '/good.txt' });
+		expect(await screen.findByText('second try')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('does not open a slow file after a newer one was opened and closed', async () => {
+		const pending = new Map<string, (url: string) => void>();
+		const getFileUrl = vi.fn(
+			(file: { path: string }) => new Promise<string>((resolve) => pending.set(file.path, resolve))
+		);
+		render(FileSystem, {
+			items: [
+				{ kind: 'file', path: 'slow.png' },
+				{ kind: 'file', path: 'fast.png' }
+			],
+			getFileUrl
+		});
+
+		await fireEvent.dblClick(tile('slow.png'));
+		await fireEvent.dblClick(tile('fast.png'));
+		pending.get('fast.png')!('/signed/fast.png');
+		const dialog = await screen.findByRole('dialog', { name: 'fast.png' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		pending.get('slow.png')!('/signed/slow.png');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 	});
 
 	it('opens files without a built-in viewer in a new tab, like upstream', async () => {

@@ -181,6 +181,8 @@ function tokenize(formula: string): Token[] {
 /** Days from Excel's epoch (1899-12-30) to a date's local calendar day. */
 const EPOCH = Date.UTC(1899, 11, 30);
 const DAY_MS = 86_400_000;
+/** Days a 1904 date system serial lags the same day's 1900 system serial. */
+const DATE1904_OFFSET = 1462;
 const serialOf = (date: Date) =>
 	(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - EPOCH) / DAY_MS;
 const dateOf = (serial: number) => new Date(EPOCH + Math.floor(serial) * DAY_MS);
@@ -198,6 +200,8 @@ interface ExpressionContext {
 	baseRow: number;
 	baseCol: number;
 	today: Date;
+	/** Days added to a cell's serial to count it from 1899-12-30: 1462 for 1904 workbooks. */
+	dateOffset: number;
 	/**
 	 * Results of calls that read only `$`-pinned references, per formula and
 	 * call position, so AVERAGE($A$2:$A$500) runs once per rule, not per cell.
@@ -282,7 +286,7 @@ function evaluateCall(name: string, args: Argument[], context: ExpressionContext
 				: [toBoolean(arg)];
 		});
 	const text = (index: number) => textOf(value(index));
-	const date = (index: number) => dateOf(toNumber(value(index)));
+	const date = (index: number) => dateOf(toNumber(value(index)) + context.dateOffset);
 	const count = args.length;
 	switch (name) {
 		case 'AND':
@@ -361,11 +365,11 @@ function evaluateCall(name: string, args: Argument[], context: ExpressionContext
 			return index + 1;
 		}
 		case 'TODAY':
-			return serialOf(context.today);
+			return serialOf(context.today) - context.dateOffset;
 		case 'NOW': {
 			const { today } = context;
 			const seconds = today.getHours() * 3600 + today.getMinutes() * 60 + today.getSeconds();
-			return serialOf(today) + seconds / 86400;
+			return serialOf(today) - context.dateOffset + seconds / 86400;
 		}
 		case 'WEEKDAY':
 			return date(0).getUTCDay() + 1;
@@ -661,15 +665,18 @@ const position = (value: number, low: number, high: number) =>
  * The conditional formats of every cell that a rule touches, keyed by
  * zero-based `row:col`. `valueAt` gives a cell's value (blank as null);
  * ranges are clamped to `rowCount` by `colCount`. `today` dates the
- * timePeriod rules and TODAY().
+ * timePeriod rules and TODAY(); `date1904` counts date serials from
+ * 1904-01-01, as the workbook's date system says.
  */
 export function evaluateConditionalFormats(
 	rules: readonly XlsxConditionalRule[],
 	valueAt: (row: number, col: number) => CellValue,
 	rowCount: number,
 	colCount: number,
-	today: Date = new Date()
+	today: Date = new Date(),
+	date1904 = false
 ): Map<string, ConditionalCellFormat> {
+	const dateOffset = date1904 ? DATE1904_OFFSET : 0;
 	const formats = new Map<string, ConditionalCellFormat>();
 	const stopped = new Set<string>();
 	const ordered = [...rules].sort((a, b) => a.priority - b.priority);
@@ -702,6 +709,7 @@ export function evaluateConditionalFormats(
 				baseRow: base?.startRow ?? 0,
 				baseCol: base?.startCol ?? 0,
 				today,
+				dateOffset,
 				memo
 			});
 		try {
@@ -723,7 +731,7 @@ export function evaluateConditionalFormats(
 					if (!TIME_PERIODS.has(period)) break;
 					const todaySerial = serialOf(today);
 					matches = (value) =>
-						typeof value === 'number' && inTimePeriod(period, Math.floor(value), todaySerial);
+						typeof value === 'number' && inTimePeriod(period, Math.floor(value) + dateOffset, todaySerial);
 					break;
 				}
 				case 'containsText':

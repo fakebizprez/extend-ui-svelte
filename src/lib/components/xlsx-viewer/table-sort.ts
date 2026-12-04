@@ -71,41 +71,56 @@ export function tableRowOrder(
 	return new Map(rows.map((row, index) => [row, sorted[index] as number]));
 }
 
-function remapKeys<T>(record: Record<string, T>, sourceToView: Map<number, number>): Record<string, T> {
+type ColumnSpan = { startCol: number; endCol: number };
+
+function remapKeys<T>(
+	record: Record<string, T>,
+	sourceToView: Map<number, number>,
+	{ startCol, endCol }: ColumnSpan
+): Record<string, T> {
 	const result: Record<string, T> = {};
 	for (const [key, value] of Object.entries(record)) {
 		const separator = key.indexOf(':');
-		const row = Number(key.slice(0, separator));
-		const view = sourceToView.get(row);
+		const col = Number(key.slice(separator + 1));
+		const view =
+			col >= startCol && col <= endCol ? sourceToView.get(Number(key.slice(0, separator))) : undefined;
 		result[view === undefined ? key : `${view}${key.slice(separator)}`] = value;
 	}
 	return result;
 }
 
 /**
- * A copy of a sheet's grid and formatting with rows moved by `order` (view
- * row to source row): values, formulas, number-format text, cell styles and
- * rich text move; row heights and everything else stay.
+ * A copy of a sheet's grid and formatting with the cells of `columns` (the
+ * table's columns) moved by `order` (view row to source row), as Excel sorts
+ * a table: values, formulas, number-format text, cell styles and rich text
+ * move; cells outside the table, row heights and everything else stay.
  */
 export function applyRowOrder(
 	grid: XlsxSheetGrid,
 	format: XlsxSheetFormatting,
-	order: Map<number, number>
+	order: Map<number, number>,
+	columns: ColumnSpan
 ): { grid: XlsxSheetGrid; format: XlsxSheetFormatting } {
 	const sourceToView = new Map([...order].map(([view, source]) => [source, view]));
 	const values = grid.values.slice();
-	for (const [view, source] of order) values[view] = grid.values[source] ?? [];
+	for (const [view, source] of order) {
+		const row = (grid.values[view] ?? []).slice();
+		for (let col = columns.startCol; col <= columns.endCol; col += 1) {
+			row[col] = grid.values[source]?.[col] ?? null;
+		}
+		values[view] = row;
+	}
 	return {
 		grid: {
 			...grid,
 			values,
-			formulas: remapKeys(grid.formulas, sourceToView),
-			formatted: remapKeys(grid.formatted, sourceToView)
+			formulas: remapKeys(grid.formulas, sourceToView, columns),
+			formatted: remapKeys(grid.formatted, sourceToView, columns)
 		},
 		format: {
 			...format,
-			cellStyles: remapKeys(format.cellStyles, sourceToView),
-			richText: remapKeys(format.richText, sourceToView)
+			cellStyles: remapKeys(format.cellStyles, sourceToView, columns),
+			richText: remapKeys(format.richText, sourceToView, columns)
 		}
 	};
 }

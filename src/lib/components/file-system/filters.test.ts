@@ -1,8 +1,9 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	applyCustomDateRange,
 	calendarMonthCells,
+	createFileFilter,
 	DATE_FILTER_PRESETS,
 	DATE_RANGE_DIALOG_PRESETS,
 	dateFilterPresetCutoff,
@@ -141,6 +142,22 @@ describe('date filters', () => {
 		expect(fileMatchesFilter(file('none'), after, NOW)).toBe(false);
 		const created = { ...after, type: 'dateCreated' as const };
 		expect(fileMatchesFilter(file('c', { createdAt: '2026-06-14T00:00:00Z' }), created, NOW)).toBe(true);
+	});
+
+	it('reads the clock each time the filter runs when no now is given', () => {
+		const after: FileSystemFilter = { id: 'f', operator: 'after', type: 'dateModified', value: ['1 day ago'] };
+		const recent = file('recent', { updatedAt: '2026-06-15T00:00:00Z' });
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(NOW);
+			const matches = createFileFilter([after])!;
+			expect(matches(recent)).toBe(true);
+			// Two days later the same filter no longer counts the file as recent.
+			vi.setSystemTime(new Date('2026-06-17T12:00:00Z'));
+			expect(matches(recent)).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('stores custom ranges as two ISO bounds and keeps "not in range"', () => {

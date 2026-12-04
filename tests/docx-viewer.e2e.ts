@@ -106,6 +106,23 @@ test('an upload made while the src is still loading is not overwritten by the la
 	await page.route('**/fixtures/sample.docx', (route) => {
 		held.push(route);
 	});
+	// Every load renders into its own detached element, and docx-preview's
+	// wrapper is appended there only once that render is done. Count the ones
+	// carrying the src text, so the test knows when the stale render finished.
+	await page.addInitScript((marker) => {
+		const append = Node.prototype.appendChild;
+		Node.prototype.appendChild = function <T extends Node>(this: Node, node: T): T {
+			if (
+				node instanceof Element &&
+				node.classList.contains('docx-wrapper') &&
+				node.textContent?.includes(marker)
+			) {
+				const counter = window as { __srcRenders?: number };
+				counter.__srcRenders = (counter.__srcRenders ?? 0) + 1;
+			}
+			return append.call(this, node) as T;
+		};
+	}, EXPECTED_TEXT);
 	await page.goto('/docx-viewer');
 	await waitForSettledNavigation(page);
 	await expect(page.getByRole('status')).toContainText('Loading document', { timeout: 20000 });
@@ -124,8 +141,14 @@ test('an upload made while the src is still loading is not overwritten by the la
 	await page.unroute('**/fixtures/sample.docx');
 	for (const route of held) await route.continue().catch(() => {});
 	await srcResponse;
-	// No visible signal marks the stale render finishing, so give it time to land.
-	await page.waitForTimeout(1500);
+	// Wait until the stale src render has finished in its own element.
+	await expect
+		.poll(() => page.evaluate(() => (window as { __srcRenders?: number }).__srcRenders ?? 0), {
+			timeout: 20000
+		})
+		.toBeGreaterThan(0);
+	// Let its .then (where a stale render could commit) and the DOM update run.
+	await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve))));
 
 	await expect(documentEl).toContainText(uploaded);
 	await expect(documentEl).not.toContainText(EXPECTED_TEXT);
@@ -234,13 +257,27 @@ test('hyperlinks with javascript:, data:, or vbscript: targets never run when cl
 	});
 	const documentEl = page.getByTestId('docx-container');
 	await expect(documentEl).toContainText('SAFE LINK', { timeout: 20000 });
+	// Log each link click once it has bubbled past the viewer's own handler.
+	await page.evaluate(() => {
+		const log: (string | null)[] = [];
+		(window as { __linkClicks?: (string | null)[] }).__linkClicks = log;
+		document.addEventListener('click', (event) => {
+			const anchor = event.target instanceof Element ? event.target.closest('a') : null;
+			if (anchor) log.push(anchor.getAttribute('href'));
+		});
+	});
 
 	for (const text of ['JS LINK', 'DATA LINK', 'VB LINK']) {
 		const link = documentEl.locator('a', { hasText: text });
 		await expect(link, text).not.toHaveAttribute('href');
 		await link.click();
 	}
-	await page.waitForTimeout(500);
+	// Every click reached the document with no href to follow...
+	await expect
+		.poll(() => page.evaluate(() => (window as { __linkClicks?: (string | null)[] }).__linkClicks))
+		.toEqual([null, null, null]);
+	// ...and any navigation task a click could have queued has had its turn.
+	await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve))));
 
 	expect(page.url()).toMatch(/\/docx-viewer$/);
 	expect(await page.evaluate(() => (window as { __pwned?: unknown }).__pwned ?? null)).toBeNull();

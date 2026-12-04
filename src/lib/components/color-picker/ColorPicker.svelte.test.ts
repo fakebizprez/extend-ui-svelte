@@ -599,15 +599,27 @@ describe('ColorPicker copy buttons', () => {
 		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy');
 	});
 
-	it('shows no feedback when the clipboard refuses, like upstream', async () => {
+	// Port deviation: upstream swallows the rejection, which looks like nothing happened.
+	it('shows "Copy failed" instead of success when the clipboard refuses', async () => {
+		vi.useFakeTimers();
 		writeText.mockRejectedValue(new Error('denied'));
 		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
 		const rgb = screen.getAllByRole('button', { name: 'Copy color' })[2]!;
+		const status = within(rgb.parentElement!).getByRole('status');
 
 		await fireEvent.click(rgb);
-		await new Promise((resolve) => setTimeout(resolve));
-		expect(within(rgb.parentElement!).getByRole('status')).toHaveTextContent('');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(status).toHaveTextContent('Copy failed');
+		expect(rgb.querySelector('svg.lucide-check')).toBeNull();
+		expect(rgb.querySelector('svg.lucide-x')).not.toBeNull();
+		await fireEvent.pointerEnter(rgb);
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy failed');
+
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(status).toHaveTextContent('');
 		expect(rgb.querySelector('svg.lucide-copy')).not.toBeNull();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy');
 	});
 });
 

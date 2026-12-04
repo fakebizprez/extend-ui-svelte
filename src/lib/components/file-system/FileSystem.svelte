@@ -215,7 +215,7 @@
 	let filters = $state.raw<FileSystemFilter[]>([]);
 	let filterId = 0;
 	const hasActiveFilters = $derived(filters.length > 0);
-	const fileFilter = $derived(createFileFilter(filters, new Date()));
+	const fileFilter = $derived(createFileFilter(filters));
 	const visiblePaths = $derived(
 		computeVisiblePaths({ index, currentPath, query: searchQuery, fileFilter })
 	);
@@ -262,27 +262,35 @@
 	// Lazy folders: children load on navigation, expansion, or selection.
 	const requestedFolders = new Set<string>();
 	const loading = new SvelteSet<string>();
+	// Folders whose load failed, with the cursor of the page to resume from.
+	const failedFolders = new SvelteMap<string, string | null>();
 	const isLoadingCurrentFolder = $derived(loading.has(currentPath));
+	const currentFolderFailed = $derived(failedFolders.has(currentPath) && !isLoadingCurrentFolder);
 
 	function ensureChildren(folderPath: string): void {
 		if (!loadChildren) return;
 		const folder = index.folders.get(folderPath);
 		if (!folder?.hasChildren) return;
-		if (index.children.get(folderPath)?.length) return;
+		const resumeCursor = failedFolders.get(folderPath);
+		// Children already present mean the folder is complete, unless a page failed.
+		if (resumeCursor === undefined && index.children.get(folderPath)?.length) return;
 		if (requestedFolders.has(folderPath)) return;
 		requestedFolders.add(folderPath);
+		failedFolders.delete(folderPath);
 		loading.add(folderPath);
 		const load = loadChildren;
 		void (async () => {
+			let cursor: string | null = resumeCursor ?? null;
 			try {
-				let cursor: string | null = null;
 				do {
 					const result: FileSystemLoadChildrenResult = await load({ cursor, path: folderPath });
 					if (result.items.length) loadedItems = [...loadedItems, ...result.items];
 					cursor = result.nextCursor ?? null;
 				} while (cursor);
-			} catch {
+			} catch (error) {
+				console.error(`FileSystem: loadChildren failed for "${folderPath}"`, error);
 				requestedFolders.delete(folderPath);
+				failedFolders.set(folderPath, cursor);
 			} finally {
 				loading.delete(folderPath);
 			}
@@ -344,6 +352,7 @@
 	}
 
 	function navigateTo(folderPath: string): void {
+		openRequest += 1;
 		const path = normalizeFolderPath(folderPath);
 		history = navigateHistory(history, path);
 		// Navigation exits search, like Finder.
@@ -354,12 +363,14 @@
 	}
 
 	function goBack(): void {
+		openRequest += 1;
 		history = goBackHistory(history);
 		searchInput = '';
 		select(null);
 	}
 
 	function goForward(): void {
+		openRequest += 1;
 		history = goForwardHistory(history);
 		searchInput = '';
 		select(null);
@@ -411,8 +422,18 @@
 		};
 	}
 
+	// Bumped by each open, close, and navigation; a URL that resolves late is dropped.
+	let openRequest = 0;
+
+	function closeFile(): void {
+		openRequest += 1;
+		openedFile = null;
+	}
+
 	async function openFile(file: FileEntry): Promise<void> {
+		const request = ++openRequest;
 		const url = await resolveFileUrl(file, getFileUrl, urlCache);
+		if (request !== openRequest) return;
 		if (onFileOpen) {
 			onFileOpen(file, url);
 			return;
@@ -523,7 +544,7 @@
 		type="button"
 		aria-label="Close preview"
 		class="fs-icon-button fs-close-preview"
-		onclick={() => (openedFile = null)}
+		onclick={closeFile}
 	>
 		<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 			<path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
@@ -667,10 +688,22 @@
 			<button type="button" class="fs-clear-filters" onclick={() => setFilters([])}>Clear</button>
 		</div>
 	{/if}
+	{#if currentFolderFailed}
+		<div class="fs-load-error" role="alert">
+			<span>
+				{currentEntries.length
+					? 'Some items in this folder could not be loaded.'
+					: 'This folder could not be loaded.'}
+			</span>
+			<button type="button" class="fs-clear-filters" onclick={() => ensureChildren(currentPath)}>
+				Retry
+			</button>
+		</div>
+	{/if}
 	<div class="fs-body">
 		{#if isLoadingCurrentFolder && currentEntries.length === 0}
 			<div class="fs-empty fs-loading">Loading…</div>
-		{:else if currentEntries.length === 0 && (currentView !== 'columns' || isSearching || hasActiveFilters)}
+		{:else if currentEntries.length === 0 && !currentFolderFailed && (currentView !== 'columns' || isSearching || hasActiveFilters)}
 			<div class="fs-empty">
 				{isSearching
 					? `No results for “${searchInput.trim()}”`
@@ -716,7 +749,7 @@
 		{@const opened = openedFile}
 		<FileSystemModal
 			label={opened.file.name}
-			onClose={() => (openedFile = null)}
+			onClose={closeFile}
 			class={`fs-viewer-dialog fs-viewer-dialog-${opened.kind}`}
 		>
 			{@const inToolbar = opened.kind === 'pdf' || opened.kind === 'docx' || opened.kind === 'pptx'}
@@ -965,6 +998,16 @@
 		position: relative;
 		flex: 1;
 		min-height: 0;
+	}
+
+	.fs-load-error {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.375rem 0.75rem;
+		border-bottom: 1px solid var(--fs-border);
+		color: var(--fs-muted);
 	}
 
 	.fs-empty {

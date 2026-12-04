@@ -79,4 +79,19 @@ describe('download', () => {
 		expect(text.split(/\r?\n/)).toEqual(['name,note', 'Ada,"likes, commas"']);
 		expect(await unparseDelimitedText(['a', 'b'], [['1', '2']], '\t')).toBe('a\tb\r\n1\t2');
 	});
+
+	it('quotes embedded delimiters, quotes and line breaks, and keeps the data verbatim', async () => {
+		const headers = ['q', 'nl', 'comma'];
+		const rows = [
+			['say "hi"', 'two\r\nlines', 'a,b'],
+			['=SUM(A1)', 'tab\there', 'plain']
+		];
+		expect(await unparseDelimitedText(headers, rows)).toBe(
+			'q,nl,comma\r\n"say ""hi""","two\r\nlines","a,b"\r\n=SUM(A1),tab\there,plain'
+		);
+		// TSV quotes tabs rather than commas; formulas round-trip untouched (no escapeFormulae).
+		expect(await unparseDelimitedText(headers, rows, '\t')).toBe(
+			'q\tnl\tcomma\r\n"say ""hi"""\t"two\r\nlines"\ta,b\r\n=SUM(A1)\t"tab\there"\tplain'
+		);
+	});
 });

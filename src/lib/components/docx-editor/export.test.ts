@@ -810,3 +810,45 @@ describe('exportDocxPackage: editing comments', () => {
 		expect(await changedParts(RICH, await exportDocxPackage(pkg, pkg.blocks, pkg.comments))).toEqual([]);
 	});
 });
+
+describe('exportDocxPackage: XML-illegal characters', () => {
+	// Word's plain-text clipboard carries U+000B (line break) and U+000C (page break).
+	const RAW = 'A\u000BB\u000CC\u0001D￿E\uD800F';
+
+	it('writes \\v and \\f as breaks and drops characters XML 1.0 forbids, in the body and in comments', async () => {
+		const bytes = await minimalPackage('Pay within thirty days');
+		const pkg = await openDocxPackage(bytes);
+		const first = paragraphAt(pkg, 0);
+		const commented = addComment(state(pkg, rangeOf(first.id, 4, first.id, 10)), '0');
+		// Put the raw text straight into the model, bypassing input cleaning.
+		const blocks = commented.blocks.map((block, index) =>
+			index === 0
+				? { ...(block as ParagraphNode), inlines: [...(block as ParagraphNode).inlines, { type: 'text', text: RAW, style: {} } as TextInline] }
+				: block
+		);
+		const comment = { id: '0', author: 'Avery Chen', text: RAW, resolved: false };
+		const out = await exportDocxPackage(pkg, blocks, [comment]);
+
+		const parse = (xml: string) => new DOMParser().parseFromString(xml, 'application/xml');
+		const body = parse(await partText(out, 'word/document.xml'));
+		expect(body.getElementsByTagName('parsererror')).toHaveLength(0);
+		const breaks = Array.from(body.getElementsByTagNameNS(W_NS, 'br'));
+		expect(breaks.map((br) => br.getAttributeNS(W_NS, 'type'))).toEqual([null, 'page']);
+		const text = Array.from(body.getElementsByTagNameNS(W_NS, 't'))
+			.map((t) => t.textContent)
+			.join('');
+		expect(text).toContain('A');
+		expect(text).toContain('CDEF');
+
+		const comments = parse(await partText(out, 'word/comments.xml'));
+		expect(comments.getElementsByTagName('parsererror')).toHaveLength(0);
+		const lines = Array.from(comments.getElementsByTagNameNS(W_NS, 'p')).map((p) => p.textContent);
+		expect(lines).toEqual(['A', 'B', 'CDEF']);
+	});
+
+	it('drops forbidden characters from the minimal builder', () => {
+		const xml = blocksToDocumentXml([{ type: 'paragraph', runs: [{ text: RAW }] }]);
+		const doc = new DOMParser().parseFromString(xml, 'application/xml');
+		expect(doc.getElementsByTagName('parsererror')).toHaveLength(0);
+	});
+});

@@ -8,7 +8,14 @@ import JSZip from "jszip";
 import { read, SSF, utils, write } from "xlsx";
 import { readWorkbookFormatting } from "../../engines/xlsx/formatting.js";
 import XlsxEditor from "./XlsxEditor.svelte";
+import { patchWorkbookBytes } from "./workbook-patch.js";
 import { XlsxEditorPreview, type XlsxEditorProps } from "./index.js";
+
+// Pass-through, so one test can make the .xlsx patch writer fail.
+vi.mock("./workbook-patch.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./workbook-patch.js")>();
+  return { ...actual, patchWorkbookBytes: vi.fn(actual.patchWorkbookBytes) };
+});
 
 /** Required upstream props: dark mode is parent-controlled. */
 const DARK = { isDark: false, onIsDarkChange: () => {} };
@@ -345,6 +352,30 @@ describe("XlsxEditor formatting", () => {
     expect(b2?.shrink).toBe(true);
     expect(b2?.wrap).toBeUndefined();
     expect(after.styles[revenue?.cellStyles["1:2"] ?? 0]?.shrink).toBeUndefined();
+  });
+
+  it("prints dates in the 1904 date system when the workbook uses it", async () => {
+    const sheet = utils.aoa_to_sheet([["Due"], [45000]]);
+    sheet["A2"].z = "yyyy-mm-dd";
+    const workbook = utils.book_new();
+    utils.book_append_sheet(workbook, sheet, "Dates");
+    workbook.Workbook = { ...workbook.Workbook, WBProps: { date1904: true } };
+    const data = new Uint8Array(
+      write(workbook, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    );
+    render(XlsxEditor, { ...DARK, data });
+    expect(await screen.findByRole("gridcell", { name: "2027-03-16" })).toBeVisible();
+  });
+
+  it("reports a failed .xlsx export instead of writing it without styles", async () => {
+    vi.mocked(patchWorkbookBytes).mockRejectedValueOnce(new Error("Cannot export: broken part."));
+    const onExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
+    await gridLoaded();
+    await editCell([1, 3], "Tulsa");
+    await fireEvent.click(screen.getByTestId("export-button"));
+    expect(await screen.findByText("Cannot export: broken part.")).toBeVisible();
+    expect(onExport).not.toHaveBeenCalled();
   });
 
   it("writes resized column widths when an .xls source is exported as .xlsx", async () => {

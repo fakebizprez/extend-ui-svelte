@@ -22,6 +22,7 @@ import {
 	listParagraphs,
 	PIC_NS,
 	R_NS,
+	stripXmlIllegal,
 	W_NS,
 	wAttr,
 	WP_NS,
@@ -79,9 +80,10 @@ export interface DocxEditorBlock {
 export const DOCX_MIME_TYPE =
 	'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
-/** Escapes the five XML special characters in run text. */
+/** Escapes the five XML special characters in run text and drops characters XML 1.0 forbids. */
 export function escapeXml(text: string): string {
-	return text
+	return stripXmlIllegal(text)
+		.replace(/[\v\f]/g, '\n')
 		.replace(/&/g, '&amp;')
 		.replace(/</g, '&lt;')
 		.replace(/>/g, '&gt;')
@@ -622,13 +624,18 @@ function runProperties(writer: Writer, inline: Inline): Element | null {
 const SPECIAL_CHARS: Record<string, string> = {
 	'\t': 'tab',
 	'\n': 'br',
+	'\v': 'br',
 	'‑': 'noBreakHyphen',
 	'­': 'softHyphen'
 };
 
 function appendText(doc: Document, run: Element, text: string, deleted: boolean): void {
-	for (const piece of text.split(/([\t\n‑­])/)) {
+	for (const piece of stripXmlIllegal(text).split(/([\t\n\v\f‑­])/)) {
 		if (!piece) continue;
+		if (piece === '\f') {
+			run.appendChild(wEl(doc, 'br', { type: 'page' }));
+			continue;
+		}
 		const special = SPECIAL_CHARS[piece];
 		if (special) {
 			run.appendChild(wEl(doc, special));
@@ -1188,7 +1195,7 @@ async function writeComments(writer: Writer, changes: CommentChanges, edits: Par
 			...(comment.date ? { date: comment.date } : {}),
 			...(comment.initials ? { initials: comment.initials } : {})
 		});
-		comment.text.split('\n').forEach((line, index) => element.appendChild(paragraph(line, index === 0)));
+		stripXmlIllegal(comment.text).split(/[\n\v\f]/).forEach((line, index) => element.appendChild(paragraph(line, index === 0)));
 		root.appendChild(element);
 		const last = element.lastElementChild!.getAttributeNS(W14_NS, 'paraId')!;
 		extendedEntries.push({ paraId: last, done: comment.resolved });

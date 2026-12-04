@@ -116,6 +116,8 @@
 	let upload = $state.raw<{ name: string; text: string; error: string | null } | null>(null);
 	let pending = $state(false);
 	let downloading = $state(false);
+	/** The last download failure and the text it was for; new data hides it. */
+	let downloadFailure = $state<{ text: string; message: string } | null>(null);
 	let fileInput = $state<HTMLInputElement | null>(null);
 	let menuOpen = $state(false);
 	let menuTrigger = $state<HTMLButtonElement | null>(null);
@@ -136,6 +138,7 @@
 		if (next) upload = null;
 	});
 	const sourceText = $derived(upload ? upload.text : data);
+	const downloadError = $derived(downloadFailure && downloadFailure.text === sourceText ? downloadFailure.message : '');
 	// Uploads are auto-detected, so a .tsv file parses whatever `delimiter` says.
 	const sourceDelimiter = $derived(upload ? '' : delimiter);
 	const sourceError = $derived(upload?.error ?? null);
@@ -685,9 +688,13 @@
 		const name = csvDownloadName(upload && !upload.error ? upload.name : null);
 		const format = downloadFormat(name);
 		downloading = true;
+		downloadFailure = null;
+		const text = sourceText;
 		try {
 			const text = await unparseDelimitedText(parsed.headers, parsed.rows, format.delimiter);
 			downloadTextFile(text, name, format.type);
+		} catch (failure) {
+			downloadFailure = { text, message: failure instanceof Error ? failure.message : 'Could not download CSV file.' };
 		} finally {
 			downloading = false;
 		}
@@ -886,6 +893,12 @@
 			</div>
 		{/if}
 	</div>
+
+	{#if downloadError}
+		<div class="csv-download-error csv-error" role="alert" data-testid="csv-download-error">
+			{downloadError}
+		</div>
+	{/if}
 
 	{#if parsing}
 		<div class="csv-state" role="status">Parsing…</div>
@@ -1276,6 +1289,11 @@
 
 	.dark .csv-error {
 		color: #f87171;
+	}
+
+	.csv-download-error {
+		padding: 0.5rem 0.75rem;
+		border-bottom: 1px solid var(--csv-border);
 	}
 
 	.csv-viewport {

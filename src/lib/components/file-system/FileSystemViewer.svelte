@@ -57,8 +57,10 @@
 	let loaded = $state.raw<{ kind: FileSystemViewerKind; component: ViewerComponent } | null>(null);
 	let text = $state.raw<{ url: string; value: string } | null>(null);
 	let failed = $state(false);
+	// The URL whose text failed to load, so a new URL gets a fresh try.
+	let failedTextUrl = $state<string | null>(null);
 
-	// PdfViewer and PptxViewer draw their toolbar inside the given height.
+	// PdfViewer and PptxViewer draw their toolbar on top of the given height, so it is subtracted here.
 	const hasToolbar = $derived(isDialog && (kind === 'pdf' || kind === 'pptx'));
 	const viewerHeight = $derived(
 		Math.max(200, (frameHeight || 600) - (hasToolbar ? TOOLBAR_HEIGHT : 0))
@@ -98,7 +100,7 @@
 				if (isCurrent) text = { url: requested, value };
 			})
 			.catch(() => {
-				if (isCurrent) failed = true;
+				if (isCurrent) failedTextUrl = requested;
 			});
 		return () => {
 			isCurrent = false;
@@ -115,7 +117,7 @@
 		data-viewer-kind={kind}
 		{@attach observeSize((size) => (frameHeight = size.height))}
 	>
-		{#if failed}
+		{#if failed || (needsText && failedTextUrl === url)}
 			<div class="fs-viewer-status" role="alert">Could not load {file.name}</div>
 		{:else if kind === 'text'}
 			{#if textValue === null}

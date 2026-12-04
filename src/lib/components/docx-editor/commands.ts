@@ -22,6 +22,7 @@ import {
 	PARAGRAPH_BORDER_SIDES,
 	replaceBlock,
 	RUN_STYLE_KEYS,
+	stripXmlIllegal,
 	TABLE_BORDER_SIDES,
 	type BorderSet,
 	type BorderSide,
@@ -557,7 +558,9 @@ function insertAt(
  * Types text at the selection (replacing a range). "\n" becomes a line break
  * inside the paragraph; use pasteText for multi-paragraph text.
  */
-export function insertText(state: EditorState, text: string, options: CommandOptions = {}): EditorState {
+export function insertText(state: EditorState, input: string, options: CommandOptions = {}): EditorState {
+	// Word's plain-text clipboard writes line breaks as \v; XML-illegal characters would break the export.
+	const text = stripXmlIllegal(input).replace(/\v/g, '\n');
 	if (!text) return state;
 	const cleared = deleteSelection(state, options);
 	const resolved = resolve(cleared);

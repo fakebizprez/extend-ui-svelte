@@ -37,6 +37,7 @@
 	import type { Snippet } from 'svelte';
 	import { DEFAULT_OVERSCAN } from '../../virtual-list/window.js';
 	import type { PdfEngine, PdfPageSize } from '../../engines/pdf/index.js';
+	import { isPdfPasswordError } from '../../engines/pdf/pdf-engine.js';
 	import {
 		DocumentViewerThumbnailSidebar,
 		useElementWidth,
@@ -163,7 +164,7 @@
 
 	let engine: PdfEngine | null = $state.raw(null);
 	// svelte-ignore state_referenced_locally: `src` intentionally seeds the initial status only.
-	let status = $state<'empty' | 'loading' | 'ready' | 'error'>(src ? 'loading' : 'empty');
+	let status = $state<'empty' | 'loading' | 'ready' | 'error' | 'password'>(src ? 'loading' : 'empty');
 	let numPages = $state(0);
 	let engineFailed = $state(false);
 	let pageSizes: PdfPageSize[] = $state.raw([]);
@@ -179,6 +180,8 @@
 	/** An uploaded file shows until `src` changes, like upstream. */
 	let upload = $state.raw<{ url: string; forSrc: string | undefined } | null>(null);
 	let downloading = $state(false);
+	/** The source whose last download failed; a new source hides the error. */
+	let downloadFailedFor = $state<string | null>(null);
 	let scrollArea: HTMLDivElement | null = $state(null);
 	/** The scrolling element, found in `scrollArea` by `resolveScrollAreaViewport`. */
 	let viewport: HTMLDivElement | null = $state(null);
@@ -223,6 +226,7 @@
 	let searchDraft = $state('');
 	let searchQuery = $state('');
 	let searching = $state(false);
+	let searchFailed = $state(false);
 	let searchMatches: PdfTextMatch[] = $state.raw([]);
 	let activeMatch = $state(0);
 	let searchRequest = 0;
@@ -314,7 +318,9 @@
 				? 'No search'
 				: searchMatches.length
 					? `${activeMatch + 1} / ${searchMatches.length}`
-					: 'No results'
+					: searchFailed
+						? 'Search failed'
+						: 'No results'
 	);
 
 	const visiblePages = $derived(
@@ -389,11 +395,12 @@
 					if (viewport) viewport.scrollTop = 0;
 					onDocumentLoadSuccess?.(count);
 				},
-				() => {
+				(error: unknown) => {
 					// Upstream shows a fixed message, never the raw PDF.js error (which can include the URL).
 					if (cancelled) return;
 					numPages = 0;
-					status = 'error';
+					// Upstream's viewer has no password state; say why instead of implying a corrupt file.
+					status = isPdfPasswordError(error) ? 'password' : 'error';
 				}
 			);
 			return () => {
@@ -481,6 +488,7 @@
 		searchDraft = '';
 		searchQuery = '';
 		searching = false;
+		searchFailed = false;
 		searchMatches = [];
 		activeMatch = 0;
 	}
@@ -490,6 +498,7 @@
 		const request = ++searchRequest;
 		searchQuery = query;
 		const eng = engine;
+		searchFailed = false;
 		if (!query || !eng || numPages === 0) {
 			searchMatches = [];
 			activeMatch = 0;
@@ -497,16 +506,21 @@
 			return;
 		}
 		searching = true;
-		// A page whose text cannot be read simply has no matches.
+		// A page whose text cannot be read has no matches; if nothing matched, say the search failed.
+		let failed = false;
 		const pages = await Promise.all(
 			Array.from({ length: numPages }, (_, index) =>
 				Promise.resolve()
 					.then(() => eng.getTextItems(index + 1))
-					.catch((): PdfTextItem[] => [])
+					.catch((): PdfTextItem[] => {
+						failed = true;
+						return [];
+					})
 			)
 		);
 		if (request !== searchRequest) return;
 		searchMatches = findTextMatches(pages, query);
+		searchFailed = failed && searchMatches.length === 0;
 		activeMatch = 0;
 		searching = false;
 		if (searchMatches.length) scrollToMatch(0);
@@ -529,6 +543,7 @@
 		searchRequest += 1;
 		searchQuery = '';
 		searching = false;
+		searchFailed = false;
 		searchMatches = [];
 		activeMatch = 0;
 	}
@@ -720,6 +735,7 @@
 		const source = effectiveSrc;
 		if (!source || downloading) return;
 		downloading = true;
+		downloadFailedFor = null;
 		try {
 			const response = await fetch(source);
 			if (!response.ok) {
@@ -748,8 +764,9 @@
 				getRotatedPdfDownloadFileName(name)
 			);
 		} catch (failure: unknown) {
-			// Upstream logs download failures and keeps the document on screen.
+			// Upstream only logs download failures; also tell the user, keeping the document on screen.
 			console.error(failure);
+			downloadFailedFor = source;
 		} finally {
 			downloading = false;
 		}
@@ -980,8 +997,16 @@
 		</div>
 	{/if}
 
+	{#if downloadFailedFor && downloadFailedFor === effectiveSrc}
+		<div class="pdf-download-error" role="alert">Unable to download the PDF.</div>
+	{/if}
+
 	{#if status === 'loading'}
 		<div class="pdf-state" role="status">Loading PDF…</div>
+	{:else if status === 'password'}
+		<div class="pdf-state pdf-error" role="alert">
+			This PDF is password protected and cannot be previewed.
+		</div>
 	{:else if status === 'error'}
 		<div class="pdf-state pdf-error" role="alert">
 			{engineFailed ? 'Unable to load the PDF engine.' : 'Unable to load the PDF preview.'}
@@ -1322,6 +1347,20 @@
 	}
 
 	.dark .pdf-error {
+		color: #f87171;
+	}
+
+	.pdf-download-error {
+		padding: 0.375rem 0.75rem;
+		border-bottom: 1px solid #fecaca;
+		background: #fef2f2;
+		color: #b91c1c;
+		font-size: 12px;
+	}
+
+	.dark .pdf-download-error {
+		border-bottom-color: #7f1d1d;
+		background: #450a0a;
 		color: #f87171;
 	}
 

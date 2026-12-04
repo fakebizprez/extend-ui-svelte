@@ -138,6 +138,9 @@
 	const hasPresentation = $derived(Boolean(src || uploadedFile));
 	let fileInputEl = $state<HTMLInputElement | null>(null);
 	let preparingDownload = $state(false);
+	/** The last download failure and the deck it was for; a new deck hides it. */
+	let downloadFailure = $state<{ source: unknown; message: string } | null>(null);
+	const downloadError = $derived(downloadFailure && downloadFailure.source === (uploadedFile ?? src) ? downloadFailure.message : '');
 
 	let sidebarOpen = $state(untrack(() => defaultThumbnailSidebarOpen));
 	// Mounted the first time it opens, then kept so it slides closed with its thumbnails.
@@ -471,12 +474,15 @@
 		}
 		if (!src || preparingDownload) return;
 		preparingDownload = true;
+		downloadFailure = null;
+		const source = src;
 		try {
-			const response = await fetch(src);
+			const response = await fetch(source);
 			if (!response.ok) throw new Error(`Failed to download presentation (${response.status})`);
 			downloadBlob(await response.blob(), name);
 		} catch (failure) {
 			console.error(failure);
+			downloadFailure = { source, message: failure instanceof Error ? failure.message : 'Failed to download presentation' };
 		} finally {
 			preparingDownload = false;
 		}
@@ -627,6 +633,11 @@
 					</button>
 				{/if}
 			</div>
+		</div>
+	{/if}
+	{#if downloadError}
+		<div class="pptx-download-error pptx-error" role="alert" data-testid="pptx-download-error">
+			{downloadError}
 		</div>
 	{/if}
 
@@ -970,6 +981,11 @@
 
 	.pptx-error {
 		color: #b91c1c;
+	}
+
+	.pptx-download-error {
+		padding: 0.5rem 0.75rem;
+		border-bottom: 1px solid var(--pptx-border);
 	}
 
 	.dark .pptx-error {

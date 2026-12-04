@@ -516,6 +516,55 @@ describe('DocxViewer', () => {
 		}
 	});
 
+	it('shows an error when the download fetch fails, then clears it on success', async () => {
+		vi.stubGlobal(
+			'URL',
+			Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:docx'), revokeObjectURL: vi.fn() })
+		);
+		const fetchMock = vi.fn(async () => ({ ok: false, status: 404, blob: async () => new Blob() }));
+		vi.stubGlobal('fetch', fetchMock);
+		const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		try {
+			render(DocxViewer, { ...DARK, src: 'https://cdn.example.com/files/contract' });
+			await screen.findByText(FIXTURE_TEXT);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			expect(await screen.findByTestId('docx-download-error')).toHaveTextContent(
+				'Failed to download DOCX (404)'
+			);
+			expect(click).not.toHaveBeenCalled();
+
+			fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() =>
+				expect(screen.getByTestId('docx-download-error')).toHaveTextContent('Failed to fetch')
+			);
+
+			fetchMock.mockResolvedValueOnce({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() => expect(click).toHaveBeenCalledOnce());
+			expect(screen.queryByTestId('docx-download-error')).not.toBeInTheDocument();
+		} finally {
+			click.mockRestore();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('hides a failed download error once another document is loaded', async () => {
+		vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, blob: async () => new Blob() })));
+		try {
+			const { rerender } = render(DocxViewer, { ...DARK, src: 'https://cdn.example.com/files/contract' });
+			await screen.findByText(FIXTURE_TEXT);
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await screen.findByTestId('docx-download-error');
+
+			await rerender({ ...DARK, src: 'https://cdn.example.com/files/other' });
+			expect(screen.queryByTestId('docx-download-error')).not.toBeInTheDocument();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('a new src replaces an uploaded document even when the upload renders last', async () => {
 		const { rerender } = render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
 		await screen.findByText(FIXTURE_TEXT);

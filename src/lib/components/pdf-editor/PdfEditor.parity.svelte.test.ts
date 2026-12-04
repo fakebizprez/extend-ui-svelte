@@ -636,6 +636,8 @@ describe('password prompt', () => {
 		await fireEvent.input(await screen.findByPlaceholderText('Document password'), { target: { value: 'secret' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Open document' }));
 		await ready();
+		// Shown as soon as the document opens, not only when a save fails.
+		expect(screen.getByText(PROTECTED_MESSAGE)).toHaveAttribute('role', 'alert');
 		await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
 		expect(await screen.findByText(PROTECTED_MESSAGE)).toBeInTheDocument();
 		expect(onSave).not.toHaveBeenCalled();

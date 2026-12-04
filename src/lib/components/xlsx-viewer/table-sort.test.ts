@@ -74,7 +74,7 @@ describe('applyRowOrder', () => {
 		format.cellStyles = { '0:0': 3, '2:0': 4 };
 		format.richText = { '1:0': [{ text: 'y' }] };
 		const order = new Map([[0, 1], [1, 0]]);
-		const { grid: moved, format: movedFormat } = applyRowOrder(grid, format, order);
+		const { grid: moved, format: movedFormat } = applyRowOrder(grid, format, order, { startCol: 0, endCol: 0 });
 		expect(moved.values).toEqual([['y'], ['x'], ['z']]);
 		expect(moved.formulas).toEqual({ '1:0': 'A9' });
 		expect(moved.formatted).toEqual({ '0:0': 'Y!' });
@@ -84,5 +84,35 @@ describe('applyRowOrder', () => {
 		expect(movedFormat.richText).toEqual({ '0:0': [{ text: 'y' }] });
 		// The input is left alone.
 		expect(grid.values[0]).toEqual(['x']);
+	});
+});
+
+describe('applyRowOrder outside the table', () => {
+	it("moves only the table's columns, as Excel sorts a table, and leaves cells beside it alone", () => {
+		// Table at B1:C3 (header row 0); column E holds unrelated data.
+		const grid: XlsxSheetGrid = {
+			values: [
+				['a', 'Name', 'Qty', null, 'note0'],
+				['b', 'y', 2, null, 'note1'],
+				['c', 'x', 1, null, 'note2']
+			],
+			formulas: { '1:2': 'A1*2', '1:4': 'E9' },
+			formatted: { '2:4': 'N2' },
+			rowHeights: {}
+		};
+		const format = emptySheetFormatting();
+		format.cellStyles = { '1:1': 5, '1:0': 6 };
+		format.richText = { '2:4': [{ text: 'n2' }] };
+		const order = new Map([[1, 2], [2, 1]]);
+		const { grid: moved, format: movedFormat } = applyRowOrder(grid, format, order, { startCol: 1, endCol: 2 });
+		expect(moved.values).toEqual([
+			['a', 'Name', 'Qty', null, 'note0'],
+			['b', 'x', 1, null, 'note1'],
+			['c', 'y', 2, null, 'note2']
+		]);
+		expect(moved.formulas).toEqual({ '2:2': 'A1*2', '1:4': 'E9' });
+		expect(moved.formatted).toEqual({ '2:4': 'N2' });
+		expect(movedFormat.cellStyles).toEqual({ '2:1': 5, '1:0': 6 });
+		expect(movedFormat.richText).toEqual({ '2:4': [{ text: 'n2' }] });
 	});
 });

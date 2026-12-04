@@ -308,7 +308,13 @@ export interface PdfSourceSecurity {
 	id: Uint8Array[];
 }
 
-const NOT_SUPPORTED = 'This encryption is not supported.';
+/** Thrown when a PDF uses an encryption handler this editor cannot decrypt or rewrite. */
+export class UnsupportedEncryptionError extends Error {
+	constructor() {
+		super('This encryption is not supported.');
+		this.name = 'UnsupportedEncryptionError';
+	}
+}
 
 /** Read the standard handler and its crypt filters from an Encrypt dictionary. */
 function readHandler(lib: PdfLib, context: PDFContext, encrypt: PDFDict): { handler: StandardHandler; strings: CryptMethod; streams: CryptMethod } {
@@ -321,14 +327,14 @@ function readHandler(lib: PdfLib, context: PDFContext, encrypt: PDFDict): { hand
 	};
 	const v = number('V') ?? 0;
 	const revision = number('R') ?? 0;
-	if (name('Filter') !== 'Standard' || ![1, 2, 4, 5].includes(v) || revision < 2 || revision > 6) throw new Error(NOT_SUPPORTED);
+	if (name('Filter') !== 'Standard' || ![1, 2, 4, 5].includes(v) || revision < 2 || revision > 6) throw new UnsupportedEncryptionError();
 	const method = (key: 'StmF' | 'StrF'): CryptMethod => {
 		if (v < 4) return 'V2';
 		const filter = name(key) ?? 'Identity';
 		if (filter === 'Identity') return 'None';
 		const cfm = encrypt.lookupMaybe(PDFName.of('CF'), PDFDict)?.lookupMaybe(PDFName.of(filter), PDFDict)?.lookupMaybe(PDFName.of('CFM'), PDFName)?.decodeText();
 		if (cfm === 'None' || cfm === 'V2' || cfm === 'AESV2' || cfm === 'AESV3') return cfm;
-		throw new Error(NOT_SUPPORTED);
+		throw new UnsupportedEncryptionError();
 	};
 	const id = context.trailerInfo.ID;
 	const first = id instanceof lib.PDFArray ? id.get(0) : undefined;

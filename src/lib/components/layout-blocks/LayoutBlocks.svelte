@@ -151,7 +151,10 @@
 		const id = activeBlockId;
 		if (!id) return;
 		untrack(() => {
-			if (id === selfFocusedBlockId) return;
+			// The marker skips only the echo of the list's own focus, then clears.
+			const self = selfFocusedBlockId;
+			selfFocusedBlockId = undefined;
+			if (id === self) return;
 			const index = blocks.findIndex((block) => block.id === id);
 			if (index >= 0) revealBlock(index);
 		});

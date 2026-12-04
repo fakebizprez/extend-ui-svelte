@@ -43,14 +43,23 @@ export function resolveCellStyle(
 
 /** SheetJS's number formatter (`XLSX.SSF`), passed in once SheetJS has loaded. */
 export interface NumberFormatter {
-	format(code: string, value: number): string;
+	format(code: string, value: number, options?: { date1904?: boolean }): string;
 }
 
-/** A number as its format code prints it; General (or a code SheetJS rejects) prints it plainly. */
-export function formatNumber(value: number, code: string | undefined, ssf: NumberFormatter | null): string {
+/**
+ * A number as its format code prints it; General (or a code SheetJS rejects)
+ * prints it plainly. `date1904` counts date serials from 1904-01-01, for
+ * workbooks saved with the 1904 date system.
+ */
+export function formatNumber(
+	value: number,
+	code: string | undefined,
+	ssf: NumberFormatter | null,
+	date1904 = false
+): string {
 	if (!ssf || !code || code === 'General') return String(value);
 	try {
-		return ssf.format(code, value);
+		return ssf.format(code, value, { date1904 });
 	} catch {
 		return String(value);
 	}

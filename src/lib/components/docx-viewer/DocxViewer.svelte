@@ -741,6 +741,9 @@
 	}
 
 	let preparingDownload = $state(false);
+	/** The last download failure and the document it was for; a new document hides it. */
+	let downloadFailure = $state<{ source: unknown; message: string } | null>(null);
+	const downloadError = $derived(downloadFailure && downloadFailure.source === currentSource ? downloadFailure.message : '');
 
 	// Like upstream: a URL source is fetched and saved as a blob, so the
 	// download name holds even for cross-origin files.
@@ -752,12 +755,15 @@
 		}
 		if (!src || preparingDownload) return;
 		preparingDownload = true;
+		downloadFailure = null;
+		const source = src;
 		try {
-			const response = await fetch(src);
+			const response = await fetch(source);
 			if (!response.ok) throw new Error(`Failed to download DOCX (${response.status})`);
 			downloadBlob(await response.blob(), name);
 		} catch (error) {
 			console.error(error);
+			downloadFailure = { source, message: error instanceof Error ? error.message : 'Failed to download DOCX' };
 		} finally {
 			preparingDownload = false;
 		}
@@ -944,6 +950,9 @@
 				</button>
 			</div>
 		</div>
+	{/if}
+	{#if downloadError}
+		<div class="docx-download-error" role="alert" data-testid="docx-download-error">{downloadError}</div>
 	{/if}
 
 	<div class="docx-body">
@@ -1134,6 +1143,16 @@
 		--docx-muted: #a3a3a3;
 		--docx-border: #262626;
 		--docx-shell: #111111;
+	}
+
+	.docx-download-error {
+		padding: 0.5rem 0.75rem;
+		border-bottom: 1px solid var(--docx-border);
+		color: #b91c1c;
+	}
+
+	.docx-viewer.dark .docx-download-error {
+		color: #f87171;
 	}
 
 	.docx-toolbar {
