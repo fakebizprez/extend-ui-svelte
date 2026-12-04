@@ -944,8 +944,13 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
 }
 
-/** A content stream with its comments and literal strings blanked out, so only operators and operands remain. */
-function withoutCommentsAndStrings(content: string): string {
+/**
+ * A content stream with its inline images, comments and literal strings
+ * blanked out, so only operators and operands remain. An inline image's data
+ * runs from ID to the first EI between whitespace, as PDF.js reads it.
+ */
+function withoutCommentsAndStrings(stream: string): string {
+	const content = stream.replace(/(^|\s)BI\s[\s\S]*?\sID\s[\s\S]*?\sEI(?=\s|$)/g, '$1 ');
 	let out = '';
 	let depth = 0;
 	for (let index = 0; index < content.length; index += 1) {

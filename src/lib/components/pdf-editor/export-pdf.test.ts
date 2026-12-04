@@ -518,7 +518,11 @@ describe('exportEditorPdf: redactions', () => {
 			const page = source.addPage([612, 792]);
 			page.node.set(PDFName.of('Resources'), resources);
 			// Page 2 names the redacted image only in a comment and a string, and draws its own across a comment.
-			const content = name === 'Im1' ? '/Im1 Do' : '% /Im1 Do\n(/Im1 Do) Tj q 100 0 0 100 0 0 cm /Im2 % note\n Do Q';
+			// It also has an inline image whose data holds an open parenthesis.
+			const content =
+				name === 'Im1'
+					? '/Im1 Do'
+					: '% /Im1 Do\n(/Im1 Do) Tj BI /W 1 /H 1 /CS /G /BPC 8 ID ( EI q 100 0 0 100 0 0 cm /Im2 % note\n Do Q';
 			page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
 		}
 		const doc = applyRedactions(
