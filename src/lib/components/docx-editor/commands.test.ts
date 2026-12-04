@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
 	acceptAllChanges,
+	addComment,
 	acceptChange,
 	activeBorderPresets,
 	applyBorderPreset,
@@ -26,6 +27,7 @@ import {
 	insertTableRow,
 	insertText,
 	listChanges,
+	listComments,
 	rangeOf,
 	rejectAllChanges,
 	rejectChange,
@@ -46,6 +48,7 @@ import {
 import {
 	listParagraphs,
 	paragraphText,
+	W_NS,
 	type ImageData,
 	type ImageInline,
 	type ParagraphNode,
@@ -525,5 +528,35 @@ describe('borders', () => {
 		const state = applyBorderPreset({ ...doc(a, b), selection: caretAt(a.id, 5) }, 'horizontal-line');
 		expect(state.blocks.map((block) => paragraphText(block as ParagraphNode))).toEqual(['Above', '', 'Below']);
 		expect(borders(state, 1)).toEqual({ bottom: true });
+	});
+});
+
+describe('addComment', () => {
+	const markers = (paragraph: ParagraphNode) =>
+		paragraph.inlines.flatMap((inline) =>
+			inline.type === 'opaque' ? [`${inline.element.localName}:${inline.level}:${inline.element.getAttributeNS(W_NS, 'id')}`] : []
+		);
+
+	it('anchors a comment to the selected range, across paragraphs and in any direction', () => {
+		const a = createParagraph('Pay within thirty days');
+		const b = createParagraph('or else');
+		const selection = rangeOf(b.id, 2, a.id, 4);
+		const state = addComment({ ...doc(a, b), selection }, '7');
+		expect([text(state, 0), text(state, 1)]).toEqual(['Pay within thirty days', 'or else']);
+		expect(markers(p(state, 0))).toEqual(['commentRangeStart:paragraph:7']);
+		expect(markers(p(state, 1))).toEqual(['commentRangeEnd:paragraph:7', 'commentReference:run:7']);
+		expect(state.selection).toEqual(selection);
+		const [entry] = listComments(state.blocks, [{ id: '7', author: 'Avery', text: 'Too vague', resolved: false }]);
+		expect(entry.anchorText).toBe('within thirty days or');
+		expect(entry.range).toEqual(rangeOf(a.id, 4, b.id, 2));
+	});
+
+	it('anchors inside one paragraph and leaves a collapsed selection alone', () => {
+		const a = createParagraph('Net 30 days');
+		const state = addComment({ ...doc(a), selection: rangeOf(a.id, 0, a.id, 6) }, '3');
+		expect(markers(p(state, 0))).toEqual(['commentRangeStart:paragraph:3', 'commentRangeEnd:paragraph:3', 'commentReference:run:3']);
+		expect(listComments(state.blocks, [{ id: '3', author: '', text: 'x', resolved: false }])[0].anchorText).toBe('Net 30');
+		const caret = { ...doc(a), selection: caretAt(a.id, 2) };
+		expect(addComment(caret, '4')).toBe(caret);
 	});
 });

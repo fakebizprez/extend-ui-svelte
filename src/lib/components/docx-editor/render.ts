@@ -24,7 +24,8 @@ import {
 	type ParagraphNode,
 	type RunStyle,
 	type TableCell,
-	type TableNode
+	type TableNode,
+	wAttr
 } from './model.js';
 
 export interface RenderOptions {
@@ -226,6 +227,8 @@ export class DocumentRenderer {
 		}
 		span.dataset.atom = 'opaque';
 		span.dataset.opaque = inline.element.localName;
+		// "page" or "column", so the page rail can start a new page after a page break.
+		if (inline.element.localName === 'br') span.dataset.break = wAttr(inline.element, 'type') ?? '';
 		span.textContent = inline.label;
 		span.title = span.title || `${inline.element.localName} (kept as is)`;
 		return span;

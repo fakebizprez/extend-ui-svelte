@@ -11,8 +11,9 @@
 	- Export patches the original package (./export.ts): parts the editor does
 	  not change are copied byte for byte, untouched blocks are written back
 	  verbatim, and edited paragraphs keep the properties the editor does not
-	  model. Headers, footers, footnotes, comments, content controls and fields
-	  are kept but shown read-only (content controls as a dashed box).
+	  model. Headers, footers, footnotes, content controls and fields are kept
+	  but shown read-only (content controls as a dashed box). The comment parts
+	  change only when a comment is added or resolved.
 	- Toolbar: upstream's labels for Undo, Redo, Paragraph style, Font family,
 	  Font size, Line spacing, Bold, Italic, Underline, Strikethrough,
 	  Superscript, Subscript, Text color (a native color input), Highlight
@@ -26,20 +27,36 @@
 	- Borders: upstream's menu entries. In a table, sides and inside lines
 	  apply to the whole table (tblBorders) and diagonals to the caret cell;
 	  Horizontal Line inserts an empty paragraph with a bottom border.
-	- Show comments lists the comments in a side panel (author, date, text,
-	  quoted anchor) instead of upstream's cards beside each anchor; they stay
-	  read-only. Section columns is a read-only indicator, as upstream; columns
-	  are drawn only when the whole document is one section.
+	- Show comments draws upstream's comment cards (author, date, a Comment /
+	  Reply / Resolved badge, quoted anchor, text) in a margin beside the page,
+	  each level with its anchor and pushed down where cards would overlap.
+	  Turning it on scrolls the margin into view. Port addition: a "Show in
+	  document" button on each card.
+	- Comments are editable as far as upstream's engine allows (createComment
+	  and setCommentResolved; it has no reply or delete): Add comment anchors a
+	  comment by `author` to the selected text, and Resolve / Reopen on a card
+	  flips its state. Upstream's shell shows the cards read-only, so these
+	  controls are port additions. Export writes new comments to comments.xml
+	  and resolved state to commentsExtended.xml (w15:done, keyed by w14:paraId),
+	  adding the parts, relationships and content types when missing. The
+	  anchor is part of the undo history, so undo removes a new comment;
+	  resolving is not an undo step.
+	- Section columns is a read-only indicator, as upstream; columns are drawn
+	  only when the whole document is one section.
 	- Toggle pages opens the thumbnail rail. Pages are page-height slices of
-	  the measured surface and each thumbnail shows the text that starts on
-	  that page, not a painted canvas (see ./pages.ts).
+	  the surface, measured with every block laid out (also those never on
+	  screen), and a page break, a page-break-before paragraph or a new-page
+	  section starts the next page. A slice can still cut through a line or
+	  table row, where Word would move it whole. Each thumbnail is a
+	  scaled-down copy of the page's rendered blocks rather than upstream's
+	  canvas, made only for thumbnails in view (see ./DocxPageRail.svelte).
 	- Port additions: a "Track changes" (suggesting) toggle, the `trackChanges`
 	  (bindable) and `author` props, a tracked changes panel with Accept and
 	  Reject per change and for all, table row/column buttons, image resizing
 	  (drag handle or width field), `showToolbar`, `readOnly` and `onExport`.
 	- The document is one page-width surface with no page frames or "Page N
-	  of M" (the rail's pages are estimates); blocks off screen skip layout and paint (content-visibility) instead of
-	  page virtualization. Tab moves between table cells; outside tables it
+	  of M"; blocks off screen skip layout and paint (content-visibility)
+	  instead of page virtualization. Tab moves between table cells; outside tables it
 	  leaves the editor. Images: PNG, JPEG, GIF and BMP.
 	- Also exported as the upstream name DocxEditorPreview; `className` is an
 	  alias of `class`. Dark mode stays parent-controlled (isDark +
@@ -99,6 +116,7 @@
 	import DocxPageRail from './DocxPageRail.svelte';
 	import {
 		acceptAllChanges,
+		addComment,
 		acceptChange,
 		activeBorderPresets,
 		applyBorderPreset,
@@ -168,15 +186,32 @@
 		firstChild,
 		inlineLength,
 		listParagraphs,
+		onOff,
 		paragraphLength,
+		wAttr,
 		type Alignment,
+		type BlockNode,
 		type ImageData,
 		type ParagraphNode,
 		type RunStyle
 	} from './model.js';
-	import { imageMimeType, openDocxPackage, readColumns, sectionColumnsAt, type DocxPackage } from './package.js';
+	import {
+		imageMimeType,
+		openDocxPackage,
+		readColumns,
+		sectionColumnsAt,
+		type DocxEditorComment,
+		type DocxPackage
+	} from './package.js';
 	import { pageAt, paginate, type EditorPage, type MeasuredBlock } from './pages.js';
-	import { DocumentRenderer, readDomSelection, writeDomSelection, type RenderOptions } from './render.js';
+	import {
+		DocumentRenderer,
+		paragraphElement,
+		positionToDomPoint,
+		readDomSelection,
+		writeDomSelection,
+		type RenderOptions
+	} from './render.js';
 
 	type Status = 'idle' | 'loading' | 'ready' | 'error';
 	type IconName =
@@ -196,6 +231,7 @@
 		| 'track'
 		| 'pages'
 		| 'comments'
+		| 'add-comment'
 		| 'link'
 		| 'borders'
 		| 'columns';
@@ -217,7 +253,7 @@
 		readOnly?: boolean;
 		/** Port addition: suggesting mode, where edits become tracked changes. Bindable. */
 		trackChanges?: boolean;
-		/** Port addition: author recorded on new tracked changes. */
+		/** Port addition: author recorded on new tracked changes and new comments. */
 		author?: string;
 		class?: string;
 		/** Alias of `class`, matching the upstream React prop. */
@@ -284,8 +320,18 @@
 	// The selection the Link editor applies to (focus moves to its field).
 	let linkSelection: EditorSelection | null = null;
 	let bordersOpen = $state(false);
-	let pages = $state.raw<EditorPage[]>([{ pageNumber: 1, excerpt: '' }]);
+	let pages = $state.raw<EditorPage[]>([]);
 	let activePage = $state(1);
+	let commentAnchors = $state.raw<Record<string, number>>({});
+	// Comment edits live outside undo history: the anchors are in the blocks, so
+	// undoing an Add comment hides the comment, and redo brings it back.
+	let addedComments = $state.raw<DocxEditorComment[]>([]);
+	let resolvedById = $state.raw<Record<string, boolean>>({});
+	let commentEditorOpen = $state(false);
+	let commentDraft = $state('');
+	let commentError = $state('');
+	let commentSelection: EditorSelection | null = null;
+	let commentInputEl = $state<HTMLTextAreaElement | null>(null);
 	let railHeight = $state(480);
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	let bordersEl = $state<HTMLDivElement | null>(null);
@@ -374,7 +420,15 @@
 	const listValue = $derived(focusParagraph?.props.list?.kind);
 	const table = $derived(selection ? tableContext(editorState) : null);
 	const changes = $derived(listChanges(blocks));
-	const comments = $derived(showComments ? listComments(blocks, pkg?.comments ?? []) : []);
+	// The document's comments as edited: resolved state applied, and added ones only while anchored.
+	const editedComments = $derived.by(() => {
+		const all = [...(pkg?.comments ?? []), ...addedComments].map((comment) =>
+			comment.id in resolvedById ? { ...comment, resolved: resolvedById[comment.id] } : comment
+		);
+		const added = new Set(addedComments.map((comment) => comment.id));
+		return listComments(blocks, all).filter((entry) => !added.has(entry.id) || entry.range);
+	});
+	const comments = $derived(showComments ? editedComments : []);
 	const selectedImage = $derived(imageInSelection(editorState));
 	const currentBorderContext = $derived(borderContext(editorState));
 	const activeBorders = $derived(activeBorderPresets(editorState));
@@ -392,7 +446,6 @@
 			: undefined
 	);
 	const pageTextHeight = $derived(layout ? Math.max(96, layout.heightPx - layout.margins.top - layout.margins.bottom) : 864);
-	const pageAspectRatio = $derived(layout ? layout.widthPx / layout.heightPx : 8.5 / 11);
 	const shell = useElementWidth<HTMLDivElement>();
 	const sidebarInline = $derived(useInlineThumbnailSidebar(shell.width));
 
@@ -425,8 +478,11 @@
 		storedStyle = null;
 		exportError = '';
 		linkEditorOpen = false;
+		commentEditorOpen = false;
+		addedComments = [];
+		resolvedById = {};
 		bordersOpen = false;
-		pages = [{ pageNumber: 1, excerpt: '' }];
+		pages = [];
 		activePage = 1;
 		if (!source) {
 			status = 'idle';
@@ -982,7 +1038,7 @@
 		exporting = true;
 		exportError = '';
 		try {
-			const bytes = await exportDocxPackage(opened, blocks);
+			const bytes = await exportDocxPackage(opened, blocks, editedComments);
 			onExport?.(bytes);
 			downloadBlob(new Blob([bytes as BlobPart], { type: DOCX_MIME_TYPE }), ensureDocxExtension(displayFileName));
 		} catch (failure) {
@@ -1053,6 +1109,108 @@
 			?.scrollIntoView?.({ block: 'center' });
 	}
 
+	/** Shows or hides the comment margin; showing it scrolls it into view when it is past the right edge. */
+	function toggleComments(): void {
+		showComments = !showComments;
+		if (!showComments || !scrollEl) return;
+		flushSync();
+		const margin = scrollEl.querySelector('.docx-comments');
+		if (!margin) return;
+		const past = margin.getBoundingClientRect().right - scrollEl.getBoundingClientRect().right + 16;
+		if (past > 0) scrollEl.scrollLeft += past;
+	}
+
+	function openCommentEditor(): void {
+		if (!canEdit) return;
+		commentSelection = liveState().selection;
+		commentDraft = '';
+		commentError = '';
+		commentEditorOpen = true;
+		linkEditorOpen = false;
+		bordersOpen = false;
+		flushSync();
+		commentInputEl?.focus();
+	}
+
+	function closeCommentEditor(): void {
+		commentEditorOpen = false;
+		commentError = '';
+		if (commentSelection) selection = commentSelection;
+		pendingSelection = selection;
+		focusEditor();
+		restoreSelection();
+	}
+
+	/** Upstream's createComment: anchors a new comment by `author` to the selected text. */
+	function submitComment(): void {
+		const text = commentDraft.trim();
+		if (!text) {
+			commentError = 'Write a comment first.';
+			return;
+		}
+		const at = commentSelection;
+		if (!at || isCollapsed(at)) {
+			commentError = 'Select the text to comment on.';
+			return;
+		}
+		const ids = [...(pkg?.comments ?? []), ...addedComments].map((comment) => Number(comment.id) || 0);
+		const id = String(Math.max(-1, ...ids) + 1);
+		const name = author?.trim() || 'Author';
+		const initials = name
+			.split(/\s+/)
+			.map((word) => word[0]?.toUpperCase() ?? '')
+			.join('')
+			.slice(0, 3);
+		addedComments = [
+			...addedComments,
+			{ id, author: name, initials, date: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'), text, resolved: false }
+		];
+		commentEditorOpen = false;
+		commentError = '';
+		commit(addComment({ blocks, selection: at }, id), { focus: true });
+		if (!showComments) toggleComments();
+	}
+
+	function setResolved(comment: CommentEntry, resolved: boolean): void {
+		if (!canEdit) return;
+		resolvedById = { ...resolvedById, [comment.id]: resolved };
+	}
+
+	/** Measures where each comment's anchor starts, in pixels from the top of the page. */
+	function measureCommentAnchors(): void {
+		const root = contentEl;
+		const page = pageEl;
+		if (!root || !page) return;
+		const next: Record<string, number> = {};
+		withFullLayout(root, () => {
+			const pageTop = page.getBoundingClientRect().top;
+			for (const comment of comments) {
+				if (!comment.range) continue;
+				const point = positionToDomPoint(root, comment.range.anchor);
+				let box: DOMRect | undefined;
+				if (point) {
+					const range = document.createRange();
+					range.setStart(point.node, point.offset);
+					// jsdom has no Range.getBoundingClientRect; a collapsed range can also have no box.
+					box = typeof range.getBoundingClientRect === 'function' ? range.getBoundingClientRect() : undefined;
+				}
+				if (!box || (box.top === 0 && box.height === 0)) {
+					box = paragraphElement(root, comment.range.anchor.blockId)?.getBoundingClientRect();
+				}
+				if (box) next[comment.id] = box.top - pageTop;
+			}
+		});
+		commentAnchors = next;
+	}
+
+	$effect(() => {
+		if (!showComments || !ready) return;
+		void comments;
+		void zoomScale;
+		const timer = setTimeout(measureCommentAnchors, 60);
+		return () => clearTimeout(timer);
+	});
+
 	// --- Pages ----------------------------------------------------------------------------
 
 	/** Top of the text area (inside the top margin) in viewport pixels. */
@@ -1061,18 +1219,53 @@
 		return (box?.top ?? 0) + (layout?.margins.top ?? 16) * (zoomScale / 100);
 	}
 
+	/**
+	 * Runs `read` with every block laid out. Off-screen blocks normally skip
+	 * layout (content-visibility), so their boxes would be placeholders.
+	 */
+	function withFullLayout<T>(root: HTMLElement, read: () => T): T {
+		root.classList.add('docx-measuring');
+		try {
+			return read();
+		} finally {
+			root.classList.remove('docx-measuring');
+		}
+	}
+
+	/** True for a paragraph whose section ends there and the next one starts on a new page. */
+	function endsWithPageSection(block: BlockNode | undefined): boolean {
+		const sectPr = block?.type === 'paragraph' ? firstChild(block.pPr, 'sectPr') : undefined;
+		const type = sectPr ? wAttr(firstChild(sectPr, 'type'), 'val') : null;
+		return Boolean(sectPr) && type !== 'continuous' && type !== 'nextColumn';
+	}
+
 	function measurePages(): void {
 		const root = contentEl;
 		if (!root) return;
 		const scale = zoomScale / 100;
-		const top = textTop();
+		const children = Array.from(root.children) as HTMLElement[];
 		const measured: MeasuredBlock[] = [];
-		for (const child of Array.from(root.children) as HTMLElement[]) {
-			if (child.hidden) continue;
-			const box = child.getBoundingClientRect();
-			measured.push({ top: (box.top - top) / scale, height: box.height / scale, text: child.textContent ?? '' });
-		}
-		pages = paginate(measured, pageTextHeight);
+		const breaks: number[] = [];
+		withFullLayout(root, () => {
+			const top = textTop();
+			const y = (viewportY: number) => (viewportY - top) / scale;
+			children.forEach((child, index) => {
+				const block = blocks[index];
+				if (child.hidden) {
+					const last = measured.at(-1);
+					measured.push({ top: last ? last.top + last.height : 0, height: 0 });
+					return;
+				}
+				const box = child.getBoundingClientRect();
+				measured.push({ top: y(box.top), height: box.height / scale });
+				if (block?.type === 'paragraph' && onOff(firstChild(block.pPr, 'pageBreakBefore'))) breaks.push(y(box.top));
+				if (endsWithPageSection(blocks[index - 1])) breaks.push(y(box.top));
+				for (const pageBreak of Array.from(child.querySelectorAll<HTMLElement>('[data-break="page"]'))) {
+					breaks.push(y(pageBreak.getBoundingClientRect().bottom));
+				}
+			});
+		});
+		pages = paginate(measured, pageTextHeight, breaks);
 		railHeight = Math.max(160, (scrollEl?.clientHeight || 480) - 8);
 		updateActivePage();
 	}
@@ -1081,7 +1274,7 @@
 		if (!sidebarOpen || !scrollEl) return;
 		const box = scrollEl.getBoundingClientRect();
 		const middle = box.top + scrollEl.clientHeight / 2;
-		activePage = pageAt((middle - textTop()) / (zoomScale / 100), pageTextHeight, pages.length);
+		activePage = pageAt((middle - textTop()) / (zoomScale / 100), pages);
 	}
 
 	function scrollToPage(pageNumber: number): void {
@@ -1089,19 +1282,18 @@
 		const viewport = scrollEl;
 		if (!viewport) return;
 		const offset = textTop() - viewport.getBoundingClientRect().top;
-		viewport.scrollTop = Math.max(0, viewport.scrollTop + offset + (pageNumber - 1) * pageTextHeight * (zoomScale / 100) - 16);
+		const pageTop = pages[pageNumber - 1]?.top ?? 0;
+		viewport.scrollTop = Math.max(0, viewport.scrollTop + offset + pageTop * (zoomScale / 100) - 16);
 	}
 
-	// Page slices are measured only while the rail is open, after each render.
-	// shortcut: blocks that have never been on screen are measured at their
-	// content-visibility placeholder height, so far pages are estimates; a real
-	// page layout would replace this.
+	// Pages are measured only while the rail is open, shortly after edits settle:
+	// measuring lays out the whole document.
 	$effect(() => {
 		if (!sidebarOpen || !ready) return;
 		void blocks;
 		void zoomScale;
-		const frame = requestAnimationFrame(measurePages);
-		return () => cancelAnimationFrame(frame);
+		const timer = setTimeout(measurePages, 120);
+		return () => clearTimeout(timer);
 	});
 
 	const keepSelection = (event: MouseEvent) => event.preventDefault();
@@ -1145,6 +1337,8 @@
 			<path d="M2 3h12v10H2zM6 3v10" />
 		{:else if name === 'comments'}
 			<path d="M2 3h12v8H6l-3 2.5V11H2z" />
+		{:else if name === 'add-comment'}
+			<path d="M2 3h12v8H6l-3 2.5V11H2zM8 5v4M6 7h4" />
 		{:else if name === 'link'}
 			<path d="M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5L8 4.5M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l1-1" />
 		{:else if name === 'borders'}
@@ -1200,9 +1394,22 @@
 				title="Show comments"
 				aria-pressed={showComments}
 				disabled={!ready}
-				onclick={() => (showComments = !showComments)}
+				onclick={toggleComments}
 			>
 				{@render icon('comments')}
+			</button>
+			<button
+				type="button"
+				class="icon"
+				aria-label="Add comment"
+				title="Add comment"
+				aria-haspopup="dialog"
+				aria-expanded={commentEditorOpen}
+				disabled={!canEdit}
+				onmousedown={keepSelection}
+				onclick={openCommentEditor}
+			>
+				{@render icon('add-comment')}
 			</button>
 			<button
 				type="button"
@@ -1647,7 +1854,10 @@
 						{pages}
 						{activePage}
 						{displayFileName}
-						aspectRatio={pageAspectRatio}
+						source={contentEl}
+						pageWidth={layout?.widthPx ?? 816}
+						pageHeight={layout?.heightPx ?? 1056}
+						margins={layout?.margins ?? { top: 16, right: 16, bottom: 16, left: 16 }}
 						height={railHeight}
 						{isDark}
 						onSelect={scrollToPage}
@@ -1678,6 +1888,33 @@
 					<button type="button" onclick={() => applyLink(undefined)}>Clear</button>
 					{#if linkError}
 						<p id="docx-link-error" class="docx-link-error" role="alert">{linkError}</p>
+					{/if}
+				</div>
+			{/if}
+			{#if commentEditorOpen}
+				<div class="docx-link-editor" role="dialog" aria-label="Add comment">
+					<textarea
+						bind:this={commentInputEl}
+						aria-label="Comment text"
+						placeholder="Add a comment"
+						rows="3"
+						aria-invalid={commentError ? 'true' : undefined}
+						aria-describedby={commentError ? 'docx-comment-error' : undefined}
+						bind:value={commentDraft}
+						onkeydown={(event) => {
+							if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+								event.preventDefault();
+								submitComment();
+							} else if (event.key === 'Escape') {
+								event.preventDefault();
+								closeCommentEditor();
+							}
+						}}
+					></textarea>
+					<button type="button" onclick={submitComment}>Comment</button>
+					<button type="button" onclick={closeCommentEditor}>Cancel</button>
+					{#if commentError}
+						<p id="docx-comment-error" class="docx-link-error" role="alert">{commentError}</p>
 					{/if}
 				</div>
 			{/if}
@@ -1718,12 +1955,17 @@
 							<span class="docx-image-handle" role="presentation" onpointerdown={startResize}></span>
 						</div>
 					{/if}
+					{#if showComments}
+						<DocxCommentsPanel
+							{comments}
+							anchors={commentAnchors}
+							onSelect={showComment}
+							onResolve={canEdit ? setResolved : undefined}
+						/>
+					{/if}
 				</div>
 			</div>
 		</div>
-		{#if showComments}
-			<DocxCommentsPanel {comments} onSelect={showComment} />
-		{/if}
 		{#if showTrackedChanges}
 			<DocxChangesPanel
 				{changes}
@@ -1932,6 +2174,21 @@
 		background: #111827;
 		border-color: #4b5563;
 	}
+	.docx-link-editor textarea {
+		flex: 1 1 100%;
+		padding: 0.375rem 0.5rem;
+		border: 1px solid #d1d5db;
+		border-radius: 0.375rem;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		font-size: 0.8125rem;
+		resize: vertical;
+	}
+	.docx-editor.dark .docx-link-editor textarea {
+		background: #111827;
+		border-color: #4b5563;
+	}
 	.docx-link-error {
 		flex-basis: 100%;
 		margin: 0;
@@ -2011,8 +2268,12 @@
 	.docx-editor.dark .docx-editor-scroll {
 		background: #030712;
 	}
+	/* The page, and the comment margin beside it when comments are shown. */
 	.docx-editor-page {
 		position: relative;
+		display: flex;
+		align-items: flex-start;
+		gap: 1rem;
 		width: max-content;
 		max-width: none;
 		margin: 0 auto;
@@ -2041,6 +2302,10 @@
 	.docx-editor-content > :global([data-block-id]) {
 		content-visibility: auto;
 		contain-intrinsic-size: auto 1.5em;
+	}
+	/* Set while the page rail measures the whole document. */
+	.docx-editor-content:global(.docx-measuring) > :global([data-block-id]) {
+		content-visibility: visible;
 	}
 	.docx-editor-content :global(p[data-kind='paragraph']) {
 		position: relative;

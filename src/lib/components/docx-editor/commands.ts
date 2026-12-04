@@ -36,6 +36,7 @@ import {
 	type Inline,
 	type LinkMark,
 	type ListProps,
+	type OpaqueInline,
 	type ParagraphNode,
 	type ParagraphProps,
 	type ParagraphRef,
@@ -1204,6 +1205,44 @@ export function listComments(
 			return anchor ? { ...comment, anchorText: anchor.anchorText, range: anchor.range } : { ...comment, anchorText: '' };
 		})
 		.sort((a, b) => rank(a.id) - rank(b.id));
+}
+
+let markerDocument: XMLDocument | undefined;
+
+/** A comment marker (commentRangeStart, commentRangeEnd or commentReference) for comment `id`. */
+function commentMarker(name: string, level: OpaqueInline['level'], id: string): OpaqueInline {
+	markerDocument ??= document.implementation.createDocument(W_NS, 'w:document', null);
+	const element = markerDocument.createElementNS(W_NS, `w:${name}`);
+	element.setAttributeNS(W_NS, 'w:id', id);
+	return { type: 'opaque', element, level, label: '', length: 0, style: {} };
+}
+
+/** Inserts zero-length inlines at an offset of a paragraph. */
+function insertMarkers(paragraph: ParagraphNode, offset: number, markers: Inline[]): ParagraphNode {
+	const [left, right] = splitInlines(paragraph.inlines, offset);
+	return withParagraph(paragraph, [...left, ...markers, ...right]);
+}
+
+/**
+ * Anchors a new comment (w:id `id`) to the selected range, like upstream's
+ * createComment: commentRangeStart and commentRangeEnd around the range and a
+ * commentReference run after it. The text is unchanged. A collapsed selection
+ * changes nothing.
+ */
+export function addComment(state: EditorState, id: string): EditorState {
+	const resolved = resolve(state);
+	if (!resolved || resolved.collapsed) return state;
+	const { start, end } = resolved;
+	const ended = insertMarkers(end.ref.paragraph, end.offset, [
+		commentMarker('commentRangeEnd', 'paragraph', id),
+		commentMarker('commentReference', 'run', id)
+	]);
+	let blocks = replaceBlock(state.blocks, end.ref.path, [ended]);
+	const startSource = start.ref === end.ref ? ended : start.ref.paragraph;
+	blocks = replaceBlock(blocks, start.ref.path, [
+		insertMarkers(startSource, start.offset, [commentMarker('commentRangeStart', 'paragraph', id)])
+	]);
+	return { blocks, selection: state.selection };
 }
 
 // ---------------------------------------------------------------------------

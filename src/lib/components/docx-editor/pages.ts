@@ -1,48 +1,65 @@
 // MIT License — Svelte 5 port of Extend UI docx-editor. Upstream: extend-hq/ui (MIT).
-// Page slices of the continuous editing surface, for the "Toggle pages"
-// thumbnail rail. Upstream paginates through @extend-ai/react-docx (React-only)
-// and paints page canvases; this editor is one page-wide surface, so its pages
-// are page-height slices of the measured content.
+// Pages of the continuous editing surface, for the "Toggle pages" thumbnail
+// rail. Upstream paginates through @extend-ai/react-docx (React-only); this
+// editor is one page-wide surface, so a page is a page-height slice of the
+// fully measured content that also ends early at a hard page break.
 
 /** One measured top-level block, in CSS pixels at 100% zoom from the top of the text area. */
 export interface MeasuredBlock {
 	top: number;
 	height: number;
-	text: string;
 }
 
-/** One page of the surface: its number and the text that starts on it. */
+/** One page of the surface. */
 export interface EditorPage {
 	pageNumber: number;
-	excerpt: string;
+	/** Where the page starts, in the same coordinates as MeasuredBlock.top. */
+	top: number;
+	/** Height of the page's slice: the page's text height, less when a hard break ends it. */
+	height: number;
+	/** Indexes of the first and last block the page shows (lastBlock < firstBlock when none). */
+	firstBlock: number;
+	lastBlock: number;
+	/** Top of the first block, which can start on an earlier page. */
+	firstBlockTop: number;
 }
-
-const EXCERPT_LENGTH = 160;
 
 /**
  * Splits measured blocks into pages of `pageHeight` (the page's text height).
- * A page no block starts on (inside a tall table or image) shows the block
- * that runs across it.
+ * `breaks` are offsets where a hard break (a page break, a page-break-before
+ * paragraph or a new-page section) starts the next page.
  */
-export function paginate(blocks: readonly MeasuredBlock[], pageHeight: number): EditorPage[] {
+export function paginate(
+	blocks: readonly MeasuredBlock[],
+	pageHeight: number,
+	breaks: readonly number[] = []
+): EditorPage[] {
 	const height = Math.max(1, pageHeight);
 	const bottom = Math.max(0, ...blocks.map((block) => block.top + block.height));
-	const count = Math.max(1, Math.ceil(bottom / height - 0.001));
-	return Array.from({ length: count }, (_, index) => {
-		const start = index * height;
-		const end = start + height;
-		let on = blocks.filter((block) => block.top >= start && block.top < end);
-		if (on.length === 0) on = blocks.filter((block) => block.top < start && block.top + block.height > start).slice(-1);
-		const text = on
-			.map((block) => block.text.trim())
-			.filter(Boolean)
-			.join(' ')
-			.replace(/\s+/g, ' ');
-		return { pageNumber: index + 1, excerpt: text.length > EXCERPT_LENGTH ? `${text.slice(0, EXCERPT_LENGTH - 1)}…` : text };
-	});
+	const hard = [...new Set(breaks)].filter((y) => y > 0).sort((a, b) => a - b);
+	const pages: EditorPage[] = [];
+	let start = 0;
+	do {
+		const end = Math.min(start + height, hard.find((y) => y > start + 0.001) ?? Infinity);
+		const on = (block: MeasuredBlock) =>
+			block.top < end && (block.top + block.height > start || block.top >= start);
+		const firstBlock = Math.max(0, blocks.findIndex(on));
+		pages.push({
+			pageNumber: pages.length + 1,
+			top: start,
+			height: end - start,
+			firstBlock,
+			lastBlock: blocks.findLastIndex(on),
+			firstBlockTop: blocks[firstBlock]?.top ?? start
+		});
+		start = end;
+	} while (start < bottom - 0.001);
+	return pages;
 }
 
 /** The 1-based page under a y offset (CSS pixels at 100% zoom from the top of the text area). */
-export function pageAt(y: number, pageHeight: number, pageCount: number): number {
-	return Math.min(Math.max(1, Math.floor(y / Math.max(1, pageHeight)) + 1), Math.max(1, pageCount));
+export function pageAt(y: number, pages: readonly EditorPage[]): number {
+	let found = 1;
+	for (const page of pages) if (page.top <= y) found = page.pageNumber;
+	return found;
 }

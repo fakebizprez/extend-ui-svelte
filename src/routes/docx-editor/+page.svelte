@@ -25,8 +25,8 @@
 <p>
 	Svelte 5 port of the Extend UI docx-editor. The .docx is parsed from its XML into a document
 	model, edited by pure commands with undo and redo, and exported by patching the original
-	package, so styles, numbering, headers, footers, footnotes, comments and settings come back
-	unchanged.
+	package, so styles, numbering, headers, footers, footnotes and settings come back unchanged,
+	and comments change only where you add or resolve one.
 </p>
 
 <div class="example-picker" role="group" aria-label="Example document">
@@ -83,9 +83,14 @@
 			tracked changes hides the markup and the panel.
 		</li>
 		<li>
+			Select text and click Add comment to comment on it as the author above. Show comments lists
+			the cards in the margin; Resolve and Reopen change a comment's state.
+		</li>
+		<li>
 			Download DOCX saves the document. Only <code>word/document.xml</code> and the parts an edit
-			needs (images, relationships, content types, numbering, and a heading style the file does
-			not define yet) change; everything else is copied from the original file byte for byte.
+			needs (images, relationships, content types, numbering, comments, and a heading style the
+			file does not define yet) change; everything else is copied from the original file byte for
+			byte.
 		</li>
 	</ul>
 </section>
@@ -124,15 +129,26 @@
 			bottom border.
 		</li>
 		<li>
-			Show comments lists the document's comments in a side panel, with the quoted text and a
-			button that selects it, instead of upstream's cards beside each anchor. Comments,
-			footnotes, fields and content controls stay read-only. Section columns is a read-only
-			indicator, as upstream; columns are drawn only when the document has one section.
+			Show comments shows upstream's comment cards in a margin beside the page, each level with
+			the text it comments on, with a Comment, Reply or Resolved badge. Each card also has a
+			Show in document button that selects the commented text.
 		</li>
 		<li>
-			Toggle pages opens the page thumbnail rail. Each thumbnail shows the text that starts on
-			that page rather than a painted image of it, and page breaks are estimated from the
-			page height.
+			Comments can be added and resolved, which is what upstream's editing engine offers (it has
+			no reply or delete). Add comment and the Resolve and Reopen buttons on the cards are port
+			additions, since upstream's shell shows comments read-only. New comments are saved to
+			<code>word/comments.xml</code> and resolved state to <code>word/commentsExtended.xml</code>,
+			as Word does. Undo removes a new comment; resolving is not an undo step. Footnotes, fields
+			and content controls stay read-only. Section columns is a read-only indicator, as upstream;
+			columns are drawn only when the document has one section.
+		</li>
+		<li>
+			Toggle pages opens the page thumbnail rail. Each thumbnail is a scaled-down copy of the
+			page's rendered content instead of upstream's canvas, made only for the thumbnails in view.
+			Pages are page-height slices of the whole
+			document, measured even where it has not been on screen, and page breaks, page-break-before
+			paragraphs and new-page sections start a new page. A slice can cut through a line or table
+			row that Word would move to the next page whole.
 		</li>
 		<li>
 			The document is one page-wide surface with no page frames and no "Page N of M" indicator.
@@ -148,7 +164,7 @@
 		</li>
 		<li>
 			Port additions: <code>trackChanges</code> (bindable) and <code>author</code> for
-			suggesting mode, the Tracked changes panel with Accept and Reject, the Table bar (insert
+			suggesting mode and new comments, the Tracked changes panel with Accept and Reject, the Table bar (insert
 			and delete rows and columns, delete table), image resizing, <code>showToolbar</code>,
 			<code>readOnly</code>, and <code>onExport</code> (called with the exported bytes).
 		</li>

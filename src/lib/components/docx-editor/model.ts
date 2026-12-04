@@ -276,7 +276,7 @@ export function wAttr(element: Element | undefined | null, name: string): string
 }
 
 /** OOXML on/off property: present means on unless w:val is 0/false/off. */
-function onOff(element: Element | undefined): boolean | undefined {
+export function onOff(element: Element | undefined): boolean | undefined {
 	if (!element) return undefined;
 	const value = wAttr(element, 'val');
 	if (value === null) return true;

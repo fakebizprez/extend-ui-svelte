@@ -2,10 +2,10 @@
 // Component tests: run in the Vitest client (jsdom) project against the real
 // fixtures (tests/fixtures/rich.docx and sample.docx), served by a fetch stub.
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import DocxEditor, { ensureDocxExtension, formatDocumentName } from './DocxEditor.svelte';
-import { rangeOf } from './commands.js';
+import { listComments, rangeOf } from './commands.js';
 import { blocksToEditorHtml, elementToBlocks } from './export.js';
 import { DocxEditorPreview } from './index.js';
 import { paragraphText, type ParagraphNode } from './model.js';
@@ -17,10 +17,12 @@ const DARK = { isDark: false, onIsDarkChange: () => {} };
 
 const RICH = new Uint8Array(readFileSync('tests/fixtures/rich.docx'));
 const SAMPLE = new Uint8Array(readFileSync('tests/fixtures/sample.docx'));
+const ANNOTATED = new Uint8Array(readFileSync('tests/fixtures/annotated.docx'));
 const SAMPLE_TEXT = 'Hello from the DOCX fixture';
 
 const FILES: Record<string, Uint8Array> = {
 	'https://example.com/rich.docx': RICH,
+	'https://example.com/annotated.docx': ANNOTATED,
 	'https://example.com/a.docx': SAMPLE,
 	'https://example.com/b.docx': SAMPLE,
 	'https://example.com/garbage.docx': new TextEncoder().encode('not a zip')
@@ -57,6 +59,23 @@ async function renderRich(props: Record<string, unknown> = {}) {
 	const result = render(DocxEditor, { ...DARK, src: 'https://example.com/rich.docx', ...props });
 	await vi.waitFor(() => expect(content()).toHaveTextContent('Quarterly Report'));
 	return result;
+}
+
+/**
+ * jsdom has no layout: for this test, stack the top-level blocks 20px apart
+ * below a 96px top margin; every other element sits at 0.
+ */
+function stackBlocks(): void {
+	const boxes = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+		this: HTMLElement
+	) {
+		const parent = this.parentElement;
+		const index = parent?.dataset.testid === 'docx-editor-content' ? [...parent.children].indexOf(this) : -1;
+		const top = index < 0 ? 0 : 96 + index * 20;
+		const height = index < 0 ? 0 : 20;
+		return { x: 0, y: top, top, left: 0, width: 600, height, right: 600, bottom: top + height } as DOMRect;
+	});
+	onTestFinished(() => boxes.mockRestore());
 }
 
 /** Puts the browser selection on model offsets of a paragraph (focus first, like a click). */
@@ -616,17 +635,85 @@ describe('DocxEditor: links, borders, columns, comments and pages', () => {
 		expect(screen.getByTitle('Section columns')).toHaveTextContent('1 col');
 	});
 
-	it('lists the document comments when Show comments is on', async () => {
+	it('shows comments as cards in the page margin, beside their anchors', async () => {
+		stackBlocks();
 		await renderRich();
 		const toggle = screen.getByRole('button', { name: 'Show comments' });
 		expect(toggle).toHaveAttribute('aria-pressed', 'false');
 		expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument();
 		await fireEvent.click(toggle);
 		expect(toggle).toHaveAttribute('aria-pressed', 'true');
-		const panel = screen.getByRole('complementary', { name: 'Comments' });
-		const [item] = within(panel).getAllByRole('listitem');
-		expect(item).toHaveTextContent('Avery Chen');
-		expect(item).toHaveTextContent('Link the signed agreement.');
+		const margin = screen.getByRole('complementary', { name: 'Comments' });
+		// Beside the page, scrolling with it, not a separate panel.
+		expect(margin.parentElement).toBe(content().parentElement);
+		const [card] = within(margin).getAllByRole('listitem');
+		expect(card).toHaveTextContent('Avery Chen');
+		expect(card).toHaveTextContent('Link the signed agreement.');
+		expect(within(card).getByText('Comment')).toBeInTheDocument();
+
+		// The card sits level with the block that holds its anchor.
+		await fireEvent.click(within(card).getByRole('button', { name: /Show comment by Avery Chen in document/ }));
+		let node = document.getSelection()!.anchorNode as Node;
+		while (node.parentNode !== content()) node = node.parentNode!;
+		const index = [...content().children].indexOf(node as Element);
+		await vi.waitFor(() => expect(card.style.top).toBe(`${96 + index * 20}px`));
+	});
+
+	it('adds a comment on the selection, resolves comments, and exports both', async () => {
+		const onExport = vi.fn();
+		await renderRich({ onExport, author: 'Sam Rivera' });
+		place(paragraphWith('Closing remarks'), 0, 7);
+		await fireEvent.click(screen.getByRole('button', { name: 'Add comment' }));
+		const dialog = screen.getByRole('dialog', { name: 'Add comment' });
+		const field = within(dialog).getByRole('textbox', { name: 'Comment text' });
+		expect(field).toHaveFocus();
+		await fireEvent.input(field, { target: { value: 'Expand this.' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Comment' }));
+		expect(screen.queryByRole('dialog', { name: 'Add comment' })).not.toBeInTheDocument();
+
+		// Adding turns comments on; the new card quotes the selected text.
+		const margin = screen.getByRole('complementary', { name: 'Comments' });
+		const card = (text: string) => within(margin).getAllByRole('listitem').find((item) => item.textContent?.includes(text))!;
+		expect(card('Expand this.')).toHaveTextContent('Sam Rivera');
+		expect(card('Expand this.')).toHaveTextContent('“Closing”');
+
+		await fireEvent.click(within(card('Link the signed agreement.')).getByRole('button', { name: 'Resolve' }));
+		expect(card('Link the signed agreement.').querySelector('[data-badge]')).toHaveTextContent('Resolved');
+		await fireEvent.click(within(card('Expand this.')).getByRole('button', { name: 'Resolve' }));
+		await fireEvent.click(within(card('Expand this.')).getByRole('button', { name: 'Reopen' }));
+		expect(card('Expand this.').querySelector('[data-badge]')).toHaveTextContent('Comment');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Download DOCX' }));
+		await vi.waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+		const exported = await openDocxPackage(onExport.mock.calls[0][0] as Uint8Array);
+		expect(exported.comments.map(({ author, initials, text, resolved }) => ({ author, initials, text, resolved }))).toEqual([
+			{ author: 'Avery Chen', initials: 'AC', text: 'Link the signed agreement.', resolved: true },
+			{ author: 'Sam Rivera', initials: 'SR', text: 'Expand this.', resolved: false }
+		]);
+		expect(listComments(exported.blocks, exported.comments)[1].anchorText).toBe('Closing');
+
+		// Undo takes the anchor away, and the new comment with it.
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(within(margin).getAllByRole('listitem')).toHaveLength(1);
+	});
+
+	it('keeps comments read-only in read-only mode', async () => {
+		await renderRich({ readOnly: true });
+		expect(screen.getByRole('button', { name: 'Add comment' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Show comments' }));
+		expect(within(screen.getByRole('complementary', { name: 'Comments' })).queryByRole('button', { name: 'Resolve' })).toBeNull();
+	});
+
+	it('marks replies and resolved comments, as upstream’s cards do', async () => {
+		render(DocxEditor, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await vi.waitFor(() => expect(content()).toHaveTextContent('Master Services Agreement'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Show comments' }));
+		const cards = within(screen.getByRole('complementary', { name: 'Comments' })).getAllByRole('listitem');
+		expect(cards.map((card) => card.querySelector('[data-badge]')?.textContent)).toEqual([
+			'Comment',
+			'Reply',
+			'Resolved'
+		]);
 	});
 
 	it('opens and closes the page thumbnail rail with Toggle pages', async () => {
@@ -639,5 +726,33 @@ describe('DocxEditor: links, borders, columns, comments and pages', () => {
 		expect(screen.getByRole('button', { name: 'Page 1' })).toHaveAttribute('aria-current', 'page');
 		await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
 		expect(rail()).toHaveAttribute('data-sidebar-open', 'false');
+	});
+
+	it('paints each thumbnail from the page’s rendered blocks, scaled down', async () => {
+		stackBlocks();
+		await renderRich();
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+		const thumbnail = await vi.waitFor(() => {
+			const sheet = screen.getByRole('button', { name: 'Page 1' }).querySelector<HTMLElement>('[data-page-sheet]');
+			expect(sheet).not.toBeNull();
+			return sheet!;
+		});
+		// A copy of the page's blocks, not an excerpt: the title keeps its element and style.
+		const title = paragraphWith('Quarterly Report');
+		const copy = thumbnail.querySelector<HTMLElement>(`[data-block-id="${title.dataset.blockId}"]`);
+		expect(copy?.outerHTML).toBe(title.outerHTML);
+		expect(thumbnail.querySelector('[data-kind="table"]')).not.toBeNull();
+		expect(thumbnail.style.transform).toMatch(/^scale\(0\.\d+\)$/);
+		expect(thumbnail).toHaveAttribute('inert');
+		expect(thumbnail.closest('[aria-hidden="true"]')).not.toBeNull();
+
+		// Edits repaint the thumbnail.
+		place(paragraphWith('Quarterly Report'), 0);
+		type('Q4 ');
+		await vi.waitFor(() =>
+			expect(
+				screen.getByRole('button', { name: 'Page 1' }).querySelector('[data-page-sheet] p[data-kind="paragraph"]')?.textContent
+			).toMatch(/^Q4 Quarterly Report/)
+		);
 	});
 });

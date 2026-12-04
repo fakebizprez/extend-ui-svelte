@@ -212,13 +212,40 @@ describe('comments', () => {
 		annotated = await openDocxPackage(readFileSync('tests/fixtures/annotated.docx'));
 	});
 
-	it('reads the comments part', () => {
+	it('reads the comments part, with replies and resolved state from commentsExtended', () => {
 		expect(annotated.comments).toEqual([
-			{ id: '0', author: 'Avery Chen', initials: 'AC', date: '2026-01-15T10:00:00Z', text: 'Confirm net 30 with finance.' },
-			{ id: '1', author: 'Jordan Lee', initials: 'JL', date: '2026-01-16T09:30:00Z', text: 'Finance approved net 30.' },
-			{ id: '2', author: 'Avery Chen', initials: 'AC', date: '2026-01-17T14:15:00Z', text: 'Typo fixed.' }
+			{
+				id: '0',
+				author: 'Avery Chen',
+				initials: 'AC',
+				date: '2026-01-15T10:00:00Z',
+				text: 'Confirm net 30 with finance.',
+				paraId: '10000001',
+				resolved: false
+			},
+			{
+				id: '1',
+				author: 'Jordan Lee',
+				initials: 'JL',
+				date: '2026-01-16T09:30:00Z',
+				text: 'Finance approved net 30.',
+				paraId: '10000002',
+				parentId: '0',
+				resolved: false
+			},
+			{
+				id: '2',
+				author: 'Avery Chen',
+				initials: 'AC',
+				date: '2026-01-17T14:15:00Z',
+				text: 'Typo fixed.',
+				paraId: '10000003',
+				resolved: true
+			}
 		]);
+		// No commentsExtended part: nothing is resolved.
 		expect(pkg.comments).toHaveLength(1);
+		expect(pkg.comments[0].resolved).toBe(false);
 	});
 
 	it('lists comments in document order with the text and range they anchor to', () => {

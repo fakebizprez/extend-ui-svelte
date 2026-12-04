@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import {
+	addComment,
 	caretAt,
 	deleteBackward,
 	insertImage,
@@ -13,6 +14,7 @@ import {
 	insertTableColumn,
 	insertText,
 	listChanges,
+	listComments,
 	rangeOf,
 	resizeImage,
 	applyBorderPreset,
@@ -706,5 +708,105 @@ describe('exportDocxPackage: columns and comments', () => {
 		const edited = insertText({ blocks, selection: caretAt(first.id, 0) }, 'Two ');
 		const xml = await partText(await exportDocxPackage(pkg, edited.blocks), 'word/document.xml');
 		expect(xml).toContain('<w:sectPr><w:cols w:num="2" w:space="360"/></w:sectPr>');
+	});
+});
+
+describe('exportDocxPackage: editing comments', () => {
+	const W14 = 'http://schemas.microsoft.com/office/word/2010/wordml';
+	const W15 = 'http://schemas.microsoft.com/office/word/2012/wordml';
+
+	it('writes a new comment into new comments and commentsExtended parts', async () => {
+		const bytes = await minimalPackage('Pay within thirty days');
+		const pkg = await openDocxPackage(bytes);
+		const first = paragraphAt(pkg, 0);
+		const edited = addComment(state(pkg, rangeOf(first.id, 4, first.id, 10)), '0');
+		const comment = {
+			id: '0',
+			author: 'Avery Chen',
+			initials: 'AC',
+			date: '2026-02-01T10:00:00Z',
+			text: 'Net 30?\nConfirm with finance & legal.',
+			resolved: false
+		};
+		const out = await exportDocxPackage(pkg, edited.blocks, [comment]);
+		expect(await changedParts(bytes, out)).toEqual([
+			'[Content_Types].xml',
+			'word/_rels/document.xml.rels',
+			'word/comments.xml',
+			'word/commentsExtended.xml',
+			'word/document.xml'
+		]);
+
+		const comments = await partText(out, 'word/comments.xml');
+		expect(comments).toMatch(/^<\?xml version="1.0" encoding="UTF-8" standalone="yes"\?>/);
+		expect(comments).toContain(`<w:comments xmlns:w="${W_NS}" xmlns:w14="${W14}">`);
+		const paraIds = [...comments.matchAll(/w14:paraId="([0-9A-F]{8})"/g)].map((match) => match[1]);
+		expect(paraIds).toHaveLength(2);
+		expect(Number.parseInt(paraIds[1], 16)).toBeLessThan(0x80000000);
+		expect(comments).toContain(
+			'<w:comment w:id="0" w:author="Avery Chen" w:date="2026-02-01T10:00:00Z" w:initials="AC">' +
+				`<w:p w14:paraId="${paraIds[0]}" w14:textId="77777777"><w:r><w:annotationRef/></w:r><w:r><w:t xml:space="preserve">Net 30?</w:t></w:r></w:p>` +
+				`<w:p w14:paraId="${paraIds[1]}" w14:textId="77777777"><w:r><w:t xml:space="preserve">Confirm with finance &amp; legal.</w:t></w:r></w:p>` +
+				'</w:comment>'
+		);
+		expect(await partText(out, 'word/commentsExtended.xml')).toContain(
+			`<w15:commentsEx xmlns:w15="${W15}"><w15:commentEx w15:paraId="${paraIds[1]}" w15:done="0"/></w15:commentsEx>`
+		);
+		const rels = await partText(out, 'word/_rels/document.xml.rels');
+		expect(rels).toMatch(/Type="http:\/\/schemas.openxmlformats.org\/officeDocument\/2006\/relationships\/comments" Target="comments.xml"/);
+		expect(rels).toMatch(/Type="http:\/\/schemas.microsoft.com\/office\/2011\/relationships\/commentsExtended" Target="commentsExtended.xml"/);
+		const types = await partText(out, '[Content_Types].xml');
+		expect(types).toContain(
+			'<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>'
+		);
+		expect(types).toContain(
+			'<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/>'
+		);
+		const xml = await partText(out, 'word/document.xml');
+		expect(xml).toContain('<w:commentRangeStart w:id="0"/><w:r><w:t>within</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>');
+
+		const reopened = await openDocxPackage(out);
+		expect(reopened.comments).toEqual([{ ...comment, paraId: paraIds[1] }]);
+		expect(listComments(reopened.blocks, reopened.comments)[0].anchorText).toBe('within');
+	});
+
+	it('resolves and reopens comments in commentsExtended without touching the document', async () => {
+		const annotated = readFileSync('tests/fixtures/annotated.docx');
+		const pkg = await openDocxPackage(annotated);
+		const comments = pkg.comments.map((comment) => ({ ...comment, resolved: comment.id === '0' }));
+		const out = await exportDocxPackage(pkg, pkg.blocks, comments);
+		expect(await changedParts(annotated, out)).toEqual(['word/commentsExtended.xml']);
+		const extended = await partText(out, 'word/commentsExtended.xml');
+		expect(extended).toContain('<w15:commentEx w15:paraId="10000001" w15:done="1"/>');
+		expect(extended).toContain('<w15:commentEx w15:paraId="10000002" w15:paraIdParent="10000001" w15:done="0"/>');
+		expect(extended).toContain('<w15:commentEx w15:paraId="10000003" w15:done="0"/>');
+		const reopened = await openDocxPackage(out);
+		expect(reopened.comments.map((comment) => [comment.resolved, comment.parentId])).toEqual([
+			[true, undefined],
+			[false, '0'],
+			[false, undefined]
+		]);
+	});
+
+	it('gives a comment a paragraph id when resolving it needs one', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const out = await exportDocxPackage(pkg, pkg.blocks, [{ ...pkg.comments[0], resolved: true }]);
+		expect(await changedParts(RICH, out)).toEqual([
+			'[Content_Types].xml',
+			'word/_rels/document.xml.rels',
+			'word/comments.xml',
+			'word/commentsExtended.xml'
+		]);
+		const paraId = /<w:p w14:paraId="([0-9A-F]{8})"/.exec(await partText(out, 'word/comments.xml'))?.[1];
+		expect(paraId).toBeTruthy();
+		expect(await partText(out, 'word/commentsExtended.xml')).toContain(
+			`<w15:commentEx w15:paraId="${paraId}" w15:done="1"/>`
+		);
+		expect((await openDocxPackage(out)).comments[0].resolved).toBe(true);
+	});
+
+	it('leaves the comment parts alone when no comment changed', async () => {
+		const pkg = await openDocxPackage(RICH);
+		expect(await changedParts(RICH, await exportDocxPackage(pkg, pkg.blocks, pkg.comments))).toEqual([]);
 	});
 });

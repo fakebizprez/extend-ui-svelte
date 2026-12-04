@@ -297,6 +297,33 @@ test('links selected text, adds a bottom border and exports both', async ({ page
 	expect(xml).toContain('<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="auto"/></w:pBdr>');
 });
 
+test('adds a comment on selected text, resolves one, and exports comments.xml and commentsExtended.xml', async ({ page }) => {
+	const editor = await openEditor(page);
+	const closing = paragraph(editor, 'Closing remarks');
+	await closing.getByText('Closing remarks').dblclick();
+	await page.getByRole('button', { name: 'Add comment' }).click();
+	await page.getByRole('textbox', { name: 'Comment text' }).fill('Expand this section.');
+	await page.getByRole('button', { name: 'Comment', exact: true }).click();
+
+	const margin = page.getByRole('complementary', { name: 'Comments' });
+	const added = margin.getByRole('listitem').filter({ hasText: 'Expand this section.' });
+	await expect(added).toContainText('Docs reader');
+	await expect(added.locator('[data-badge]')).toHaveText('Comment');
+	const existing = margin.getByRole('listitem').filter({ hasText: 'Link the signed agreement.' });
+	await existing.getByRole('button', { name: 'Resolve' }).click();
+	await expect(existing.locator('[data-badge]')).toHaveText('Resolved');
+
+	const zip = await download(page);
+	const comments = await zip.file('word/comments.xml')!.async('string');
+	expect(comments).toMatch(/<w:comment w:id="1" w:author="Docs reader" w:date="[^"]+" w:initials="DR">/);
+	expect(comments).toContain('Expand this section.');
+	const extended = await zip.file('word/commentsExtended.xml')!.async('string');
+	expect(extended.match(/w15:done="1"/g)).toHaveLength(1);
+	expect(extended.match(/w15:done="0"/g)).toHaveLength(1);
+	const xml = await zip.file('word/document.xml')!.async('string');
+	expect(xml).toMatch(/<w:commentRangeStart w:id="1"\/>.*<w:commentRangeEnd w:id="1"\/><w:r><w:commentReference w:id="1"\/><\/w:r>/);
+});
+
 test('shows comments, section columns and the page thumbnail rail', async ({ page }) => {
 	const editor = await openEditor(page);
 	await expect(page.getByTitle('Section columns')).toHaveText(/1 col/);
@@ -314,4 +341,118 @@ test('shows comments, section columns and the page thumbnail rail', async ({ pag
 	await first.click();
 	await page.getByRole('button', { name: 'Toggle pages' }).click();
 	await expect(first).toBeHidden();
+});
+
+test('shows comment cards in the margin, level with their anchors', async ({ page }) => {
+	await openEditor(page);
+	await page.getByRole('button', { name: 'Contract with comments and edits' }).click();
+	const editor = page.getByTestId('docx-editor-content');
+	await expect(editor).toContainText('Master Services Agreement', { timeout: 20000 });
+	await page.getByRole('button', { name: 'Show comments' }).click();
+	const cards = page.getByRole('complementary', { name: 'Comments' }).getByRole('listitem');
+	await expect(cards).toHaveCount(3);
+	await expect(cards.locator('[data-badge]')).toHaveText(['Comment', 'Reply', 'Resolved']);
+
+	const content = (await editor.boundingBox())!;
+	const anchor = async (text: string) => (await editor.getByText(text, { exact: true }).boundingBox())!;
+	const payment = await anchor('payment terms');
+	const notice = await anchor('written notice');
+	await expect
+		.poll(async () => Math.abs((await cards.nth(0).boundingBox())!.y - payment.y))
+		.toBeLessThan(4);
+	const boxes = await Promise.all([0, 1, 2].map(async (n) => (await cards.nth(n).boundingBox())!));
+	for (const box of boxes) expect(box.x).toBeGreaterThanOrEqual(content.x + content.width);
+	// The reply shares its anchor, so it stacks right below the first card; the
+	// third card sits at its anchor unless the cards above push it down.
+	expect(Math.abs(boxes[1].y - (boxes[0].y + boxes[0].height + 8))).toBeLessThan(2);
+	expect(Math.abs(boxes[2].y - Math.max(notice.y, boxes[1].y + boxes[1].height + 8))).toBeLessThan(4);
+	// Turning comments on scrolls the margin into view.
+	const scroller = (await page.locator('.docx-editor-scroll').boundingBox())!;
+	expect(boxes[0].x + boxes[0].width).toBeLessThanOrEqual(scroller.x + scroller.width);
+});
+
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+/** A minimal Letter-size .docx with the given body content. */
+async function docxWithBody(body: string): Promise<Buffer> {
+	const zip = new JSZip();
+	zip.file(
+		'[Content_Types].xml',
+		'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+			'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+			'<Default Extension="xml" ContentType="application/xml"/>' +
+			'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+	);
+	zip.file(
+		'_rels/.rels',
+		'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+			'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+	);
+	zip.file(
+		'word/document.xml',
+		`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}"><w:body>${body}` +
+			'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
+	);
+	return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+/** Opens the docs page, then imports a generated .docx into the editor. */
+async function openDocx(page: Page, name: string, body: string): Promise<Locator> {
+	await openEditor(page);
+	await page.getByTestId('docx-editor-upload-input').setInputFiles({
+		name,
+		mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+		buffer: await docxWithBody(body)
+	});
+	const editor = page.getByTestId('docx-editor-content');
+	await expect(editor).not.toContainText('Quarterly Report', { timeout: 20000 });
+	return editor;
+}
+
+const pageCount = async (page: Page) =>
+	Number(await page.getByTestId('docx-editor-pages').getAttribute('data-page-count'));
+
+test('counts pages exactly, including blocks that were never on screen', async ({ page }) => {
+	const sentence = 'Every paragraph in this long document wraps over several lines of the page. '.repeat(5);
+	const body = Array.from({ length: 150 }, (_, n) => `<w:p><w:r><w:t>${n + 1}. ${sentence}</w:t></w:r></w:p>`).join('');
+	const editor = await openDocx(page, 'long.docx', body);
+	await expect(editor).toContainText('1. Every paragraph');
+
+	// The real count: lay out every block, then slice the text height (11in
+	// page less 1in margins = 864px, text starting 96px down) into pages.
+	const expected = await editor.evaluate((content) => {
+		const blocks = Array.from(content.children) as HTMLElement[];
+		for (const block of blocks) block.style.contentVisibility = 'visible';
+		const textTop = content.getBoundingClientRect().top + 96;
+		const bottom = Math.max(...blocks.map((block) => block.getBoundingClientRect().bottom)) - textTop;
+		for (const block of blocks) block.style.contentVisibility = '';
+		return Math.ceil(bottom / 864 - 0.001);
+	});
+	expect(expected).toBeGreaterThan(10);
+
+	await page.getByRole('button', { name: 'Toggle pages' }).click();
+	await expect.poll(() => pageCount(page)).toBe(expected);
+});
+
+test('starts a new page at page breaks and page-break-before paragraphs', async ({ page }) => {
+	const editor = await openDocx(
+		page,
+		'breaks.docx',
+		'<w:p><w:r><w:t>First page</w:t></w:r></w:p>' +
+			'<w:p><w:r><w:br w:type="page"/><w:t>Second page</w:t></w:r></w:p>' +
+			'<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Third page</w:t></w:r></w:p>'
+	);
+	await expect(editor).toContainText('Third page');
+	await page.getByRole('button', { name: 'Toggle pages' }).click();
+	await expect.poll(() => pageCount(page)).toBe(3);
+	// Each thumbnail is a scaled copy of the blocks on its page.
+	const sheet = (n: number) => page.getByRole('button', { name: `Page ${n}`, exact: true }).locator('[data-page-sheet]');
+	await expect(sheet(1)).toContainText('First page');
+	await expect(sheet(2)).toContainText('Second page');
+	await expect(sheet(2)).not.toContainText('Third page');
+	await expect(sheet(3)).toHaveText('Third page');
+	const box = await sheet(1).boundingBox();
+	expect(box?.width).toBeCloseTo(92, 0);
+	await page.getByRole('button', { name: 'Page 3', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Page 3', exact: true })).toHaveAttribute('aria-current', 'page');
 });

@@ -96,6 +96,12 @@ export interface DocxEditorComment {
 	date?: string;
 	/** Plain text of the comment body. */
 	text: string;
+	/** w14:paraId of the comment's last paragraph, which commentsExtended refers to. */
+	paraId?: string;
+	/** Id of the comment this one replies to (commentsExtended threading). */
+	parentId?: string;
+	/** True when the thread is marked done in commentsExtended. */
+	resolved: boolean;
 }
 
 export interface DocxPackage {
@@ -344,24 +350,54 @@ export function sectionColumnsAt(
 	return readColumns(bodySectPr);
 }
 
-export function readComments(xmlText: string | null): DocxEditorComment[] {
+export const W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml';
+export const W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml';
+export const COMMENTS_EXTENDED_REL = 'http://schemas.microsoft.com/office/2011/relationships/commentsExtended';
+
+/**
+ * Reads the comments part, and from commentsExtended (keyed by the w14:paraId
+ * of each comment's last paragraph) which comment replies to which and which
+ * threads are done.
+ */
+export function readComments(xmlText: string | null, extendedText: string | null = null): DocxEditorComment[] {
 	if (!xmlText) return [];
 	const xml = parseXml(xmlText, 'Comments');
-	return childElements(xml.documentElement, 'comment').map((element) => {
-		const paragraphs = Array.from(element.getElementsByTagNameNS(W_NS, 'p')).map((p) =>
+	const extended = new Map<string, { parent?: string; done: boolean }>();
+	if (extendedText) {
+		const ex = parseXml(extendedText, 'Comments extended');
+		for (const entry of Array.from(ex.getElementsByTagNameNS(W15_NS, 'commentEx'))) {
+			const paraId = entry.getAttributeNS(W15_NS, 'paraId');
+			if (!paraId) continue;
+			const done = entry.getAttributeNS(W15_NS, 'done');
+			const parent = entry.getAttributeNS(W15_NS, 'paraIdParent');
+			extended.set(paraId, { ...(parent ? { parent } : {}), done: done === '1' || done === 'true' });
+		}
+	}
+	const comments = childElements(xml.documentElement, 'comment').map((element) => {
+		const ps = Array.from(element.getElementsByTagNameNS(W_NS, 'p'));
+		const paragraphs = ps.map((p) =>
 			Array.from(p.getElementsByTagNameNS(W_NS, 't'))
 				.map((t) => t.textContent ?? '')
 				.join('')
 		);
 		const initials = wAttr(element, 'initials');
 		const date = wAttr(element, 'date');
+		const paraId = ps.at(-1)?.getAttributeNS(W14_NS, 'paraId') || undefined;
 		return {
 			id: wAttr(element, 'id') ?? '',
 			author: wAttr(element, 'author') ?? '',
 			...(initials ? { initials } : {}),
 			...(date ? { date } : {}),
-			text: paragraphs.join('\n').trim()
-		};
+			text: paragraphs.join('\n').trim(),
+			...(paraId ? { paraId } : {}),
+			resolved: Boolean(paraId && extended.get(paraId)?.done)
+		} as DocxEditorComment;
+	});
+	const idByParaId = new Map(comments.filter((c) => c.paraId).map((c) => [c.paraId!, c.id]));
+	return comments.map((comment) => {
+		const parent = comment.paraId ? extended.get(comment.paraId)?.parent : undefined;
+		const parentId = parent ? idByParaId.get(parent) : undefined;
+		return parentId ? { ...comment, parentId } : comment;
 	});
 }
 
@@ -410,7 +446,11 @@ export async function openDocxPackage(bytes: ArrayBuffer | Uint8Array): Promise<
 	const theme = readTheme(await readPart('theme'));
 	const styles = readStyles(await readPart('styles'), theme);
 	const numbering = readNumbering(await readPart('numbering'));
-	const comments = readComments(await readPart('comments'));
+	const extendedRel = [...rels.values()].find((rel) => rel.type === COMMENTS_EXTENDED_REL && !rel.external);
+	const comments = readComments(
+		await readPart('comments'),
+		extendedRel ? await readText(zip, resolvePartPath(documentPath, extendedRel.target)) : null
+	);
 
 	// Images referenced by pictures, as data: URLs for display.
 	const images = new Map<string, string>();

@@ -42,10 +42,14 @@ import {
 } from './model.js';
 import { DEFAULT_HEADING_PREVIEW_RUN_STYLES, FALLBACK_PARAGRAPH_STYLES } from './formatting.js';
 import {
+	COMMENTS_EXTENDED_REL,
 	CONTENT_TYPES_NS,
 	REL_TYPE_BASE,
 	RELATIONSHIPS_NS,
 	resolvePartPath,
+	W14_NS,
+	W15_NS,
+	type DocxEditorComment,
 	type DocxPackage,
 	type ZipArchive
 } from './package.js';
@@ -1081,6 +1085,157 @@ async function writeContentTypes(writer: Writer, edits: PartEdits): Promise<void
 	edits.parts.set(path, serializeXml(types, declarationOf(text)));
 }
 
+// --- Comments ----------------------------------------------------------------
+
+const COMMENTS_REL = `${REL_TYPE_BASE}/comments`;
+const COMMENTS_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml';
+const COMMENTS_EXTENDED_CONTENT_TYPE =
+	'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml';
+const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+
+interface CommentChanges {
+	added: DocxEditorComment[];
+	/** Comments from the package whose resolved state changed. */
+	resolved: DocxEditorComment[];
+}
+
+function commentChanges(pkg: DocxPackage, comments: readonly DocxEditorComment[]): CommentChanges | null {
+	const original = new Map(pkg.comments.map((comment) => [comment.id, comment]));
+	const added = comments.filter((comment) => !original.has(comment.id));
+	const resolved = comments.filter((comment) => {
+		const before = original.get(comment.id);
+		return before !== undefined && before.resolved !== comment.resolved;
+	});
+	return added.length || resolved.length ? { added, resolved } : null;
+}
+
+/** The part a relationship of `type` points at, or a free word/<name>.xml with its new relationship. */
+async function commentPart(
+	writer: Writer,
+	edits: PartEdits,
+	type: string,
+	name: string,
+	contentType: string,
+	emptyXml: string
+): Promise<{ xml: XMLDocument; save: () => void }> {
+	const { pkg } = writer;
+	const rel = [...pkg.rels.values()].find((entry) => entry.type === type && !entry.external);
+	const path = rel ? resolvePartPath(pkg.documentPath, rel.target) : freePartPath(writer, name, 'xml');
+	const text = rel ? await readPart(pkg.zip, path) : null;
+	const xml = parseXmlText(text ?? emptyXml);
+	return {
+		xml,
+		save: () => {
+			edits.parts.set(path, serializeXml(xml, declarationOf(text)));
+			if (!rel) edits.relationships.push({ id: allocateRelId(writer), type, target: path.slice(documentFolder(pkg).length) });
+			if (text === null) edits.overrides.push({ partName: `/${path}`, contentType });
+		}
+	};
+}
+
+/**
+ * Writes new comments into the comments part and resolved state into
+ * commentsExtended (w15:commentEx w15:done, keyed by the w14:paraId of the
+ * comment's last paragraph), as Word and upstream do. Comments already in the
+ * package keep their XML; one that is resolved without a paragraph id gets one.
+ */
+async function writeComments(writer: Writer, changes: CommentChanges, edits: PartEdits): Promise<void> {
+	const comments = await commentPart(
+		writer,
+		edits,
+		COMMENTS_REL,
+		'comments',
+		COMMENTS_CONTENT_TYPE,
+		`<w:comments xmlns:w="${W_NS}" xmlns:w14="${W14_NS}"/>`
+	);
+	const doc = comments.xml;
+	const root = doc.documentElement;
+	const taken = new Set(
+		[doc, writer.pkg.xml].flatMap((part) =>
+			Array.from(part.getElementsByTagNameNS(W_NS, 'p')).map((p) => p.getAttributeNS(W14_NS, 'paraId') ?? '')
+		)
+	);
+	let counter = 1;
+	const nextParaId = () => {
+		let id = '';
+		do id = (counter++).toString(16).toUpperCase().padStart(8, '0');
+		while (taken.has(id));
+		taken.add(id);
+		return id;
+	};
+	const declareW14 = () => {
+		if (!root.hasAttribute('xmlns:w14')) root.setAttributeNS(XMLNS_NS, 'xmlns:w14', W14_NS);
+	};
+	const paragraph = (text: string, first: boolean) => {
+		const p = wEl(doc, 'p');
+		p.setAttributeNS(W14_NS, 'w14:paraId', nextParaId());
+		p.setAttributeNS(W14_NS, 'w14:textId', '77777777');
+		if (first) p.appendChild(wEl(doc, 'r', {}, [wEl(doc, 'annotationRef')]));
+		const t = wEl(doc, 't');
+		t.setAttributeNS(XML_NS, 'xml:space', 'preserve');
+		t.textContent = text;
+		p.appendChild(wEl(doc, 'r', {}, [t]));
+		return p;
+	};
+
+	const extendedEntries: { paraId: string; done: boolean }[] = [];
+	let commentsEdited = false;
+	for (const comment of changes.added) {
+		declareW14();
+		const element = wEl(doc, 'comment', {
+			id: comment.id,
+			author: comment.author,
+			...(comment.date ? { date: comment.date } : {}),
+			...(comment.initials ? { initials: comment.initials } : {})
+		});
+		comment.text.split('\n').forEach((line, index) => element.appendChild(paragraph(line, index === 0)));
+		root.appendChild(element);
+		const last = element.lastElementChild!.getAttributeNS(W14_NS, 'paraId')!;
+		extendedEntries.push({ paraId: last, done: comment.resolved });
+		commentsEdited = true;
+	}
+	for (const comment of changes.resolved) {
+		let paraId = comment.paraId;
+		if (!paraId) {
+			const element = childElements(root, 'comment').find((entry) => wAttr(entry, 'id') === comment.id);
+			const last = element ? childElements(element, 'p').at(-1) : undefined;
+			if (!last) continue;
+			declareW14();
+			paraId = nextParaId();
+			last.setAttributeNS(W14_NS, 'w14:paraId', paraId);
+			commentsEdited = true;
+		}
+		extendedEntries.push({ paraId, done: comment.resolved });
+	}
+	if (commentsEdited) comments.save();
+
+	const extended = await commentPart(
+		writer,
+		edits,
+		COMMENTS_EXTENDED_REL,
+		'commentsExtended',
+		COMMENTS_EXTENDED_CONTENT_TYPE,
+		`<w15:commentsEx xmlns:w15="${W15_NS}"/>`
+	);
+	const exRoot = extended.xml.documentElement;
+	const byParaId = new Map(
+		Array.from(exRoot.getElementsByTagNameNS(W15_NS, 'commentEx')).map((entry) => [
+			entry.getAttributeNS(W15_NS, 'paraId'),
+			entry
+		])
+	);
+	for (const { paraId, done } of extendedEntries) {
+		let entry = byParaId.get(paraId);
+		if (!entry) {
+			entry = extended.xml.createElementNS(W15_NS, 'w15:commentEx');
+			entry.setAttributeNS(W15_NS, 'w15:paraId', paraId);
+			exRoot.appendChild(entry);
+		}
+		entry.setAttributeNS(W15_NS, 'w15:done', done ? '1' : '0');
+	}
+	if (extendedEntries.length) extended.save();
+}
+
 function unchanged(pkg: DocxPackage, blocks: readonly BlockNode[]): boolean {
 	return blocks.length === pkg.blocks.length && blocks.every((block, index) => block === pkg.blocks[index]);
 }
@@ -1088,15 +1243,19 @@ function unchanged(pkg: DocxPackage, blocks: readonly BlockNode[]): boolean {
 /**
  * The parts an export rewrites (zip path -> content): word/document.xml when
  * the body changed, plus relationships, content types, media, numbering and
- * styles when new images, lists or fallback headings need them. Every other
- * part stays as it was.
+ * styles when new images, lists or fallback headings need them, and the
+ * comment parts when `comments` (the document's comments as edited) adds or
+ * resolves one. Every other part stays as it was.
  */
 export async function patchDocxParts(
 	pkg: DocxPackage,
-	blocks: readonly BlockNode[]
+	blocks: readonly BlockNode[],
+	comments: readonly DocxEditorComment[] = pkg.comments
 ): Promise<Map<string, string | Uint8Array>> {
 	const edits: PartEdits = { parts: new Map(), relationships: [], overrides: [], defaults: [] };
-	if (unchanged(pkg, blocks)) return edits.parts;
+	const bodyChanged = !unchanged(pkg, blocks);
+	const changedComments = commentChanges(pkg, comments);
+	if (!bodyChanged && !changedComments) return edits.parts;
 
 	const relNumbers = [...pkg.rels.keys()].map((id) => Number(/^rId(\d+)$/.exec(id)?.[1] ?? 0));
 	const docPrIds = Array.from(pkg.xml.getElementsByTagNameNS(WP_NS, 'docPr')).map((element) =>
@@ -1114,16 +1273,18 @@ export async function patchDocxParts(
 		nextRelNumber: Math.max(0, ...relNumbers) + 1,
 		nextDocPrId: Math.max(0, ...docPrIds) + 1
 	};
-	await prepareNumbering(writer, blocks, edits);
-	await prepareStyles(writer, blocks, edits);
-
-	const body = firstChild(doc.documentElement, 'body');
-	if (!body) throw new Error('The main document has no body.');
-	const sectPr = childElements(body, 'sectPr').pop();
-	while (body.firstChild) body.removeChild(body.firstChild);
-	for (const block of blocks) body.appendChild(writeBlock(writer, block));
-	if (sectPr) body.appendChild(sectPr);
-	edits.parts.set(pkg.documentPath, serializeXml(doc, declarationOf(pkg.documentXml)));
+	if (bodyChanged) {
+		await prepareNumbering(writer, blocks, edits);
+		await prepareStyles(writer, blocks, edits);
+		const body = firstChild(doc.documentElement, 'body');
+		if (!body) throw new Error('The main document has no body.');
+		const sectPr = childElements(body, 'sectPr').pop();
+		while (body.firstChild) body.removeChild(body.firstChild);
+		for (const block of blocks) body.appendChild(writeBlock(writer, block));
+		if (sectPr) body.appendChild(sectPr);
+		edits.parts.set(pkg.documentPath, serializeXml(doc, declarationOf(pkg.documentXml)));
+	}
+	if (changedComments) await writeComments(writer, changedComments, edits);
 
 	for (const image of writer.newImages.values()) {
 		edits.parts.set(image.path, image.bytes);
@@ -1142,8 +1303,12 @@ export async function patchDocxParts(
  * Exports the edited document as .docx bytes: the original package with only
  * the parts that changed rewritten (see patchDocxParts). Browser-only.
  */
-export async function exportDocxPackage(pkg: DocxPackage, blocks: readonly BlockNode[]): Promise<Uint8Array> {
-	const parts = await patchDocxParts(pkg, blocks);
+export async function exportDocxPackage(
+	pkg: DocxPackage,
+	blocks: readonly BlockNode[],
+	comments: readonly DocxEditorComment[] = pkg.comments
+): Promise<Uint8Array> {
+	const parts = await patchDocxParts(pkg, blocks, comments);
 	const { default: JSZip } = await import('jszip');
 	const out = new JSZip();
 	for (const [name, entry] of Object.entries(pkg.zip.files)) {
