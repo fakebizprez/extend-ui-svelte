@@ -944,9 +944,29 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
 }
 
+/** A content stream with its comments and literal strings blanked out, so only operators and operands remain. */
+function withoutCommentsAndStrings(content: string): string {
+	let out = '';
+	let depth = 0;
+	for (let index = 0; index < content.length; index += 1) {
+		const char = content[index]!;
+		if (depth > 0) {
+			if (char === '\\') index += 1;
+			else if (char === '(') depth += 1;
+			else if (char === ')') depth -= 1;
+			if (depth === 0) out += ' ';
+		} else if (char === '(') depth = 1;
+		else if (char === '%') {
+			while (index < content.length && content[index] !== '\n' && content[index] !== '\r') index += 1;
+			out += ' ';
+		} else out += char;
+	}
+	return out;
+}
+
 /** Names a content stream draws with the Do operator. */
 function drawnNames(content: string): string[] {
-	return Array.from(content.matchAll(/\/([^\s/[\]()<>{}%]+)\s+Do\b/g), (match) => `/${match[1]}`);
+	return Array.from(withoutCommentsAndStrings(content).matchAll(/\/([^\s/[\]()<>{}%]+)\s+Do\b/g), (match) => `/${match[1]}`);
 }
 
 /**

@@ -517,7 +517,9 @@ describe('exportEditorPdf: redactions', () => {
 		for (const name of ['Im1', 'Im2']) {
 			const page = source.addPage([612, 792]);
 			page.node.set(PDFName.of('Resources'), resources);
-			page.node.set(PDFName.of('Contents'), context.register(context.stream(`q 100 0 0 100 0 0 cm /${name} Do Q`)));
+			// Page 2 names the redacted image only in a comment and a string, and draws its own across a comment.
+			const content = name === 'Im1' ? '/Im1 Do' : '% /Im1 Do\n(/Im1 Do) Tj q 100 0 0 100 0 0 cm /Im2 % note\n Do Q';
+			page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
 		}
 		const doc = applyRedactions(
 			addRedaction(createDocumentState(2), {

@@ -296,6 +296,7 @@ describe("shiftFormula", () => {
 
   it("leaves cell-like sheet names, table columns and names past the sheet alone", () => {
     expect(shiftFormula("Q1!A2+FY24!B2", 1, 0)).toBe("Q1!A3+FY24!B3");
+    expect(shiftFormula("SUM(Q1:Q4!A2)+SUM(A1:B2)", 1, 0)).toBe("SUM(Q1:Q4!A3)+SUM(A2:B3)");
     expect(shiftFormula("SUM(Sales[Q1])+[@Q1]*A1", 1, 0)).toBe("SUM(Sales[Q1])+[@Q1]*A2");
     expect(shiftFormula("Sales[[#This Row],[Q1]]", 1, 0)).toBe("Sales[[#This Row],[Q1]]");
     // ' escapes a bracket inside a column name.
