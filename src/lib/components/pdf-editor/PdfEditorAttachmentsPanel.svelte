@@ -1,18 +1,26 @@
 <!--
 	MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 	Upstream's Attachments panel: the files embedded in the PDF, each with its
-	size and description and a Download button.
+	type, size and description and Download and Remove buttons, under an
+	Attach file button. Attaching and removing need the modify contents
+	permission, like upstream.
 -->
 <script lang="ts">
-	import type { PdfAttachment } from '../../engines/pdf/index.js';
+	import type { PdfEditorAttachmentItem } from './attachments.js';
 
 	interface Props {
 		/** null while loading. */
-		items: readonly PdfAttachment[] | null;
-		onDownload?: (item: PdfAttachment) => void;
+		items: readonly PdfEditorAttachmentItem[] | null;
+		/** Attach file and Remove are allowed. */
+		canModify?: boolean;
+		onDownload?: (item: PdfEditorAttachmentItem) => void;
+		onAttach?: (file: File) => void;
+		onRemove?: (item: PdfEditorAttachmentItem) => void;
 	}
 
-	let { items, onDownload }: Props = $props();
+	let { items, canModify = true, onDownload, onAttach, onRemove }: Props = $props();
+
+	let fileInput: HTMLInputElement | null = $state(null);
 
 	/** Upstream's formatBytes. */
 	function formatBytes(bytes: number): string {
@@ -23,6 +31,28 @@
 </script>
 
 <section class="pdf-editor-attachments" aria-label="Attachments">
+	<div class="pdf-editor-attachments-actions">
+		<button
+			type="button"
+			class="pdf-editor-attachment-attach"
+			disabled={!canModify || items === null}
+			onclick={() => fileInput?.click()}
+		>
+			+ Attach file
+		</button>
+		<input
+			bind:this={fileInput}
+			type="file"
+			class="pdf-editor-attachments-input"
+			tabindex="-1"
+			aria-label="File to attach"
+			onchange={(event) => {
+				const file = event.currentTarget.files?.[0];
+				if (file) onAttach?.(file);
+				event.currentTarget.value = '';
+			}}
+		/>
+	</div>
 	{#if items === null}
 		<p class="pdf-editor-attachments-empty" role="status">Loading attachments…</p>
 	{:else if items.length === 0}
@@ -37,17 +67,27 @@
 					<div class="pdf-editor-attachment-text">
 						<span class="pdf-editor-attachment-name">{item.name}</span>
 						<span class="pdf-editor-attachment-meta">
-							{[item.size === null ? '' : formatBytes(item.size), item.description].filter(Boolean).join(' · ')}
+							{[item.mimeType, item.size === null ? '' : formatBytes(item.size), item.description].filter(Boolean).join(' · ')}
 						</span>
 					</div>
 					<button
 						type="button"
-						class="pdf-editor-attachment-download"
+						class="pdf-editor-attachment-button"
 						aria-label={`Download ${item.name}`}
 						title="Download"
 						onclick={() => onDownload?.(item)}
 					>
 						&#8681;
+					</button>
+					<button
+						type="button"
+						class="pdf-editor-attachment-button"
+						aria-label={`Remove ${item.name}`}
+						title="Remove"
+						disabled={!canModify}
+						onclick={() => onRemove?.(item)}
+					>
+						&#10005;
 					</button>
 				</li>
 			{/each}
@@ -62,6 +102,30 @@
 		overflow: auto;
 		padding: 0.5rem;
 		font-size: 13px;
+	}
+
+	.pdf-editor-attachments-actions {
+		display: flex;
+		margin-bottom: 0.5rem;
+	}
+
+	.pdf-editor-attachment-attach {
+		padding: 0.25rem 0.625rem;
+		border: 1px solid var(--pdf-editor-border, #e5e5e5);
+		border-radius: 0.375rem;
+		background: none;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.pdf-editor-attachments-input {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
 	}
 
 	.pdf-editor-attachments-list {
@@ -105,7 +169,7 @@
 		font-size: 12px;
 	}
 
-	.pdf-editor-attachment-download {
+	.pdf-editor-attachment-button {
 		flex: none;
 		width: 1.5rem;
 		height: 1.5rem;
@@ -115,6 +179,11 @@
 		background: none;
 		color: inherit;
 		cursor: pointer;
+	}
+
+	button:disabled {
+		cursor: default;
+		opacity: 0.5;
 	}
 
 	.pdf-editor-attachments-empty {

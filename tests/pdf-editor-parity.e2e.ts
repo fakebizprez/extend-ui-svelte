@@ -256,6 +256,102 @@ test.describe('attachments', () => {
 		expect(file.suggestedFilename()).toBe('notes.txt');
 		expect(await readFile(await file.path(), 'utf8')).toBe('Reviewed by legal.\n');
 	});
+
+	test('attaches a file and removes one; PDF.js reads the saved copy that way', async ({ page }) => {
+		const editor = await openOutlineFixture(page);
+		await editor.getByRole('button', { name: 'Attachments' }).click();
+		const panel = editor.getByRole('region', { name: 'Attachments' });
+		await expect(panel.getByText('notes.txt')).toBeVisible();
+		await panel.getByLabel('File to attach').setInputFiles({ name: 'data.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') });
+		await expect(panel.getByText('data.csv')).toBeVisible();
+		await panel.getByRole('button', { name: 'Remove notes.txt' }).click();
+		await expect(panel.getByText('notes.txt')).toHaveCount(0);
+
+		const download = page.waitForEvent('download');
+		await editor.getByRole('button', { name: 'Download', exact: true }).click();
+		const bytes = await readFile(await (await download).path());
+		expect(bytes.toString('latin1')).not.toContain('Reviewed by legal.');
+		await editor.getByLabel('Upload PDF').setInputFiles({ name: 'saved.pdf', mimeType: 'application/pdf', buffer: bytes });
+		await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+		await editor.getByRole('button', { name: 'Attachments' }).click();
+		await editor.getByRole('button', { name: 'Attachments' }).click();
+		await expect(panel.getByText('data.csv')).toBeVisible({ timeout: 30000 });
+		await expect(panel.getByText('notes.txt')).toHaveCount(0);
+		const file = page.waitForEvent('download');
+		await panel.getByRole('button', { name: 'Download data.csv' }).click();
+		expect(await readFile(await (await file).path(), 'utf8')).toBe('a,b\n1,2\n');
+	});
+});
+
+/** Upload an encrypted fixture and open it with `password`. */
+async function openEncrypted(page: Page, name: string, password: string, buffer?: Buffer): Promise<Locator> {
+	const editor = await openEditor(page);
+	await editor.getByLabel('Upload PDF').setInputFiles({
+		name,
+		mimeType: 'application/pdf',
+		buffer: buffer ?? (await readFile(`tests/fixtures/${name}`))
+	});
+	await editor.getByPlaceholder('Document password').fill(password);
+	await editor.getByRole('button', { name: 'Open document' }).click();
+	await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+	return editor;
+}
+
+async function downloadBytes(page: Page, editor: Locator): Promise<Buffer> {
+	const download = page.waitForEvent('download');
+	await editor.getByRole('button', { name: 'Download' }).click();
+	return readFile(await (await download).path());
+}
+
+test.describe('encrypted files', () => {
+	test('saves an RC4 file encrypted again; Remove protection saves it open', async ({ page }) => {
+		const editor = await openEncrypted(page, 'protected.pdf', 'extend');
+		await editor.getByRole('button', { name: 'Rotate right' }).click();
+		const kept = await downloadBytes(page, editor);
+		expect(kept.toString('latin1')).toContain('/Encrypt');
+
+		// PDF.js asks for the password again and shows the edit.
+		await editor.getByLabel('Upload PDF').setInputFiles({ name: 'kept.pdf', mimeType: 'application/pdf', buffer: kept });
+		await expect(editor.getByText('Password required')).toBeVisible({ timeout: 30000 });
+		await editor.getByPlaceholder('Document password').fill('extend');
+		await editor.getByRole('button', { name: 'Open document' }).click();
+		await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+		await expect(editor.locator('.pdf-text-layer span').filter({ hasText: /\w{4,}/ }).first()).toBeVisible({ timeout: 30000 });
+
+		await editor.getByRole('button', { name: 'Security' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Security' });
+		await expect(dialog.getByTestId('pdf-editor-security-owner')).toHaveText('Owner locked');
+		await dialog.getByLabel('Owner password').fill('extend-owner');
+		await dialog.getByRole('button', { name: 'Unlock' }).click();
+		await expect(dialog.getByTestId('pdf-editor-security-owner')).toHaveText('Owner unlocked');
+		await dialog.getByRole('button', { name: 'Remove protection' }).click();
+		await expect(dialog).toBeHidden();
+		const open = await downloadBytes(page, editor);
+		expect(open.toString('latin1')).not.toContain('/Encrypt');
+		await editor.getByLabel('Upload PDF').setInputFiles({ name: 'open.pdf', mimeType: 'application/pdf', buffer: open });
+		await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+		await expect(editor.getByText('Password required')).toHaveCount(0);
+	});
+
+	test('limits an AES-256 file in object streams by its permissions until the owner unlocks it', async ({ page }) => {
+		const editor = await openEncrypted(page, 'encrypted-aes256.pdf', 'extend');
+		await expect(editor.getByRole('group', { name: 'Editor mode' })).toHaveCount(0);
+		await expect(editor.getByRole('button', { name: 'Rotate left' })).toBeDisabled();
+		await editor.getByRole('button', { name: 'Security' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Security' });
+		await dialog.getByLabel('Owner password').fill('extend-owner');
+		await dialog.getByRole('button', { name: 'Unlock' }).click();
+		await expect(dialog.getByTestId('pdf-editor-security-owner')).toHaveText('Owner unlocked');
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(editor.getByRole('group', { name: 'Editor mode' }).getByRole('button', { name: 'Annotate' })).toBeVisible();
+		await editor.getByRole('button', { name: 'Rotate left' }).click();
+
+		const saved = await downloadBytes(page, editor);
+		expect(saved.toString('latin1')).toContain('/AESV3');
+		const reopened = await openEncrypted(page, 'saved.pdf', 'extend', saved);
+		await expect(reopened.getByTestId('pdf-editor-page').first()).toBeVisible();
+		await expect(reopened.locator('.pdf-text-layer span').filter({ hasText: /\w{4,}/ }).first()).toBeVisible({ timeout: 30000 });
+	});
 });
 
 test.describe('full screen', () => {

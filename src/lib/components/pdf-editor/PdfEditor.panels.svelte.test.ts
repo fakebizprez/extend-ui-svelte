@@ -1,15 +1,20 @@
 // MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 // Component tests for upstream's Outline and Attachments panels and the full
 // screen toggle and the Security dialog (jsdom, PDF engine mocked).
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
-import { PDFDocument } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFString } from 'pdf-lib';
 import PdfEditor from './PdfEditor.svelte';
+import { unlockPdf } from './security.js';
 
 const mockState = vi.hoisted(() => ({
 	outline: [] as unknown[],
 	attachments: [] as unknown[],
-	content: new Uint8Array([72, 105])
+	content: new Uint8Array([72, 105]),
+	/** The document's password, like PDF.js's PasswordException for a wrong one. */
+	password: null as string | null
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -17,7 +22,12 @@ vi.mock('../../engines/pdf/index.js', () => ({
 		const engine = {
 			pageCount: 0,
 			currentPage: 0,
-			load: async () => (engine.pageCount = 3),
+			load: async (_src: unknown, options?: { password?: string }) => {
+				if (mockState.password !== null && options?.password !== mockState.password) {
+					throw Object.assign(new Error('No password given'), { name: 'PasswordException' });
+				}
+				return (engine.pageCount = 3);
+			},
 			getPageSizes: async () => Array.from({ length: 3 }, () => ({ width: 612, height: 792 })),
 			getTextItems: async () => [],
 			renderTextLayer: async () => {},
@@ -50,6 +60,7 @@ let scrollTo: ReturnType<typeof vi.fn>;
 beforeEach(() => {
 	mockState.outline = OUTLINE;
 	mockState.attachments = [];
+	mockState.password = null;
 	scrollTo = vi.fn();
 	Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollTo, configurable: true, writable: true });
 });
@@ -62,6 +73,43 @@ afterEach(() => {
 async function ready(props: Record<string, unknown> = {}) {
 	render(PdfEditor, { src: new Uint8Array([37, 80, 68, 70]), defaultZoom: 1, ...props });
 	await screen.findAllByRole('option', { name: /^Page \d+$/ });
+}
+
+const fixture = (name: string) => new Uint8Array(readFileSync(join(process.cwd(), 'tests', 'fixtures', name)));
+
+/** Catch downloads: onSave receives the saved bytes. */
+function catchDownloads() {
+	Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:x'), writable: true, configurable: true });
+	Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), writable: true, configurable: true });
+	vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+	return { onSave: vi.fn(), onToast: vi.fn() };
+}
+
+async function savedBytes(onSave: ReturnType<typeof vi.fn>): Promise<Uint8Array> {
+	await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+	await waitFor(() => expect(onSave).toHaveBeenCalled(), { timeout: 5000 });
+	return new Uint8Array(onSave.mock.calls[0]![0].buffer);
+}
+
+/** Open an encrypted fixture through the password prompt. */
+async function openEncrypted(name: string, password: string, props: Record<string, unknown> = {}) {
+	mockState.password = password;
+	render(PdfEditor, { src: fixture(name), defaultZoom: 1, ...props });
+	await fireEvent.input(await screen.findByPlaceholderText('Document password'), { target: { value: password } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Open document' }));
+	await screen.findAllByRole('option', { name: /^Page \d+$/ });
+}
+
+/** The embedded files' names in a saved PDF. */
+async function embeddedNames(bytes: Uint8Array): Promise<string[]> {
+	const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+	const names = doc.catalog
+		.lookupMaybe(PDFName.of('Names'), PDFDict)
+		?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict)
+		?.lookupMaybe(PDFName.of('Names'), PDFArray);
+	return (names?.asArray() ?? [])
+		.filter((item) => item instanceof PDFString || item instanceof PDFHexString)
+		.map((item) => item.decodeText());
 }
 
 describe('Outline panel', () => {
@@ -132,6 +180,40 @@ describe('Attachments panel', () => {
 		await ready();
 		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
 		expect(await screen.findByText('Files embedded in the PDF appear here.')).toBeInTheDocument();
+	});
+
+	it('attaches a file and removes one; the download has both changes', async () => {
+		// outline.pdf embeds notes.txt.
+		mockState.attachments = [{ id: 'notes.txt', name: 'notes.txt', description: 'Reviewer notes', size: 19 }];
+		const { onSave, onToast } = catchDownloads();
+		await ready({ src: fixture('outline.pdf'), onSave, onToast });
+		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
+		const panel = screen.getByRole('region', { name: 'Attachments' });
+		await within(panel).findByText('notes.txt');
+
+		const file = new File(['a,b\n'], 'data.csv', { type: 'text/csv' });
+		await fireEvent.change(within(panel).getByLabelText('File to attach'), { target: { files: [file] } });
+		expect(await within(panel).findByText('data.csv')).toBeInTheDocument();
+		expect(within(panel).getByText('text/csv · 4 B')).toBeInTheDocument();
+		expect(onToast).toHaveBeenLastCalledWith({ message: 'Attachment added.', tone: 'success' });
+
+		await fireEvent.click(within(panel).getByRole('button', { name: 'Remove notes.txt' }));
+		expect(within(panel).queryByText('notes.txt')).toBeNull();
+		expect(onToast).toHaveBeenLastCalledWith({ message: 'Attachment removed.', tone: 'success' });
+
+		expect(await embeddedNames(await savedBytes(onSave))).toEqual(['data.csv']);
+	});
+
+	it('removes an attached file that was not saved yet', async () => {
+		await ready();
+		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
+		const panel = screen.getByRole('region', { name: 'Attachments' });
+		await within(panel).findByText('Files embedded in the PDF appear here.');
+		await fireEvent.change(within(panel).getByLabelText('File to attach'), {
+			target: { files: [new File(['x'], 'x.txt', { type: 'text/plain' })] }
+		});
+		await fireEvent.click(await within(panel).findByRole('button', { name: 'Remove x.txt' }));
+		expect(within(panel).getByText('Files embedded in the PDF appear here.')).toBeInTheDocument();
 	});
 
 	it('has no Attachments button when features.attachments is false', async () => {
@@ -257,6 +339,72 @@ describe('Security dialog', () => {
 		await waitFor(() => expect(onSave).toHaveBeenCalled());
 		const saved = await PDFDocument.load(onSave.mock.calls[0]![0].buffer, { updateMetadata: false });
 		expect(saved.context.trailerInfo.Encrypt).toBeUndefined();
+	});
+
+	it("keeps an encrypted file's limits until the owner password unlocks them, and saves it encrypted", async () => {
+		// encrypted-aes256.pdf: readers may print and copy, nothing else (see generate-pdf-encrypted.py).
+		const { onSave, onToast } = catchDownloads();
+		await openEncrypted('encrypted-aes256.pdf', 'extend', { onSave, onToast });
+		// Only View is left, so the mode switch is hidden.
+		expect(screen.queryByRole('group', { name: 'Editor mode' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Rotate left' })).toBeDisabled();
+		expect(screen.getByText('Unlock the owner permissions to edit pages.')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
+		expect(await screen.findByRole('button', { name: '+ Attach file' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const dialog = screen.getByRole('dialog', { name: 'Security' });
+		expect(within(dialog).getByTestId('pdf-editor-security-status')).toHaveTextContent('Encrypted');
+		expect(within(dialog).getByTestId('pdf-editor-security-owner')).toHaveTextContent('Owner locked');
+		expect(within(dialog).getByText('Annotate')).toHaveAttribute('data-allowed', 'false');
+		expect(within(dialog).getByRole('checkbox', { name: 'Require a password to open the document' })).toBeDisabled();
+		expect(within(dialog).queryByRole('button', { name: 'Remove protection' })).toBeNull();
+		await fireEvent.input(within(dialog).getByLabelText('Owner password'), { target: { value: 'extend' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock' }));
+		expect(await within(dialog).findByText('The owner password is incorrect.')).toBeInTheDocument();
+		await fireEvent.input(within(dialog).getByLabelText('Owner password'), { target: { value: 'extend-owner' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Unlock' }));
+		await waitFor(() => expect(within(dialog).getByTestId('pdf-editor-security-owner')).toHaveTextContent('Owner unlocked'));
+		expect(onToast).toHaveBeenLastCalledWith({ message: 'Owner permissions unlocked.', tone: 'success' });
+		expect(within(dialog).getByText('Annotate')).toHaveAttribute('data-allowed', 'true');
+		expect(within(dialog).getByRole('checkbox', { name: 'Require a password to open the document' })).toBeEnabled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+		expect(within(screen.getByRole('group', { name: 'Editor mode' })).getByRole('button', { name: 'Annotate' })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Rotate left' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Rotate left' }));
+
+		// The download keeps the file's own passwords and permissions.
+		const saved = await savedBytes(onSave);
+		const reopened = await unlockPdf(saved, 'extend');
+		expect(reopened.security?.revision).toBe(6);
+		expect(reopened.security?.ownerUnlocked).toBe(false);
+		const doc = await PDFDocument.load(reopened.bytes, { updateMetadata: false });
+		expect(doc.getPage(0).getRotation().angle).toBe(270);
+	});
+
+	it("removes an encrypted file's own protection when opened with the owner password", async () => {
+		const { onSave, onToast } = catchDownloads();
+		await openEncrypted('protected.pdf', 'extend-owner', { onSave, onToast });
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const dialog = screen.getByRole('dialog', { name: 'Security' });
+		expect(within(dialog).getByTestId('pdf-editor-security-owner')).toHaveTextContent('Owner unlocked');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove protection' }));
+		expect(onToast).toHaveBeenLastCalledWith({
+			message: 'Protection is removed the next time you download the document.',
+			tone: 'success'
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		const reopened = screen.getByRole('dialog', { name: 'Security' });
+		expect(within(reopened).getByTestId('pdf-editor-security-status')).toHaveTextContent('Not encrypted');
+		await fireEvent.click(within(reopened).getByRole('button', { name: 'Cancel' }));
+
+		// pdf-lib refuses encrypted files, so this load proves the download has no /Encrypt.
+		const doc = await PDFDocument.load(await savedBytes(onSave), { updateMetadata: false });
+		expect(doc.context.trailerInfo.Encrypt).toBeUndefined();
+		expect(doc.getPageCount()).toBe(3);
 	});
 
 	it('has no Security button when features.security is false', async () => {

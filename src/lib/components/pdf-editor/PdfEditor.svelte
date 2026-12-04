@@ -13,9 +13,10 @@
 	  its binary `ctx`; getFormValues returns the fields read so far (Forms mode or
 	  setFormValues reads them); scrollToPage selects the page in the list.
 	- An encrypted PDF shows upstream's password prompt and opens with the
-	  right password. pdf-lib cannot decrypt, so download, print and capture
-	  of an unlocked encrypted document show a notice instead of writing a
-	  broken file.
+	  right password. pdf-lib cannot decrypt, so security.ts decrypts the
+	  standard security handler (RC4 40/128-bit, AES-128, AES-256) and the
+	  editor edits and saves the decrypted copy. A file under another handler
+	  (certificates) opens but download, print and capture show a notice.
 	- Print (toolbar button, ⌘/Ctrl P) opens upstream's Print dialog (all
 	  pages, current page or a range in the edited order; annotations and
 	  form values on or off). The exported pages are rendered with PDF.js at
@@ -120,18 +121,25 @@
 	  getOutline(); a click selects the page (scrollToPage) and scrolls the
 	  preview to the destination's top on unrotated pages.
 	- Attachments: a toolbar toggle like Outline. Files are read with PDF.js
-	  getAttachments() and download under their own names. Upstream's Attach
-	  file and Remove are not ported: saving goes through pdf-lib, which the
-	  panel does not write embedded files through.
+	  getAttachments() and download under their own names. Attach file and
+	  Remove (modify contents permission) wait in the editor and are written
+	  with pdf-lib on save (attachments.ts); a removed file also loses its
+	  data and the FileAttachment annotations that point to it. Like
+	  upstream's, they are not undoable.
 	- Full screen: a toolbar button (upstream's is in the overflow menu) that
 	  calls requestFullscreen() on the editor root. In full screen the body
 	  fills the screen below the toolbar instead of using `height`.
 	- Security: a toolbar button opens upstream's dialog (open password,
 	  owner password and permissions). pdf-lib cannot encrypt, so security.ts
 	  writes PDF's AES-256 standard security handler (V 5 R 6) with WebCrypto;
-	  it applies to Download and onSave, not to print or extracted pages.
-	  Owner unlock and removing a file's own protection are not available,
-	  because encrypted documents cannot be saved yet.
+	  it applies to Download and onSave, not to print, extracted pages or
+	  getDocumentBuffer. An encrypted file is saved encrypted again with its
+	  own key and Encrypt dictionary unless Remove protection (owner only) or
+	  new protection replaces it. Opened with the user password, the file's
+	  permissions turn off annotate, sign, stamps, forms, redact, print, page
+	  edits and Attach file/Remove until the owner password is entered in the
+	  dialog (upstream's Unlock owner permissions). Upstream also refuses page
+	  edits on any encrypted file; here they follow the permissions.
 -->
 <script lang="ts" module>
 	// Shared by every editor instance so each loaded document gets a unique id.
@@ -158,7 +166,23 @@
 	import PdfEditorOutlinePanel from './PdfEditorOutlinePanel.svelte';
 	import PdfEditorAttachmentsPanel from './PdfEditorAttachmentsPanel.svelte';
 	import PdfEditorSecurityDialog from './PdfEditorSecurityDialog.svelte';
-	import { protectPdf, type PdfEditorProtection } from './security.js';
+	import {
+		PDF_EDITOR_ALL_PERMISSIONS,
+		PDF_EDITOR_PERMISSIONS,
+		checkOwnerPassword,
+		protectPdf,
+		reprotectPdf,
+		restrictFeatures,
+		unlockPdf,
+		type PdfEditorProtection,
+		type PdfSourceSecurity
+	} from './security.js';
+	import {
+		applyAttachmentEdits,
+		listAttachments,
+		type PdfEditorAttachmentEdits,
+		type PdfEditorAttachmentItem
+	} from './attachments.js';
 	import type { PdfAttachment, PdfOutlineItem } from '../../engines/pdf/index.js';
 	import {
 		CUSTOM_STAMP_LIBRARY_ID,
@@ -469,9 +493,9 @@
 
 	type LoadStatus = 'empty' | 'loading' | 'ready' | 'error' | 'password';
 
-	// shortcut: pdf-lib cannot decrypt, so an unlocked encrypted document is view and edit only;
-	// saving it needs a decrypting writer (upstream uses PDFium).
-	const PROTECTED_MESSAGE = 'Password-protected documents cannot be saved or printed yet.';
+	// security.ts decrypts the standard security handler; a file under another one
+	// (public-key certificates) opens in PDF.js but cannot be saved.
+	const PROTECTED_MESSAGE = "This document's encryption is not supported, so it cannot be saved or printed.";
 
 	/** PDF.js rejects an encrypted document without the right password with a PasswordException. */
 	function isPasswordError(failure: unknown): boolean {
@@ -502,11 +526,22 @@
 	/** The password typed for the current input (upstream's retryDocument). */
 	let unlock = $state.raw<{ input: unknown; password: string } | null>(null);
 	let passwordIncorrect = $state(false);
-	/** The loaded document needed a password. */
-	let encrypted = $state(false);
+	/** The loaded document needed a password that security.ts could not decrypt with. */
+	let saveBlocked = $state(false);
+	/** The loaded file's own encryption; the editor works on the decrypted copy. */
+	let sourceSecurity = $state.raw<PdfSourceSecurity | null>(null);
+	/** Upstream's Remove protection on an encrypted file: the next download is not encrypted. */
+	let sourceProtectionRemoved = $state(false);
+	/** What the file lets readers do; everything once the owner password is given. */
+	const permissions = $derived(
+		sourceSecurity && !sourceSecurity.ownerUnlocked ? sourceSecurity.permissions : PDF_EDITOR_ALL_PERMISSIONS
+	);
+	const canModifyContents = $derived((permissions & PDF_EDITOR_PERMISSIONS.modifyContents) !== 0);
+	const canAssemble = $derived(canModifyContents || (permissions & PDF_EDITOR_PERMISSIONS.assembleDocument) !== 0);
 	let searchOpen = $state(false);
 
-	const resolvedFeatures = $derived(resolveFeatures(features));
+	// Like upstream, the file's permissions turn off what they forbid until the owner unlocks it.
+	const resolvedFeatures = $derived(restrictFeatures(resolveFeatures(features), permissions));
 	const modeSpecs = $derived(
 		PDF_EDITOR_MODES.filter((spec) => availableModes(resolvedFeatures).includes(spec.id))
 	);
@@ -1122,6 +1157,10 @@
 	}
 
 	let attachments = $state.raw<PdfAttachment[] | null>(null);
+	// Upstream's Attach file and Remove, written on save. Like upstream's, they are not undoable.
+	let attachmentEdits = $state.raw<PdfEditorAttachmentEdits>({ added: [], removed: [] });
+	let attachmentCounter = 0;
+	const attachmentItems = $derived(attachments && listAttachments(attachments, attachmentEdits));
 
 	// Read the outline or attachments each time their panel opens on a loaded document, like upstream's panel mount.
 	$effect(() => {
@@ -1149,13 +1188,42 @@
 	});
 
 	/** Upstream's attachment download: the embedded file's bytes under its own name. */
-	async function downloadAttachment(item: PdfAttachment): Promise<void> {
+	async function downloadAttachment(item: PdfEditorAttachmentItem): Promise<void> {
 		try {
-			const bytes = await engine!.getAttachmentContent!(item.id);
-			saveBlob(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), item.name);
+			const added = attachmentEdits.added.find((file) => file.id === item.id);
+			const bytes = added ? added.data : await engine!.getAttachmentContent!(item.id);
+			saveBlob(new Blob([bytes as BlobPart], { type: item.mimeType || 'application/octet-stream' }), item.name);
 		} catch {
 			notify('The attachment could not be downloaded.', 'error');
 		}
+	}
+
+	async function attachFile(file: File): Promise<void> {
+		let data: Uint8Array;
+		try {
+			data = new Uint8Array(await file.arrayBuffer());
+		} catch {
+			notify('The file could not be read.', 'error');
+			return;
+		}
+		attachmentCounter += 1;
+		const added = {
+			id: `pdf-editor-added-attachment-${attachmentCounter}`,
+			name: file.name,
+			description: '',
+			mimeType: file.type || 'application/octet-stream',
+			data
+		};
+		attachmentEdits = { ...attachmentEdits, added: [...attachmentEdits.added, added] };
+		notify('Attachment added.', 'success');
+	}
+
+	function removeAttachment(item: PdfEditorAttachmentItem): void {
+		const { added, removed } = attachmentEdits;
+		attachmentEdits = added.some((file) => file.id === item.id)
+			? { added: added.filter((file) => file.id !== item.id), removed }
+			: { added, removed: [...removed, item.id] };
+		notify('Attachment removed.', 'success');
 	}
 
 	// Upstream's full screen toggle, with the Fullscreen API on the editor root.
@@ -1762,7 +1830,10 @@
 		const password = unlock && unlock.input === value ? unlock.password : undefined;
 		if (!eng) return;
 		loaded = null;
-		encrypted = false;
+		saveBlocked = false;
+		sourceSecurity = null;
+		sourceProtectionRemoved = false;
+		attachmentEdits = { added: [], removed: [] };
 		pageSizes = [];
 		sourceFormFields = [];
 		formFieldsStatus = 'idle';
@@ -1780,12 +1851,26 @@
 		status = 'loading';
 		loadError = '';
 		(async () => {
-			const source = await resolveSource(value, name);
+			let source = await resolveSource(value, name);
 			if (cancelled) return;
 			const count = await eng.load(
 				source.kind === 'url' ? source.url : source.bytes,
 				password === undefined ? undefined : { password }
 			);
+			// The editor edits and saves the decrypted file; its encryption is kept to write again.
+			let security: PdfSourceSecurity | null = null;
+			let blocked = false;
+			if (password !== undefined) {
+				try {
+					const unlocked = await unlockPdf(await getSourceBytes(source), password);
+					security = unlocked.security;
+					if (security) source = { kind: 'bytes', bytes: unlocked.bytes, name: source.name };
+				} catch (failure) {
+					console.error(failure);
+					blocked = true;
+				}
+				if (cancelled) return;
+			}
 			// Unreadable sizes fall back to pageWidth/pageHeight instead of failing the load.
 			const sizes = await Promise.resolve()
 				.then(() => eng.getPageSizes())
@@ -1803,7 +1888,8 @@
 			zoomLevel = defaultZoom;
 			history = createHistory(createDocumentState(count));
 			selectedIndex = 0;
-			encrypted = password !== undefined;
+			sourceSecurity = security;
+			saveBlocked = blocked;
 			status = 'ready';
 			onDocumentLoadSuccess?.({ numPages: count, documentId: loadedId, fileName: source.name });
 			reportedPage = 0;
@@ -2147,7 +2233,7 @@
 		const source = loaded;
 		const eng = engine;
 		if (!source || !eng || assembling) return;
-		if (encrypted) {
+		if (saveBlocked) {
 			notify(PROTECTED_MESSAGE, 'error');
 			return;
 		}
@@ -2304,7 +2390,7 @@
 		const page = selectedPage;
 		tool = 'select';
 		if (!source || !page || capturing) return;
-		if (encrypted) {
+		if (saveBlocked) {
 			notify(PROTECTED_MESSAGE, 'error');
 			return;
 		}
@@ -2376,12 +2462,16 @@
 
 	/** The PDF bytes of a document state, like the download. */
 	async function exportState(source: EditorSource, state: PdfEditorDocumentState): Promise<Uint8Array> {
-		if (encrypted) throw new Error(PROTECTED_MESSAGE);
+		if (saveBlocked) throw new Error(PROTECTED_MESSAGE);
 		const sourceBytes = await getSourceBytes(source);
+		const edits = attachmentEdits;
 		// Redacted pages are replaced by an image of themselves, rendered by a separate PDF.js engine.
 		const rasterizer = state.appliedRedactions.length > 0 ? createPageRasterizer({ createEngine: createExportEngine }) : null;
 		try {
-			return await exportEditorPdf(sourceBytes, state, rasterizer ? { rasterize: rasterizer.rasterize } : {});
+			return await applyAttachmentEdits(
+				await exportEditorPdf(sourceBytes, state, rasterizer ? { rasterize: rasterizer.rasterize } : {}),
+				edits
+			);
 		} finally {
 			void rasterizer?.dispose();
 		}
@@ -2406,6 +2496,15 @@
 		await printPdf(await exportState(source, printed), pages.length, createExportEngine);
 	}
 
+	/** Upstream's unlockOwnerPermissions: the owner password lifts the file's permission limits. */
+	async function unlockOwner(password: string): Promise<boolean> {
+		const security = sourceSecurity;
+		if (!security || !(await checkOwnerPassword(security, password))) return false;
+		if (sourceSecurity === security) sourceSecurity = { ...security, ownerUnlocked: true };
+		notify('Owner permissions unlocked.', 'success');
+		return true;
+	}
+
 	async function downloadDocument(nameOverride?: string): Promise<void> {
 		const source = loaded;
 		if (!source || exporting || doc.pages.length === 0) return;
@@ -2413,7 +2512,12 @@
 		exportError = '';
 		try {
 			const exported = await exportState(source, doc);
-			const edited = protection ? await protectPdf(exported, protection) : exported;
+			// New protection replaces the file's own, which is kept unless it was removed.
+			const edited = protection
+				? await protectPdf(exported, protection)
+				: sourceSecurity && !sourceProtectionRemoved
+					? await reprotectPdf(exported, sourceSecurity)
+					: exported;
 			const buffer = edited.buffer.slice(
 				edited.byteOffset,
 				edited.byteOffset + edited.byteLength
@@ -2423,7 +2527,7 @@
 			onSave?.({ buffer, fileName: name });
 		} catch (failure: unknown) {
 			console.error(failure);
-			exportError = encrypted ? PROTECTED_MESSAGE : 'The document could not be saved.';
+			exportError = saveBlocked ? PROTECTED_MESSAGE : 'The document could not be saved.';
 		} finally {
 			exporting = false;
 		}
@@ -2800,7 +2904,13 @@
 				{#if leftPanel === 'outline'}
 					<PdfEditorOutlinePanel items={outline} onNavigate={goToBookmark} />
 				{:else if leftPanel === 'attachments'}
-					<PdfEditorAttachmentsPanel items={attachments} onDownload={(item) => void downloadAttachment(item)} />
+					<PdfEditorAttachmentsPanel
+						items={attachmentItems}
+						canModify={canModifyContents}
+						onDownload={(item) => void downloadAttachment(item)}
+						onAttach={(file) => void attachFile(file)}
+						onRemove={removeAttachment}
+					/>
 				{:else}
 				<!-- Like upstream's pages panel, page actions act on the selection from a toolbar. -->
 				<div
@@ -2813,7 +2923,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Rotate left"
-						disabled={!selectedPage}
+						disabled={!selectedPage || !canAssemble}
 						onclick={() => rotateSelected('counter-clockwise')}
 					>
 						&#10226;
@@ -2822,7 +2932,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Rotate right"
-						disabled={!selectedPage}
+						disabled={!selectedPage || !canAssemble}
 						onclick={() => rotateSelected('clockwise')}
 					>
 						&#10227;
@@ -2832,7 +2942,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Move up"
-						disabled={!canMoveSelection || selectedIndices[0] === 0}
+						disabled={!canAssemble || !canMoveSelection || selectedIndices[0] === 0}
 						onclick={() => moveSelected(-1)}
 					>
 						&#8593;
@@ -2841,7 +2951,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Move down"
-						disabled={!canMoveSelection || selectedIndices[selectedIndices.length - 1] === doc.pages.length - 1}
+						disabled={!canAssemble || !canMoveSelection || selectedIndices[selectedIndices.length - 1] === doc.pages.length - 1}
 						onclick={() => moveSelected(1)}
 					>
 						&#8595;
@@ -2852,7 +2962,7 @@
 						class="pdf-editor-icon-button"
 						aria-label="Insert blank page after"
 						title="Insert blank page after"
-						disabled={!selectedPage || assembling !== null}
+						disabled={!selectedPage || assembling !== null || !canAssemble}
 						onclick={insertBlankAfter}
 					>
 						&#43;
@@ -2862,7 +2972,7 @@
 						class="pdf-editor-icon-button"
 						aria-label="Append PDF"
 						title="Append PDF"
-						disabled={!loaded || assembling !== null}
+						disabled={!loaded || assembling !== null || !canAssemble}
 						onclick={() => appendInput?.click()}
 					>
 						&#8862;
@@ -2881,7 +2991,7 @@
 						type="button"
 						class="pdf-editor-icon-button pdf-editor-delete"
 						aria-label="Delete pages"
-						disabled={!selectedPage}
+						disabled={!selectedPage || !canAssemble}
 						bind:this={deleteButton}
 						onclick={requestDelete}
 					>
@@ -2909,6 +3019,8 @@
 					</span>
 					{#if assembling}
 						<span role="status">{assembling}…</span>
+					{:else if !canAssemble}
+						<span>Unlock the owner permissions to edit pages.</span>
 					{:else if pageSelection.length}
 						<button type="button" class="pdf-editor-link-button" onclick={() => (pageSelection = [])}>Clear</button>
 					{/if}
@@ -3180,7 +3292,10 @@
 	{#if securityDialogOpen}
 		<PdfEditorSecurityDialog
 			{protection}
-			sourceEncrypted={encrypted}
+			sourceEncrypted={sourceSecurity !== null && !sourceProtectionRemoved}
+			ownerUnlocked={sourceSecurity?.ownerUnlocked ?? false}
+			{permissions}
+			onUnlock={unlockOwner}
 			onApply={(next) => {
 				protection = next;
 				securityDialogOpen = false;
@@ -3188,6 +3303,7 @@
 			}}
 			onRemove={() => {
 				protection = null;
+				sourceProtectionRemoved = true;
 				securityDialogOpen = false;
 				notify('Protection is removed the next time you download the document.', 'success');
 			}}

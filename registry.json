@@ -262,6 +262,7 @@
 				{ "path": "src/lib/components/pdf-editor/signatures.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/stamps.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/security.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/attachments.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/rasterize.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/capture.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/print.ts", "type": "registry:lib" }

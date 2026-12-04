@@ -2,7 +2,9 @@
 	MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 	Upstream's Security dialog: require a password to open the document,
 	restrict what readers can do behind an owner password, or remove the
-	protection. Settings are written into the PDF on the next download.
+	protection. Settings are written into the PDF on the next download. On a
+	file that is itself encrypted, the owner password unlocks the settings
+	and Remove protection, like upstream's Unlock owner permissions.
 -->
 <script lang="ts">
 	import PdfEditorDialog from './PdfEditorDialog.svelte';
@@ -13,12 +15,44 @@
 		protection: PdfEditorProtection | null;
 		/** The loaded file is itself encrypted. */
 		sourceEncrypted?: boolean;
+		/** The owner password was given (upstream's isOwnerUnlocked). */
+		ownerUnlocked?: boolean;
+		/** PDF_EDITOR_PERMISSIONS flags in effect. */
+		permissions?: number;
+		/** Check an owner password; true when it unlocked the owner permissions. */
+		onUnlock?: (password: string) => Promise<boolean>;
 		onApply: (protection: PdfEditorProtection) => void;
 		onRemove: () => void;
 		onClose: () => void;
 	}
 
-	let { protection, sourceEncrypted = false, onApply, onRemove, onClose }: Props = $props();
+	let {
+		protection,
+		sourceEncrypted = false,
+		ownerUnlocked = false,
+		permissions = PDF_EDITOR_ALL_PERMISSIONS,
+		onUnlock,
+		onApply,
+		onRemove,
+		onClose
+	}: Props = $props();
+
+	const needsOwnerUnlock = $derived(sourceEncrypted && !ownerUnlocked);
+	let unlockPassword = $state('');
+	let unlocking = $state(false);
+	let unlockError = $state('');
+
+	async function unlock(): Promise<void> {
+		if (!unlockPassword.trim() || unlocking) return;
+		unlocking = true;
+		unlockError = '';
+		try {
+			if (await onUnlock?.(unlockPassword)) unlockPassword = '';
+			else unlockError = 'The owner password is incorrect.';
+		} finally {
+			unlocking = false;
+		}
+	}
 
 	/** Upstream's PERMISSION_OPTIONS. */
 	const OPTIONS: { flag: number; label: string; description: string }[] = [
@@ -49,7 +83,7 @@
 		!restrictPermissions || (ownerPassword.length > 0 && ownerPassword === confirmOwnerPassword)
 	);
 	const canApply = $derived(
-		!sourceEncrypted && (requireOpenPassword || restrictPermissions) && openPasswordValid && ownerPasswordValid
+		!needsOwnerUnlock && (requireOpenPassword || restrictPermissions) && openPasswordValid && ownerPasswordValid
 	);
 
 	function apply(): void {
@@ -74,15 +108,47 @@
 			{sourceEncrypted ? 'Encrypted' : protection ? 'Protected when downloaded' : 'Not encrypted'}
 		</p>
 		{#if sourceEncrypted}
-			<p class="pdf-editor-security-hint">
-				Password-protected documents cannot be saved yet, so their protection cannot be changed here.
+			<p class="pdf-editor-security-status" data-testid="pdf-editor-security-owner">
+				{ownerUnlocked ? 'Owner unlocked' : 'Owner locked'}
 			</p>
 		{/if}
+		<ul class="pdf-editor-security-permissions" aria-label="Permissions in effect">
+			{#each OPTIONS as option (option.flag)}
+				<li data-allowed={(permissions & option.flag) !== 0}>{option.label}</li>
+			{/each}
+		</ul>
 	</section>
+	{#if needsOwnerUnlock}
+		<section class="pdf-editor-security-section" aria-label="Unlock owner permissions">
+			<h3>Unlock owner permissions</h3>
+			<p class="pdf-editor-security-hint">Enter the owner password to change protection settings.</p>
+			<div class="pdf-editor-security-unlock">
+				<input
+					type="password"
+					autocomplete="off"
+					placeholder="Owner password"
+					aria-label="Owner password"
+					bind:value={unlockPassword}
+					onkeydown={(event) => event.key === 'Enter' && void unlock()}
+				/>
+				<button
+					type="button"
+					class="pdf-editor-modal-button"
+					disabled={!unlockPassword.trim() || unlocking}
+					onclick={() => void unlock()}
+				>
+					Unlock
+				</button>
+			</div>
+			{#if unlockError}
+				<p class="pdf-editor-security-error" role="alert">{unlockError}</p>
+			{/if}
+		</section>
+	{/if}
 	<section class="pdf-editor-security-section" aria-label="Open password">
 		<h3>Open password</h3>
 		<label>
-			<input type="checkbox" disabled={sourceEncrypted} bind:checked={requireOpenPassword} />
+			<input type="checkbox" disabled={needsOwnerUnlock} bind:checked={requireOpenPassword} />
 			Require a password to open the document
 		</label>
 		{#if requireOpenPassword}
@@ -102,7 +168,7 @@
 	<section class="pdf-editor-security-section" aria-label="Permissions">
 		<h3>Permissions</h3>
 		<label>
-			<input type="checkbox" disabled={sourceEncrypted} bind:checked={restrictPermissions} />
+			<input type="checkbox" disabled={needsOwnerUnlock} bind:checked={restrictPermissions} />
 			Restrict what readers can do
 		</label>
 		<p class="pdf-editor-security-hint">Requires an owner password to lift the restrictions later.</p>
@@ -137,7 +203,7 @@
 		{/if}
 	</section>
 	{#snippet footer()}
-		{#if protection}
+		{#if protection || (sourceEncrypted && !needsOwnerUnlock)}
 			<button type="button" class="pdf-editor-modal-button" onclick={onRemove}>Remove protection</button>
 		{/if}
 		<button type="button" class="pdf-editor-modal-button" onclick={onClose}>Cancel</button>
@@ -183,6 +249,44 @@
 	.pdf-editor-security-hint {
 		color: var(--pdf-editor-muted, #525252);
 		font-size: 12px;
+	}
+
+	.pdf-editor-security-permissions {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.125rem 1rem;
+		margin: 0;
+		padding: 0;
+		color: var(--pdf-editor-muted, #525252);
+		font-size: 12px;
+		list-style: none;
+	}
+
+	.pdf-editor-security-permissions li::before {
+		display: inline-block;
+		width: 0.375rem;
+		height: 0.375rem;
+		margin-right: 0.375rem;
+		border-radius: 50%;
+		background: #10b981;
+		content: '';
+	}
+
+	.pdf-editor-security-permissions li[data-allowed='false'] {
+		text-decoration: line-through;
+	}
+
+	.pdf-editor-security-permissions li[data-allowed='false']::before {
+		background: #b91c1c;
+	}
+
+	.pdf-editor-security-unlock {
+		display: flex;
+		gap: 0.5rem;
+	}
+
+	.pdf-editor-security-unlock input {
+		flex: 1;
 	}
 
 	.pdf-editor-security-flag {

@@ -1,14 +1,33 @@
 // MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 // The output is also opened by real PDF.js in tests/pdf-editor-parity.e2e.ts.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { PDFDocument, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, StandardFonts } from 'pdf-lib';
+import {
+	PDFArray,
+	PDFDocument,
+	PDFDict,
+	PDFHexString,
+	PDFName,
+	PDFNumber,
+	PDFRawStream,
+	StandardFonts,
+	decodePDFRawStream
+} from 'pdf-lib';
+import { resolveFeatures } from './constants.js';
 import {
 	PDF_EDITOR_ALL_PERMISSIONS,
 	PDF_EDITOR_PERMISSIONS,
+	checkOwnerPassword,
 	hashR6,
+	md5,
 	permissionsValue,
 	protectPdf,
-	unlockFileKey
+	rc4,
+	reprotectPdf,
+	restrictFeatures,
+	unlockFileKey,
+	unlockPdf
 } from './security.js';
 
 async function samplePdf(): Promise<Uint8Array> {
@@ -90,5 +109,123 @@ describe('protectPdf', () => {
 		const b = await hashR6(new Uint8Array(), salt, new Uint8Array());
 		expect(a).toHaveLength(32);
 		expect(a).toEqual(b);
+	});
+});
+
+const fixture = (name: string) => new Uint8Array(readFileSync(join(process.cwd(), 'tests', 'fixtures', name)));
+const ENCRYPTED = ['protected.pdf', 'encrypted-rc4-40.pdf', 'encrypted-aes128.pdf', 'encrypted-aes256.pdf'];
+
+/** The first page's decoded content stream, to compare a decrypted file with sample.pdf. */
+async function firstPageContent(bytes: Uint8Array): Promise<string> {
+	const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+	const contents = doc.getPage(0).node.Contents();
+	const stream = contents instanceof PDFArray ? doc.context.lookup(contents.get(0)) : contents;
+	return latin1(decodePDFRawStream(stream as PDFRawStream).decode());
+}
+
+describe('md5 and rc4', () => {
+	it('match the RFC 1321 and the common RC4 test vectors', () => {
+		const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+		const text = (value: string) => new TextEncoder().encode(value);
+		expect(hex(md5(new Uint8Array()))).toBe('d41d8cd98f00b204e9800998ecf8427e');
+		expect(hex(md5(text('abc')))).toBe('900150983cd24fb0d6963f7d28e17f72');
+		expect(hex(md5(text('1234567890'.repeat(8))))).toBe('57edf4a22be3c955ac49da2e2107b67a');
+		expect(hex(rc4(text('Key'), text('Plaintext')))).toBe('bbf316e8d940af0ad3');
+	});
+});
+
+describe('unlockPdf', () => {
+	it.each([
+		['protected.pdf', 3],
+		['encrypted-rc4-40.pdf', 2],
+		['encrypted-aes128.pdf', 4],
+		['encrypted-aes256.pdf', 6]
+	])('decrypts %s (revision %i) with the open password', async (name, revision) => {
+		const { bytes, security } = await unlockPdf(fixture(name), 'extend');
+		expect(security?.revision).toBe(revision);
+		expect(security?.ownerUnlocked).toBe(false);
+		// pdf-lib refuses encrypted files, so loading without ignoreEncryption proves /Encrypt is gone.
+		const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+		expect(doc.getPageCount()).toBe(3);
+		expect(await firstPageContent(bytes)).toBe(await firstPageContent(fixture('sample.pdf')));
+	});
+
+	it('unlocks the owner with the owner password', async () => {
+		for (const name of ENCRYPTED) {
+			const { bytes, security } = await unlockPdf(fixture(name), 'extend-owner');
+			expect(security?.ownerUnlocked, name).toBe(true);
+			expect(await firstPageContent(bytes), name).toBe(await firstPageContent(fixture('sample.pdf')));
+		}
+	});
+
+	it("reads the file's permissions", async () => {
+		const { security } = await unlockPdf(fixture('encrypted-aes256.pdf'), 'extend');
+		const { print, copyContents, extractForAccessibility, printHighQuality } = PDF_EDITOR_PERMISSIONS;
+		expect(security?.permissions).toBe(print | copyContents | extractForAccessibility | printHighQuality);
+	});
+
+	it('rejects a wrong password', async () => {
+		await expect(unlockPdf(fixture('protected.pdf'), 'nope')).rejects.toThrow('The password is incorrect.');
+	});
+
+	it('returns an unencrypted file unchanged', async () => {
+		const plain = await samplePdf();
+		const result = await unlockPdf(plain, 'anything');
+		expect(result.security).toBeNull();
+		expect(result.bytes).toBe(plain);
+	});
+
+	it('decrypts what protectPdf wrote', async () => {
+		const plain = await samplePdf();
+		const locked = await protectPdf(plain, { userPassword: 'u', ownerPassword: 'o', permissions: PDF_EDITOR_PERMISSIONS.print });
+		const { bytes, security } = await unlockPdf(locked, 'u');
+		expect(security?.permissions).toBe(PDF_EDITOR_PERMISSIONS.print);
+		const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+		expect(doc.getTitle()).toBe('Quarterly secret');
+		expect(await firstPageContent(bytes)).toBe(await firstPageContent(plain));
+	});
+
+	it('refuses a security handler other than the standard one', async () => {
+		const doc = await PDFDocument.load(await samplePdf());
+		doc.context.trailerInfo.Encrypt = doc.context.register(doc.context.obj({ Filter: 'Adobe.PubSec', V: 4, R: 4 }));
+		await expect(unlockPdf(await doc.save(), 'x')).rejects.toThrow('This encryption is not supported.');
+	});
+});
+
+describe('checkOwnerPassword', () => {
+	it('accepts only the owner password', async () => {
+		for (const name of ENCRYPTED) {
+			const { security } = await unlockPdf(fixture(name), 'extend');
+			expect(await checkOwnerPassword(security!, 'extend-owner'), name).toBe(true);
+			expect(await checkOwnerPassword(security!, 'extend'), name).toBe(false);
+		}
+	});
+});
+
+describe('reprotectPdf', () => {
+	it.each(ENCRYPTED)('encrypts an edited copy of %s again with its own passwords and permissions', async (name) => {
+		const { bytes, security } = await unlockPdf(fixture(name), 'extend');
+		const edited = await PDFDocument.load(bytes, { updateMetadata: false });
+		edited.setTitle('Edited title');
+		edited.removePage(2);
+		const saved = await reprotectPdf(await edited.save(), security!);
+		expect(latin1(saved)).not.toContain('Edited title');
+		const again = await unlockPdf(saved, 'extend');
+		expect(again.security?.revision).toBe(security!.revision);
+		expect(again.security?.permissions).toBe(security!.permissions);
+		const doc = await PDFDocument.load(again.bytes, { updateMetadata: false });
+		expect(doc.getTitle()).toBe('Edited title');
+		expect(doc.getPageCount()).toBe(2);
+		expect((await unlockPdf(saved, 'extend-owner')).security?.ownerUnlocked).toBe(true);
+	});
+});
+
+describe('restrictFeatures', () => {
+	it('turns off what the permissions forbid', () => {
+		const { print, copyContents } = PDF_EDITOR_PERMISSIONS;
+		const restricted = restrictFeatures(resolveFeatures(), print | copyContents);
+		expect(restricted).toMatchObject({ annotate: false, sign: false, stamps: false, forms: false, redact: false, print: true });
+		expect(restrictFeatures(resolveFeatures({ print: false }), PDF_EDITOR_ALL_PERMISSIONS).print).toBe(false);
+		expect(restrictFeatures(resolveFeatures(), PDF_EDITOR_ALL_PERMISSIONS)).toEqual(resolveFeatures());
 	});
 });
