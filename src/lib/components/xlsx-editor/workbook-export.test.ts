@@ -37,6 +37,17 @@ describe('sheetsToXlsxBytes', () => {
 		expect(workbook.SheetNames).toEqual(['First', 'Second']);
 	});
 
+	it('writes column widths, in pixels at 100% zoom, as custom <col> widths', async () => {
+		const bytes = await sheetsToXlsxBytes([
+			{ name: 'Wide', grid: [['a', 'b', 'c']], columnWidths: { 0: 140, 2: 70 } }
+		]);
+		const { default: JSZip } = await import('jszip');
+		const xml = (await (await JSZip.loadAsync(bytes)).file('xl/worksheets/sheet1.xml')?.async('string')) ?? '';
+		expect(xml).toContain('<col min="1" max="1" customWidth="1" width="20"/>');
+		expect(xml).toContain('<col min="3" max="3" customWidth="1" width="10"/>');
+		expect(xml).not.toContain('min="2"');
+	});
+
 	it('writes merged ranges', async () => {
 		const bytes = await sheetsToXlsxBytes([
 			{

@@ -50,6 +50,8 @@ export interface XlsxCellStyle {
 	/** top, center, bottom, justify or distributed. */
 	vertical?: string;
 	wrap?: boolean;
+	/** Shrink to fit (`shrinkToFit`): kept for editing and export, not drawn smaller. */
+	shrink?: boolean;
 	/** Indent level (each level is about three characters). */
 	indent?: number;
 	border?: Partial<Record<'top' | 'right' | 'bottom' | 'left', XlsxBorderSide>>;
@@ -553,6 +555,7 @@ export function parseStylesXml(
 			if (horizontal) style.horizontal = horizontal;
 			if (vertical) style.vertical = vertical;
 			if (['1', 'true'].includes(alignment.getAttribute('wrapText') ?? '')) style.wrap = true;
+			if (['1', 'true'].includes(alignment.getAttribute('shrinkToFit') ?? '')) style.shrink = true;
 			const indent = numberAttr(alignment, 'indent');
 			if (indent) style.indent = indent;
 		}

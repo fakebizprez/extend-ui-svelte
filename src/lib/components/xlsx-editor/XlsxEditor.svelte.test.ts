@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs";
 import { tick } from "svelte";
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import JSZip from "jszip";
 import { read, SSF, utils, write } from "xlsx";
 import { readWorkbookFormatting } from "../../engines/xlsx/formatting.js";
 import XlsxEditor from "./XlsxEditor.svelte";
@@ -312,6 +313,63 @@ describe("XlsxEditor formatting", () => {
     expect(sheet?.["B2"]?.z).toBe("0.00%");
   });
 
+  it("applies upstream's More alignment items: do not wrap, shrink to fit, do not shrink", async () => {
+    const onExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: formattedBytes(), onExport });
+    await screen.findByRole("gridcell", { name: "North" });
+    const more = () => screen.getByRole("combobox", { name: "More alignment" });
+    expect(
+      [...more().querySelectorAll("option")]
+        .filter((option) => option.value)
+        .map((option) => option.textContent),
+    ).toEqual(["Do not wrap", "Shrink to fit", "Do not shrink"]);
+
+    await fireEvent.click(cellAt(1, 1));
+    await fireEvent.click(screen.getByRole("button", { name: "Wrap text" }));
+    await fireEvent.change(more(), { target: { value: "no-wrap" } });
+    expect(screen.getByRole("button", { name: "Wrap text" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    // An action menu: it resets after each choice.
+    expect(more()).toHaveValue("");
+    await fireEvent.change(more(), { target: { value: "shrink" } });
+    await fireEvent.click(cellAt(1, 2));
+    await fireEvent.change(more(), { target: { value: "shrink" } });
+    await fireEvent.change(more(), { target: { value: "no-shrink" } });
+
+    const after = await readWorkbookFormatting(await exportedBytes(onExport));
+    const revenue = after.sheets["Revenue"];
+    const b2 = after.styles[revenue?.cellStyles["1:1"] ?? 0];
+    expect(b2?.shrink).toBe(true);
+    expect(b2?.wrap).toBeUndefined();
+    expect(after.styles[revenue?.cellStyles["1:2"] ?? 0]?.shrink).toBeUndefined();
+  });
+
+  it("writes resized column widths when an .xls source is exported as .xlsx", async () => {
+    const workbook = utils.book_new();
+    utils.book_append_sheet(
+      workbook,
+      utils.aoa_to_sheet([
+        ["SKU", "Item"],
+        ["A-9001", "Resistor kit"],
+      ]),
+      "Inventory",
+    );
+    const xls = new Uint8Array(
+      write(workbook, { type: "array", bookType: "biff8" }) as ArrayBuffer,
+    );
+    const onExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: xls, onExport });
+    await screen.findByRole("gridcell", { name: "Resistor kit" });
+    const handle = screen.getByRole("separator", { name: "Resize column B" });
+    await fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
+    const width = Number(handle.getAttribute("aria-valuenow"));
+
+    const after = await readWorkbookFormatting(await exportedBytes(onExport));
+    expect(after.sheets["Inventory"]?.columnWidths[1]).toBe(width);
+  });
+
   it("draws outside borders around the selection only", async () => {
     const onExport = vi.fn();
     render(XlsxEditor, { ...DARK, data: inventoryBytes(), onExport });
@@ -489,6 +547,39 @@ describe("XlsxEditor workbook", () => {
     expect(cellAt(1, 1)).not.toHaveClass("frozen-col");
   });
 
+  it("outlines ranges and draws the fill handle over the frozen rows too", async () => {
+    render(XlsxEditor, { ...DARK, data: formattedBytes() });
+    await screen.findByRole("gridcell", { name: "North" });
+    const frozen = screen.getByTestId("frozen-rows");
+    const spacer = screen.getByTestId("virtual-spacer");
+    const outlines = () => screen.getAllByTestId("selection-outline");
+
+    // B1:C1 lies in the frozen row: its outline and fill handle sit over it.
+    await fireEvent.pointerDown(cellAt(0, 1));
+    await fireEvent.pointerDown(cellAt(0, 2), { shiftKey: true });
+    await fireEvent.pointerUp(window);
+    expect(outlines()).toHaveLength(1);
+    expect(frozen.contains(outlines()[0] as HTMLElement)).toBe(true);
+    expect(outlines()[0]).toHaveAttribute("data-range", "B1:C1");
+    expect(outlines()[0]?.style.top).toBe("0px");
+    const handle = screen.getByTestId("fill-handle");
+    expect(frozen.contains(handle)).toBe(true);
+    const rowHeight = parseFloat(outlines()[0]?.style.height ?? "0");
+    expect(rowHeight).toBeGreaterThan(0);
+    expect(handle.style.top).toBe(`${rowHeight - 4}px`);
+
+    // B1:C3 crosses the split: one part over the frozen row, one over the scrolling rows.
+    await fireEvent.pointerDown(cellAt(2, 2), { shiftKey: true });
+    await fireEvent.pointerUp(window);
+    const [top, bottom] = outlines();
+    expect(frozen.contains(top as HTMLElement)).toBe(true);
+    expect(spacer.contains(bottom as HTMLElement)).toBe(true);
+    expect(top?.style.borderBottomWidth).toBe("0px");
+    expect(bottom?.style.borderTopWidth).toBe("0px");
+    expect(bottom?.style.top).toBe("0px");
+    expect(spacer.contains(screen.getByTestId("fill-handle"))).toBe(true);
+  });
+
   it("shows the file's column widths, resizes columns and writes the widths", async () => {
     const onExport = vi.fn();
     render(XlsxEditor, { ...DARK, data: formattedBytes(), onExport });
@@ -616,6 +707,56 @@ describe("XlsxEditor interaction", () => {
       "Capacitor set",
       "Multimeter",
     ]);
+  });
+
+  it("sorts an Excel table's data rows from its header cell menus, as upstream", async () => {
+    // Table A1:B5 with a totals row; column D lies outside it.
+    const workbook = utils.book_new();
+    utils.book_append_sheet(
+      workbook,
+      utils.aoa_to_sheet([
+        ["Name", "Score", null, "Note"],
+        ["Cobalt", 30, null, "n1"],
+        ["Acme", 10, null, "n2"],
+        ["Birch", 20, null, "n3"],
+        ["Total", 60, null, "n4"],
+      ]),
+      "Scores",
+    );
+    const zip = await JSZip.loadAsync(
+      write(workbook, { type: "array", bookType: "xlsx" }),
+    );
+    zip.file(
+      "xl/worksheets/_rels/sheet1.xml.rels",
+      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`,
+    );
+    zip.file(
+      "xl/tables/table1.xml",
+      `<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Scores" displayName="Scores" ref="A1:B5" totalsRowCount="1"><tableColumns count="2"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Score"/></tableColumns></table>`,
+    );
+    const data = await zip.generateAsync({ type: "uint8array" });
+    render(XlsxEditor, { ...DARK, data });
+    await screen.findByRole("gridcell", { name: "Cobalt" });
+
+    // Column letters A and B belong to the table: their menus move to its header cells.
+    expect(within(screen.getByRole("columnheader", { name: "A" })).queryByRole("button", { name: "Column menu" })).toBeNull();
+    expect(within(screen.getByRole("columnheader", { name: "D" })).getByRole("button", { name: "Column menu" })).toBeInTheDocument();
+    const scoreMenu = within(cellAt(0, 1)).getByRole("button", { name: "Column menu" });
+    await fireEvent.click(scoreMenu);
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "Sort ascending" }));
+    // Only the data rows and the table's columns move: the totals row and column D stay.
+    expect(columnTexts(0, 5)).toEqual(["Name", "Acme", "Birch", "Cobalt", "Total"]);
+    expect(columnTexts(1, 5)).toEqual(["Score", "10", "20", "30", "60"]);
+    expect(columnTexts(3, 5)).toEqual(["Note", "n1", "n2", "n3", "n4"]);
+    await fireEvent.click(scoreMenu);
+    expect(screen.getByRole("menuitemradio", { name: "Sort ascending" })).toHaveAttribute("aria-checked", "true");
+    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // Alt+ArrowDown in a table column opens that table's header menu.
+    await fireEvent.click(cellAt(2, 0));
+    await fireEvent.keyDown(screen.getByRole("grid"), { key: "ArrowDown", altKey: true });
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "Sort descending" }));
+    expect(columnTexts(0, 5)).toEqual(["Name", "Cobalt", "Birch", "Acme", "Total"]);
   });
 
   it("closes the column menu with Escape and keeps header clicks off the selection", async () => {

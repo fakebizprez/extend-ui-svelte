@@ -107,7 +107,7 @@
 		frozen panes, sheet order and names) is kept, because the community SheetJS writer drops
 		styles. Formulas are saved with the value the grid shows and the file asks spreadsheet apps
 		to recalculate on open. Sources that are not <code>.xlsx</code> packages (such as
-		<code>.xls</code>) are rewritten by SheetJS with values and formulas only.
+		<code>.xls</code>) are rewritten by SheetJS with values, formulas, merges and column widths.
 	</li>
 	<li>
 		The toolbar follows upstream: font family and size, bold, italic, underline, strikethrough,
@@ -115,9 +115,10 @@
 		borders (one side, all, outside, none, with a border color) and Merge &amp; Center, Merge
 		Across, Merge Cells and Unmerge Cells. The grid shows the file's own formats with the edits
 		on top, and export writes the edits as new cell formats copied from each cell's own, and
-		merges as the sheet's merged ranges. Pickers and menus are native selects and color inputs;
-		upstream's "Shrink to fit" items are not offered. Merging keeps only each merge's top-left
-		value, as Excel does.
+		merges as the sheet's merged ranges. Pickers and menus are native selects and color inputs,
+		upstream's ellipsis <em>More alignment</em> menu (Do not wrap, Shrink to fit, Do not shrink)
+		included. Shrink to fit is written to the file; the grid does not draw that text smaller.
+		Merging keeps only each merge's top-left value, as Excel does.
 	</li>
 	<li>
 		Added props: <code>data</code>, <code>showToolbar</code>, <code>rowHeight</code>,
@@ -134,8 +135,8 @@
 		Workbook controls follow upstream: Add sheet, Remove active sheet (not the last one) and an
 		Active sheet select, each one undo step and written to the file; the file's frozen panes;
 		column widths from the file, resized by dragging or with the arrow keys on a column header's
-		handle and written on export (for <code>.xlsx</code> sources); zoom from 50% to 400%; and
-		files over 5 MB open read-only with a notice, where zoom and column resize still work.
+		handle and written on export; zoom from 50% to 400%; and files over 5 MB open read-only with
+		a notice, where zoom and column resize still work.
 		Upload is a toolbar button next to Export .xlsx instead of a workbook actions menu; the
 		uploaded file replaces the source until <code>data</code> or <code>src</code> changes.
 	</li>
@@ -158,11 +159,13 @@
 		its column (port additions).
 	</li>
 	<li>
-		Each column header has upstream's <code>WorkbookTableHeaderMenu</code> (Sort ascending, Sort
-		descending). Upstream shows it on the headers of the file's Excel tables; here every column
-		has it and sorts the rows under the frozen rows (or under the first row), moving whole rows
-		with their formulas (relative references follow the row) and formats, as one undo step. It does not sort over merged
-		cells.
+		Sorting follows upstream: the header cells of the file's Excel tables carry
+		<code>WorkbookTableHeaderMenu</code> (Sort ascending, Sort descending), which sorts the
+		table's data rows (between its header and totals rows) within its columns. Added: the letter
+		header of each column outside a table has the same menu, which sorts every row under the
+		frozen rows (or under the first row) across the sheet. Rows move with their formulas
+		(relative references follow the row) and formats, as one undo step. It does not sort over
+		merged cells.
 	</li>
 	<li>
 		Range selection follows upstream: drag across cells, Shift+click, click or drag the row and

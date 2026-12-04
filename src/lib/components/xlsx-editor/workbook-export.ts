@@ -5,6 +5,7 @@
 import { XLSX_ERROR_CODES, XlsxCellError } from '../../engines/xlsx/xlsx.js';
 import type { XlsxMergeRange } from '../../engines/xlsx/formatting.js';
 import type { CellValue } from './formulas.js';
+import { pixelsToColumnWidth } from './workbook-patch.js';
 
 /** One editable sheet: cell values plus its formula cells. */
 export interface EditableSheet {
@@ -18,6 +19,8 @@ export interface EditableSheet {
 	formulas?: Record<string, string>;
 	/** Merged ranges, zero-based and inclusive. */
 	merges?: XlsxMergeRange[];
+	/** Column widths in pixels at 100% zoom, by zero-based column. */
+	columnWidths?: Record<number, number>;
 }
 
 type SheetCell = { t: 'n' | 's' | 'b' | 'e'; v: number | string | boolean; w?: string; f?: string };
@@ -73,6 +76,12 @@ export async function sheetsToXlsxBytes(sheets: EditableSheet[]): Promise<Uint8A
 				s: { r: merge.startRow, c: merge.startCol },
 				e: { r: merge.endRow, c: merge.endCol }
 			}));
+		}
+		const widths = Object.entries(sheet.columnWidths ?? {});
+		if (widths.length) {
+			const cols: { width: number }[] = [];
+			for (const [col, pixels] of widths) cols[Number(col)] = { width: pixelsToColumnWidth(pixels) };
+			worksheet['!cols'] = cols;
 		}
 		XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name);
 	}

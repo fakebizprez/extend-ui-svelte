@@ -18,7 +18,8 @@
 	  heights, merges, frozen panes and sheet order/names are kept, because the
 	  community SheetJS writer drops styles. Formulas are saved with the value
 	  the grid shows, with fullCalcOnLoad set. Sources that are not .xlsx
-	  packages (e.g. .xls) are rewritten by SheetJS with values and formulas.
+	  packages (e.g. .xls) are rewritten by SheetJS with values, formulas,
+	  merges and column widths.
 	- The toolbar follows upstream's EditorToolbar: font family and size, bold,
 	  italic, underline, strikethrough, text and fill color, No fill, left,
 	  center, right, top, middle and bottom alignment, wrap text, number
@@ -27,9 +28,11 @@
 	  shows the file's own formats (fonts, fills, borders, alignment, number
 	  formats, merges) with the edits on top; export writes edits as new cell
 	  formats cloned from each cell's own, and merges as the sheet's
-	  mergeCells. Pickers and menus are native selects and color inputs;
-	  upstream's "Shrink to fit" alignment items are not offered. Merging
-	  keeps only each merge's top-left value, as Excel does.
+	  mergeCells. Pickers and menus are native selects and color inputs,
+	  upstream's ellipsis "More alignment" menu (Do not wrap, Shrink to fit,
+	  Do not shrink) included; shrink to fit is written to the file, and the
+	  grid does not draw that text smaller. Merging keeps only each merge's
+	  top-left value, as Excel does.
 	- Added props: data, showToolbar, rowHeight, height, overscan, onCellChange,
 	  onExport, plus an Export .xlsx button; and upstream XlsxEditorSurface's
 	  onUploadClick, renderTableHeaderMenu and showNightRenderToggle.
@@ -39,10 +42,9 @@
 	  the last) and an Active sheet select, each one undo step and written to
 	  the file; the file's frozen panes (rows stay above the scrolling rows,
 	  columns stay in view); column widths from the file, resized by dragging
-	  or with the arrows on a header's handle and written on export (.xlsx
-	  sources only); zoom from 50% to 400%; and files over 5 MB open
-	  read-only with a notice (zoom and column resize still work, as
-	  upstream). Upload is a toolbar button next to Export .xlsx instead of a
+	  or with the arrows on a header's handle and written on export; zoom
+	  from 50% to 400%; and files over 5 MB open read-only with a notice
+	  (zoom and column resize still work, as upstream). Upload is a toolbar button next to Export .xlsx instead of a
 	  workbook actions menu; the uploaded file replaces the source until
 	  `data` or `src` changes.
 	- Keyboard follows upstream react-xlsx: the grid is one Tab stop; arrows,
@@ -54,12 +56,14 @@
 	  menus and resize handles stay out of the Tab order; Alt+ArrowDown opens
 	  the active column's menu and Alt+Shift+ArrowLeft/Right resize it (port
 	  additions).
-	- Each column header has upstream's WorkbookTableHeaderMenu (Sort
-	  ascending, Sort descending), the xlsx-viewer port's component.
-	  Upstream shows it on the headers of the file's Excel tables; here every
-	  column has it and sorts the rows under the frozen rows (or under the
-	  first row), moving whole rows with formulas (relative references follow the row) and formats, as
-	  one undo step. It does not sort over merged cells.
+	- Sorting follows upstream: the header cells of the file's Excel tables
+	  carry WorkbookTableHeaderMenu (Sort ascending, Sort descending), the
+	  xlsx-viewer port's component, which sorts the table's data rows
+	  (between its header and totals rows) within its columns. Added: the
+	  letter header of each column outside a table has the same menu, which
+	  sorts every row under the frozen rows (or under the first row) across
+	  the sheet. Rows move with their formulas (relative references follow
+	  the row) and formats, as one undo step; not over merged cells.
 	- Range selection follows upstream react-xlsx (selection.ts): dragging,
 	  Shift+click, row and column header clicks or drags, and the corner select
 	  one rectangle; the active cell follows the moving corner; formatting
@@ -107,9 +111,12 @@
 	export type XlsxCellStyle = CellStyleEdit;
 	/**
 	 * What the editor passes to renderTableHeaderMenu: the viewer's
-	 * XlsxTableHeaderMenuRenderProps for a sheet column, with no Excel table.
+	 * XlsxTableHeaderMenuRenderProps. `table` is set for an Excel table's
+	 * header cell, as upstream, and absent for a sheet column's letter header.
 	 */
-	export type XlsxEditorHeaderMenuProps = Omit<XlsxTableHeaderMenuRenderProps, 'table'>;
+	export type XlsxEditorHeaderMenuProps = Omit<XlsxTableHeaderMenuRenderProps, 'table'> & {
+		table?: XlsxTableHeaderMenuRenderProps['table'];
+	};
 </script>
 <script lang="ts">
 	import { VirtualList } from '../../virtual-list/index.js';
@@ -125,6 +132,7 @@
 		cellStyleIndex,
 		EMPTY_XLSX_FORMATTING,
 		type XlsxMergeRange,
+		type XlsxTable,
 		type XlsxWorkbookFormatting
 	} from '../../engines/xlsx/formatting.js';
 	import { alignmentCss, cellStyleView, generalJustify } from '../xlsx-viewer/cell-format.js';
@@ -220,7 +228,10 @@
 		onExport?: (bytes: Uint8Array, fileName: string) => void;
 		/** Called by the Upload button instead of opening the file picker (upstream XlsxEditorSurface). */
 		onUploadClick?: () => void;
-		/** Renders each column's header menu instead of WorkbookTableHeaderMenu (upstream XlsxEditorSurface). */
+		/**
+		 * Renders each header menu instead of WorkbookTableHeaderMenu (upstream XlsxEditorSurface):
+		 * on Excel table header cells, with `table` set, and on the letters of columns outside tables.
+		 */
 		renderTableHeaderMenu?: Snippet<[XlsxEditorHeaderMenuProps]>;
 		/** Show the dark-mode switch (upstream XlsxEditorSurface). */
 		showNightRenderToggle?: boolean;
@@ -325,7 +336,13 @@
 	// A fill-handle drag: the selection it repeats and the range it covers so far.
 	let fillDrag = $state.raw<{ source: CellRange; target: CellRange } | null>(null);
 	// The last column sort, checked in that column's menu.
-	let sortState = $state.raw<{ sheet: string; col: number; direction: SortDirection } | null>(null);
+	// The last sort: its sheet, column, direction and, for an Excel table, the table's name.
+	let sortState = $state.raw<{
+		sheet: string;
+		col: number;
+		direction: SortDirection;
+		table?: string;
+	} | null>(null);
 	let dragFrom = 0;
 	// Undo and redo steps (history.ts); cleared when the source changes.
 	let history = $state.raw<EditHistory<CellState, GridSelection | null, WorkbookState>>(emptyHistory());
@@ -549,6 +566,12 @@
 	] as const;
 	type BorderAction = (typeof BORDER_ACTIONS)[number]['value'];
 	let borderColor = $state('#111827');
+	/** Upstream's AlignmentMoreMenu items. */
+	const MORE_ALIGNMENT: { value: string; label: string; edit: XlsxCellStyle }[] = [
+		{ value: 'no-wrap', label: 'Do not wrap', edit: { wrap: false } },
+		{ value: 'shrink', label: 'Shrink to fit', edit: { shrink: true } },
+		{ value: 'no-shrink', label: 'Do not shrink', edit: { shrink: false } }
+	];
 
 	function touch(): void {
 		revision += 1;
@@ -877,16 +900,30 @@
 		scrollToCell(target);
 	}
 
-	/** Absolute position of a range over the rows, for its outline. */
-	function rangeBoxStyle(range: CellRange): string {
-		// shortcut: outlines are drawn over the scrolling rows only; a range in the frozen rows shows by its cell highlight.
-		if (range.end.row < frozenRows) return 'display: none;';
-		const startRow = Math.max(range.start.row, frozenRows);
-		const top = (startRow - frozenRows) * rowPx;
+	type Pane = 'frozen' | 'rows';
+
+	/**
+	 * A range's outline, split at the frozen rows: a part positioned over the
+	 * frozen rows and a part over the scrolling rows. Where the range crosses
+	 * the split, the edge between the two parts stays open.
+	 */
+	function rangeParts(range: CellRange): { pane: Pane; style: string }[] {
 		const left = colLefts[range.start.col] ?? 0;
 		const width = (colLefts[range.end.col + 1] ?? left) - left;
-		const boxHeight = (range.end.row - startRow + 1) * rowPx;
-		return `top: ${top}px; left: ${left}px; width: ${width}px; height: ${boxHeight}px;`;
+		const box = (top: number, rows: number, open: string) =>
+			`top: ${top * rowPx}px; left: ${left}px; width: ${width}px; height: ${rows * rowPx}px;${open}`;
+		const parts: { pane: Pane; style: string }[] = [];
+		if (range.start.row < frozenRows) {
+			const end = Math.min(range.end.row, frozenRows - 1);
+			const open = range.end.row >= frozenRows ? ' border-bottom-width: 0;' : '';
+			parts.push({ pane: 'frozen', style: box(range.start.row, end - range.start.row + 1, open) });
+		}
+		if (range.end.row >= frozenRows) {
+			const start = Math.max(range.start.row, frozenRows);
+			const open = range.start.row < frozenRows ? ' border-top-width: 0;' : '';
+			parts.push({ pane: 'rows', style: box(start - frozenRows, range.end.row - start + 1, open) });
+		}
+		return parts;
 	}
 
 	function undo(): void {
@@ -1105,19 +1142,43 @@
 		});
 	}
 
+	/** Excel tables on the active sheet, as the file defines them. */
+	const activeTables = $derived(formatting.sheets[activeSheetName]?.tables ?? []);
+	/** Header cells of the active sheet's tables, by `row:col`. */
+	const tableHeaders = $derived.by(() => {
+		const headers = new Map<string, { table: XlsxTable; index: number }>();
+		for (const table of activeTables) {
+			if (table.headerRowCount < 1) continue;
+			for (let col = table.range.startCol; col <= table.range.endCol; col += 1) {
+				headers.set(styleKey(table.range.startRow, col), { table, index: col - table.range.startCol });
+			}
+		}
+		return headers;
+	});
+	/** Whether a column belongs to a table, whose header cells then carry its menu. */
+	const inTable = (col: number) =>
+		activeTables.some((table) => col >= table.range.startCol && col <= table.range.endCol);
+
 	/**
-	 * Sorts the rows under the header (the frozen rows, or the first row) by
-	 * one column, moving whole rows with their formulas and formats. One undo
-	 * step; not done over merged cells, as Excel refuses.
+	 * Sorts rows by one column, moving them with their formulas and formats:
+	 * an Excel table's data rows within its columns, as upstream, or (a port
+	 * addition, for columns outside tables) every row under the header (the
+	 * frozen rows, or the first row) across the sheet. One undo step; not
+	 * done over merged cells, as Excel refuses.
 	 */
-	function sortColumn(col: number, direction: SortDirection): void {
+	function sortColumn(col: number, direction: SortDirection, table?: XlsxTable): void {
 		if (readOnly || status !== 'ready') return;
 		if (editing) commitEdit();
 		const sheet = activeSheetName;
-		const first = Math.max(frozenRows, 1);
-		const last = activeGrid.length - 1;
+		const first = table ? table.range.startRow + table.headerRowCount : Math.max(frozenRows, 1);
+		const last = table
+			? Math.min(table.range.endRow - table.totalsRowCount, activeGrid.length - 1)
+			: activeGrid.length - 1;
+		const [startCol, endCol] = table ? [table.range.startCol, table.range.endCol] : [0, columnCount - 1];
 		if (last <= first) return;
-		if ((merges[sheet] ?? []).some((merge) => merge.endRow >= first)) return;
+		const crosses = (merge: XlsxMergeRange) =>
+			merge.endRow >= first && merge.startRow <= last && merge.endCol >= startCol && merge.startCol <= endCol;
+		if ((merges[sheet] ?? []).some(crosses)) return;
 		const rows = Array.from({ length: last - first + 1 }, (_, offset) => first + offset);
 		const evaluate = activeEvaluator;
 		const order = sortedRows(rows, (row) => evaluate(row, col) ?? null, direction);
@@ -1125,14 +1186,14 @@
 		order.forEach((source, offset) => {
 			const target = first + offset;
 			if (source === target) return;
-			for (let c = 0; c < columnCount; c += 1) {
+			for (let c = startCol; c <= endCol; c += 1) {
 				const state = readCell(sheet, source, c);
 				const formula = state.formula && shiftFormula(state.formula, target - source, 0);
 				writes.push({ row: target, col: c, state: { ...state, formula, edited: true } });
 			}
 		});
 		applyWrites(sheet, writes);
-		sortState = { sheet, col, direction };
+		sortState = { sheet, col, direction, table: table?.name };
 	}
 
 	/** Edits the active cell; `initial` replaces its text (typing to edit). */
@@ -1241,9 +1302,20 @@
 		const col = selected?.col ?? 0;
 		if (event.altKey && !event.shiftKey && event.key === 'ArrowDown') {
 			event.preventDefault();
-			scrollEl
-				?.querySelectorAll<HTMLButtonElement>('.xlsx-header-row [aria-label="Column menu"]')
-				[col]?.click();
+			// A table column's menu is on its table's header cell (the active cell's table first).
+			const row = selected?.row ?? 0;
+			const tables = activeTables.filter(
+				(table) => col >= table.range.startCol && col <= table.range.endCol && table.headerRowCount > 0
+			);
+			const table =
+				tables.find((candidate) => row >= candidate.range.startRow && row <= candidate.range.endRow) ??
+				tables[0];
+			const owner = table
+				? document.getElementById(cellId(table.range.startRow, col))
+				: scrollEl?.querySelector(
+						`.xlsx-header-row [role="columnheader"][aria-label="${columnIndexToLetter(col)}"]`
+					);
+			owner?.querySelector<HTMLButtonElement>('[aria-label="Column menu"]')?.click();
 			return;
 		}
 		if (event.altKey && event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
@@ -1329,9 +1401,15 @@
 		input.setSelectionRange(input.value.length, input.value.length);
 	}
 
-	/** Moves the range outline into the scrolling rows so it scrolls with them. */
-	function mountInRows(outline: HTMLElement): void {
-		scrollEl?.querySelector('[data-testid="virtual-spacer"]')?.appendChild(outline);
+	/** Moves an overlay into the frozen rows, or into the scrolling rows so it scrolls with them. */
+	function mountIn(pane: Pane) {
+		return (overlay: HTMLElement) => {
+			const target =
+				pane === 'frozen' ? frozenEl : scrollEl?.querySelector('[data-testid="virtual-spacer"]');
+			target?.appendChild(overlay);
+			// Svelte cannot find a moved node inside a nested block to remove it, so remove it here.
+			return () => overlay.remove();
+		};
 	}
 
 	function commitFormulaBar(value: string): void {
@@ -1527,15 +1605,29 @@
 		setColumnWidth(col, width);
 	}
 
-	/** A column's header menu props, as upstream's XlsxTableHeaderMenuRenderProps. */
-	function headerMenuProps(col: number): XlsxEditorHeaderMenuProps {
+	/**
+	 * Header menu props, as upstream's XlsxTableHeaderMenuRenderProps: for an
+	 * Excel table's header cell when `header` is given, else for a column's
+	 * letter header.
+	 */
+	function headerMenuProps(
+		col: number,
+		header?: { table: XlsxTable; index: number }
+	): XlsxEditorHeaderMenuProps {
+		const table = header?.table;
+		const sorted =
+			sortState?.sheet === activeSheetName && sortState.col === col && sortState.table === table?.name;
 		return {
-			cell: { row: 0, col },
-			column: { name: columnIndexToLetter(col), index: col },
-			direction: sortState?.sheet === activeSheetName && sortState.col === col ? sortState.direction : null,
-			sortAscending: () => sortColumn(col, 'ascending'),
-			sortDescending: () => sortColumn(col, 'descending'),
+			cell: { row: table?.range.startRow ?? 0, col },
+			column: header
+				? { name: table?.columns[header.index] ?? columnIndexToLetter(col), index: header.index }
+				: { name: columnIndexToLetter(col), index: col },
+			...(table ? { table } : {}),
+			direction: sorted ? (sortState?.direction ?? null) : null,
+			sortAscending: () => sortColumn(col, 'ascending', table),
+			sortDescending: () => sortColumn(col, 'descending', table),
 			triggerProps: {
+				...(table ? { style: 'margin-left: auto' } : {}),
 				disabled: readOnly,
 				// Out of the Tab order: the grid is the one Tab stop (Alt+ArrowDown opens it).
 				tabindex: -1,
@@ -1628,7 +1720,15 @@
 				const [row, col] = key.split(':').map(Number) as [number, number];
 				(grid[row] ??= [])[col] = evaluate(row, col);
 			}
-			return { name, grid, formulas: sheetFormulas, merges: merges[name] };
+			// The widths the grid shows: the file's, then the user's.
+			const widths = { ...formatting.sheets[name]?.columnWidths, ...columnWidths[name] };
+			return {
+				name,
+				grid,
+				formulas: sheetFormulas,
+				merges: merges[name],
+				columnWidths: Object.keys(widths).length > 0 ? widths : undefined
+			};
 		});
 	}
 
@@ -1981,6 +2081,23 @@
 					>
 						↵
 					</button>
+					<!-- Upstream's ellipsis "More alignment" menu, as an action select: the choice applies, then it resets. -->
+					<select
+						aria-label="More alignment"
+						title="More alignment"
+						disabled={!selected}
+						value=""
+						onchange={(event) => {
+							const action = MORE_ALIGNMENT.find((option) => option.value === event.currentTarget.value);
+							event.currentTarget.value = '';
+							if (action) setStyle(action.edit);
+						}}
+					>
+						<option value="" disabled>…</option>
+						{#each MORE_ALIGNMENT as option (option.value)}
+							<option value={option.value}>{option.label}</option>
+						{/each}
+					</select>
 				</div>
 				<div class="xlsx-styles" role="group" aria-label="Number format and borders">
 					<select
@@ -2171,6 +2288,7 @@
 						{@const isSelected = selected !== null && selected.row === index && selected.col === col}
 						{@const inRange = allRanges.some((range) => rangeContains(range, index, col))}
 						{@const isEditing = isSelected && editing}
+						{@const header = tableHeaders.get(styleKey(index, col))}
 						<!-- Keyboard use goes through the grid, the single Tab stop, which
 							points at the active cell with aria-activedescendant. -->
 						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
@@ -2205,6 +2323,11 @@
 						>
 							{#if !isEditing}
 								{displayAt(index, col)}
+								{#if header && renderTableHeaderMenu}
+									{@render renderTableHeaderMenu(headerMenuProps(col, header))}
+								{:else if header}
+									<WorkbookTableHeaderMenu {...headerMenuProps(col, header)} />
+								{/if}
 							{/if}
 						</div>
 					{/if}
@@ -2260,7 +2383,9 @@
 							onpointerenter={(event) => handleHeaderPointerEnter(event, 'column', col)}
 						>
 							<span class="xlsx-header-label">{letter}</span>
-							{#if renderTableHeaderMenu}
+							{#if inTable(col)}
+								<!-- The column's table carries the menu on its header cell. -->
+							{:else if renderTableHeaderMenu}
 								{@render renderTableHeaderMenu(headerMenuProps(col))}
 							{:else}
 								<WorkbookTableHeaderMenu {...headerMenuProps(col)} />
@@ -2299,53 +2424,65 @@
 						{/snippet}
 					</VirtualList>
 					{#each extraRanges as range (range)}
-						<div
-							class="xlsx-selection-outline"
-							aria-hidden="true"
-							style={rangeBoxStyle(range)}
-							{@attach mountInRows}
-						></div>
+						{#each rangeParts(range) as part (part.pane)}
+							<div
+								class="xlsx-selection-outline"
+								aria-hidden="true"
+								style={part.style}
+								{@attach mountIn(part.pane)}
+							></div>
+						{/each}
 					{/each}
 					{#if selectedRange && (multiCell || extraRanges.length > 0)}
-						<div
-							class="xlsx-selection-outline"
-							data-testid="selection-outline"
-							data-range={rangeToA1(selectedRange)}
-							aria-hidden="true"
-							style={rangeBoxStyle(selectedRange)}
-							{@attach mountInRows}
-						></div>
+						{#each rangeParts(selectedRange) as part (part.pane)}
+							<div
+								class="xlsx-selection-outline"
+								data-testid="selection-outline"
+								data-range={rangeToA1(selectedRange)}
+								aria-hidden="true"
+								style={part.style}
+								{@attach mountIn(part.pane)}
+							></div>
+						{/each}
 					{/if}
 					{#if fillDrag && rangeToA1(fillDrag.target) !== rangeToA1(fillDrag.source)}
-						<div
-							class="xlsx-cut-outline"
-							data-testid="fill-outline"
-							data-range={rangeToA1(fillDrag.target)}
-							aria-hidden="true"
-							style={rangeBoxStyle(fillDrag.target)}
-							{@attach mountInRows}
-						></div>
+						{@const target = fillDrag.target}
+						{#each rangeParts(target) as part (part.pane)}
+							<div
+								class="xlsx-cut-outline"
+								data-testid="fill-outline"
+								data-range={rangeToA1(target)}
+								aria-hidden="true"
+								style={part.style}
+								{@attach mountIn(part.pane)}
+							></div>
+						{/each}
 					{/if}
-					{#if selectedRange && extraRanges.length === 0 && !editing && !readOnly && selectedRange.end.row >= frozenRows}
+					{#if selectedRange && extraRanges.length === 0 && !editing && !readOnly}
+						{@const pane = selectedRange.end.row < frozenRows ? 'frozen' : 'rows'}
+						{@const bottom = selectedRange.end.row + 1 - (pane === 'rows' ? frozenRows : 0)}
 						<!-- The fill handle: drag it to repeat the selection, as upstream. -->
 						<div
 							class="xlsx-fill-handle"
 							data-testid="fill-handle"
 							aria-hidden="true"
-							style={`top: ${(selectedRange.end.row - frozenRows + 1) * rowPx - 4}px; left: ${(colLefts[selectedRange.end.col + 1] ?? 0) - 4}px;`}
+							style={`top: ${bottom * rowPx - 4}px; left: ${(colLefts[selectedRange.end.col + 1] ?? 0) - 4}px;`}
 							onpointerdown={startFill}
-							{@attach mountInRows}
+							{@attach mountIn(pane)}
 						></div>
 					{/if}
 					{#if cutSource && cutSource.sheet === activeSheetName}
-						<div
-							class="xlsx-cut-outline"
-							data-testid="cut-outline"
-							data-range={rangeToA1(cutSource.range)}
-							aria-hidden="true"
-							style={rangeBoxStyle(cutSource.range)}
-							{@attach mountInRows}
-						></div>
+						{@const cut = cutSource.range}
+						{#each rangeParts(cut) as part (part.pane)}
+							<div
+								class="xlsx-cut-outline"
+								data-testid="cut-outline"
+								data-range={rangeToA1(cut)}
+								aria-hidden="true"
+								style={part.style}
+								{@attach mountIn(part.pane)}
+							></div>
+						{/each}
 					{/if}
 				{/key}
 				{#if editing && selected}

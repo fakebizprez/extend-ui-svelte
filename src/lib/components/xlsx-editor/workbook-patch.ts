@@ -54,6 +54,8 @@ export interface CellStyleEdit {
 	align?: 'left' | 'center' | 'right';
 	vertical?: 'top' | 'center' | 'bottom';
 	wrap?: boolean;
+	/** Shrink to fit, upstream's More alignment items. */
+	shrink?: boolean;
 	/** Number format code, e.g. `0.00%`; `General` for none. */
 	numberFormat?: string;
 	border?: Partial<Record<'top' | 'right' | 'bottom' | 'left', BorderEdgeEdit | null>>;
@@ -381,7 +383,12 @@ class StyleSheet {
 			xf.setAttribute('numFmtId', String(this.numberFormatId(root, edit.numberFormat)));
 			xf.setAttribute('applyNumberFormat', '1');
 		}
-		if (edit.align !== undefined || edit.vertical !== undefined || edit.wrap !== undefined) {
+		if (
+			edit.align !== undefined ||
+			edit.vertical !== undefined ||
+			edit.wrap !== undefined ||
+			edit.shrink !== undefined
+		) {
 			let alignment = child(xf, 'alignment');
 			if (!alignment) {
 				alignment = createLike(xf, 'alignment');
@@ -391,6 +398,8 @@ class StyleSheet {
 			if (edit.vertical !== undefined) alignment.setAttribute('vertical', edit.vertical);
 			if (edit.wrap) alignment.setAttribute('wrapText', '1');
 			else if (edit.wrap === false) alignment.removeAttribute('wrapText');
+			if (edit.shrink) alignment.setAttribute('shrinkToFit', '1');
+			else if (edit.shrink === false) alignment.removeAttribute('shrinkToFit');
 			xf.setAttribute('applyAlignment', '1');
 		}
 		const index = this.append(cellXfs, xf, 'xf');
@@ -636,7 +645,7 @@ async function syncSheets(zip: JSZip, parts: WorkbookParts, names: readonly stri
 }
 
 /** Pixels at 100% zoom as a SpreadsheetML column width (characters of the default font). */
-function pixelsToColumnWidth(pixels: number): number {
+export function pixelsToColumnWidth(pixels: number): number {
 	return Number((pixels / 7).toFixed(4));
 }
 

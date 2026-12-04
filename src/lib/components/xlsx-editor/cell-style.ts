@@ -32,6 +32,7 @@ export function resolveCellStyle(
 	if (edit.align !== undefined) set('horizontal', edit.align);
 	if (edit.vertical !== undefined) set('vertical', edit.vertical);
 	if (edit.wrap !== undefined) set('wrap', edit.wrap || undefined);
+	if (edit.shrink !== undefined) set('shrink', edit.shrink || undefined);
 	if (edit.border) {
 		const border = { ...style.border };
 		for (const [side, value] of Object.entries(edit.border) as [keyof typeof border, typeof edit.border.top][]) {
