@@ -298,6 +298,8 @@ describe("shiftFormula", () => {
     expect(shiftFormula("Q1!A2+FY24!B2", 1, 0)).toBe("Q1!A3+FY24!B3");
     expect(shiftFormula("SUM(Sales[Q1])+[@Q1]*A1", 1, 0)).toBe("SUM(Sales[Q1])+[@Q1]*A2");
     expect(shiftFormula("Sales[[#This Row],[Q1]]", 1, 0)).toBe("Sales[[#This Row],[Q1]]");
+    // ' escapes a bracket inside a column name.
+    expect(shiftFormula("Sales[[A'] B'] Q1]]+A1", 1, 0)).toBe("Sales[[A'] B'] Q1]]+A2");
     expect(shiftFormula("YTD1+A1", 1, 0)).toBe("YTD1+A2");
   });
 

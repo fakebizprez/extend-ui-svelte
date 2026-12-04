@@ -220,6 +220,10 @@ describe('patchWorkbookBytes', () => {
 		]);
 		const formatting = await readWorkbookFormatting(out);
 		expect(formatting.sheets.Revenue?.cellStyles['0:0']).toBe(2);
+		// The General format (0) moved over a formatted cell is written, not left to the row's.
+		const general = await patchWorkbookBytes(original, [{ name: 'Revenue', cells: [{ row: 1, col: 1, base: 0 }] }]);
+		expect(cellXml((await parts(general))[REVENUE] ?? '', 'B2')).toContain('s="0"');
+		expect((await readWorkbookFormatting(general)).sheets.Revenue?.cellStyles['1:1']).toBe(0);
 		expect(formatting.styles[formatting.sheets.Revenue?.cellStyles['1:0'] ?? 0]).toEqual({
 			...before.styles[2],
 			bold: true

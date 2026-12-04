@@ -944,12 +944,18 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
 }
 
+/** Names a content stream draws with the Do operator. */
+function drawnNames(content: string): string[] {
+	return Array.from(content.matchAll(/\/([^\s/[\]()<>{}%]+)\s+Do\b/g), (match) => `/${match[1]}`);
+}
+
 /**
  * A page that keeps its content can share a resource dictionary with a
  * redacted page, and so still list the redacted page's original images. Each
  * such page gets its own copy of the dictionary without the shared entries it
- * never draws (in its content, or in a form that uses the page's resources),
- * so the originals are not saved with it.
+ * never draws, following its Do operators into the forms it draws that use
+ * the page's resources, so the originals are not saved with it. Images are
+ * never decoded; a content stream that cannot be decoded fails the export.
  */
 function pruneSharedXObjects(pages: PDFPage[], redactedXObjects: ReadonlySet<PDFObject>, lib: PdfLib): void {
 	const { PDFDict, PDFName, PDFRawStream } = lib;
@@ -960,14 +966,17 @@ function pruneSharedXObjects(pages: PDFPage[], redactedXObjects: ReadonlySet<PDF
 		const shared = xobjects.entries().filter(([, value]) => redactedXObjects.has(value));
 		if (!shared.length) continue;
 		const pdf = page.doc;
-		let content = contentText(page.node.Contents(), pdf, lib);
-		for (const [, value] of xobjects.entries()) {
-			const form = pdf.context.lookup(value);
-			if (form instanceof PDFRawStream && !form.dict.has(PDFName.of('Resources'))) content += `\n${contentText(form, pdf, lib)}`;
+		const drawn = new Set<string>();
+		const pending = drawnNames(contentText(page.node.Contents(), pdf, lib));
+		for (let name = pending.pop(); name !== undefined; name = pending.pop()) {
+			if (drawn.has(name)) continue;
+			drawn.add(name);
+			const form = pdf.context.lookup(xobjects.get(PDFName.of(name.slice(1))));
+			const isForm = form instanceof PDFRawStream && form.dict.get(PDFName.of('Subtype')) === PDFName.of('Form');
+			// A form with its own resources draws from those, not the page's.
+			if (isForm && !form.dict.has(PDFName.of('Resources'))) pending.push(...drawnNames(contentText(form, pdf, lib)));
 		}
-		// A name ends at whitespace or a delimiter.
-		const draws = (name: string) => new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![^\\s/\\[\\]()<>{}%])`).test(content);
-		const unused = shared.filter(([name]) => !draws(name.asString()));
+		const unused = shared.filter(([name]) => !drawn.has(name.asString()));
 		if (!unused.length) continue;
 		const own = xobjects.clone();
 		for (const [name] of unused) own.delete(name);

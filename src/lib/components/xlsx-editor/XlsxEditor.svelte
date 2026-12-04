@@ -159,7 +159,7 @@
 		type EditableSheet
 	} from './workbook-export.js';
 	import { tick, untrack } from 'svelte';
-	import { patchWorkbookBytes, type CellPatch, type SheetPatch } from './workbook-patch.js';
+	import { isMacroEnabledWorkbook, patchWorkbookBytes, type CellPatch, type SheetPatch } from './workbook-patch.js';
 	import {
 		CLIPBOARD_MIME,
 		coercePastedText,
@@ -416,10 +416,10 @@
 		}
 		return 'workbook.xlsx';
 	});
-	const exportFileName = $derived(
-		// The patched package keeps a macro-enabled workbook's content type, so it keeps .xlsm too.
-		/\.xls[xm]$/i.test(displayName) ? displayName : `${displayName}.xlsx`
-	);
+	/** The download name: .xlsm when the exported package is macro-enabled, else .xlsx. */
+	function exportFileName(macroEnabled: boolean): string {
+		return `${displayName.replace(/\.xls[xm]$/i, '')}${macroEnabled ? '.xlsm' : '.xlsx'}`;
+	}
 	const rowCountLabel = $derived(`${activeGrid.length} ${activeGrid.length === 1 ? 'row' : 'rows'}`);
 
 	function rawAt(row: number, col: number): CellValue {
@@ -1763,8 +1763,9 @@
 		exportError = '';
 		try {
 			const bytes = await exportBytes();
-			downloadXlsxBytes(bytes, exportFileName);
-			onExport?.(bytes, exportFileName);
+			const name = exportFileName(await isMacroEnabledWorkbook(bytes));
+			downloadXlsxBytes(bytes, name);
+			onExport?.(bytes, name);
 		} catch (failure) {
 			exportError = failure instanceof Error ? failure.message : 'Could not export workbook.';
 		} finally {

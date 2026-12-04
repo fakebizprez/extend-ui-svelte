@@ -552,6 +552,13 @@ const RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/
 const WORKSHEET_TYPE = `${RELATIONSHIPS_NS}/worksheet`;
 const WORKSHEET_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
 
+/** Whether a package is a macro-enabled workbook (.xlsm), by its workbook content type. */
+export async function isMacroEnabledWorkbook(bytes: Uint8Array): Promise<boolean> {
+	const { default: JSZip } = await import('jszip');
+	const zip = await JSZip.loadAsync(bytes).catch(() => null);
+	return (await zip?.file('[Content_Types].xml')?.async('string'))?.includes('sheet.macroEnabled.main+xml') ?? false;
+}
+
 /** Reads a part as a strict XML document, with its text for re-serializing. */
 async function readDoc(zip: JSZip, path: string): Promise<{ doc: Document; xml: string }> {
 	const xml = await readPart(zip, path);
@@ -747,7 +754,7 @@ export async function patchWorkbookBytes(
 				if (existing) unshareFormula(sheet, existing, edit.formulas ?? {});
 			}
 			const blank = patch.content?.value === null && patch.content.formula === undefined;
-			if (blank && !patch.style && !patch.base) {
+			if (blank && !patch.style && patch.base === undefined) {
 				// Clearing keeps a formatted cell's format; a blank, unformatted cell is no cell at all.
 				if (!existing) continue;
 				if (!existing.getAttribute('s')) {
@@ -757,10 +764,8 @@ export async function patchWorkbookBytes(
 			}
 			const cell = sheet.cell(patch.row, patch.col);
 			if (patch.content) writeContent(cell, patch.content.value, patch.content.formula);
-			if (patch.base !== undefined) {
-				if (patch.base) cell.setAttribute('s', String(patch.base));
-				else cell.removeAttribute('s');
-			}
+			// Written even when 0: a cell without `s` would take its row's format on reopening.
+			if (patch.base !== undefined) cell.setAttribute('s', String(patch.base));
 			if (patch.style) {
 				const base = numberAttr(cell, 's') ?? 0;
 				const style = styles.derive(base, patch.style);

@@ -570,7 +570,7 @@ export function evaluateCell(
 }
 
 // Text in quotes, quoted sheet names and structured table references (Table1[Q1], [@[Q1]]) never move.
-const QUOTED_PATTERN = /("(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^[\]]|\[[^\]]*\])*\])/;
+const QUOTED_PATTERN = /("(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:'.|[^[\]']|\[(?:'.|[^\]'])*\])*\])/;
 // Not followed by `!`: Q1!A2 names a sheet, not cell Q1.
 const A1_PATTERN =
   /(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(!])/g;

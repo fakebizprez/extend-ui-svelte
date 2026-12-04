@@ -506,7 +506,14 @@ describe('exportEditorPdf: redactions', () => {
 			context.register(
 				context.stream(marker, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 })
 			);
-		const resources = context.register(context.obj({ XObject: { Im1: image('REDACTED-IMAGE'), Im2: image('KEPT-IMAGE') } }));
+		// A JPEG the scan must not try to decode, and a form (unused by page 2) that draws the redacted image.
+		const jpeg = context.register(
+			context.stream('not really a jpeg', { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, Filter: 'DCTDecode' })
+		);
+		const form = context.register(context.stream('/Im1 Do', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1] }));
+		const resources = context.register(
+			context.obj({ XObject: { Im1: image('REDACTED-IMAGE'), Im2: image('KEPT-IMAGE'), Jp: jpeg, Fm: form } })
+		);
 		for (const name of ['Im1', 'Im2']) {
 			const page = source.addPage([612, 792]);
 			page.node.set(PDFName.of('Resources'), resources);

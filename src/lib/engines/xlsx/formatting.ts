@@ -661,7 +661,8 @@ export function parseSheetFormatting(
 			colIndex = position ? position.col : colIndex + 1;
 			const key = `${position?.row ?? rowIndex}:${colIndex}`;
 			const style = numberAttr(cell, 's');
-			if (style) result.cellStyles[key] = style;
+			// An explicit 0 is the cell's own format; its row's or column's does not apply.
+			if (style !== undefined) result.cellStyles[key] = style;
 			const type = cell.getAttribute('t');
 			const inline = type === 'inlineStr' ? child(cell, 'is') : undefined;
 			const runs = inline

@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { tick } from "svelte";
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import JSZip from "jszip";
 import { read, SSF, utils, write } from "xlsx";
 import { readWorkbookFormatting } from "../../engines/xlsx/formatting.js";
@@ -892,12 +892,23 @@ describe("XlsxEditor interaction", () => {
     expect(workbook.Sheets.Revenue?.A2?.w).toBe("$10,000.50");
   });
 
-  it("keeps a macro-enabled workbook's .xlsm name on export", async () => {
+  it("names the export .xlsm only when the package is macro-enabled", async () => {
     const onExport = vi.fn();
     render(XlsxEditor, { ...DARK, data: formattedBytes(), fileName: "Budget.xlsm", onExport });
     await screen.findByRole("gridcell", { name: "North" });
     await exportedBytes(onExport);
-    expect(onExport.mock.calls[0]?.[1]).toBe("Budget.xlsm");
+    expect(onExport.mock.calls[0]?.[1]).toBe("Budget.xlsx");
+    cleanup();
+
+    const zip = await JSZip.loadAsync(formattedBytes());
+    const types = (await zip.file("[Content_Types].xml")?.async("string")) ?? "";
+    zip.file("[Content_Types].xml", types.replace("sheet.main+xml", "sheet.macroEnabled.main+xml"));
+    const macro = await zip.generateAsync({ type: "uint8array" });
+    const onMacroExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: macro, onExport: onMacroExport });
+    await screen.findByRole("gridcell", { name: "North" });
+    await exportedBytes(onMacroExport);
+    expect(onMacroExport.mock.calls[0]?.[1]).toBe("workbook.xlsm");
   });
 
   it("moves relative references when filling and sorting formulas, as Excel does", async () => {
