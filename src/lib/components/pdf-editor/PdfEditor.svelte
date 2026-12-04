@@ -153,6 +153,8 @@
 	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import { VirtualList } from '../../virtual-list/index.js';
 	import type { PdfEngine, PdfPageSize } from '../../engines/pdf/index.js';
+	// Not from index.js, which loads lazily below and which tests replace with a fake engine.
+	import { isPdfPasswordError } from '../../engines/pdf/pdf-engine.js';
 	import PdfPage from '../pdf-viewer/PdfPage.svelte';
 	import type { PdfTextMatch } from '../pdf-viewer/text-search.js';
 	import type { PdfViewerPageOverlayProps } from '../pdf-viewer/types.js';
@@ -215,6 +217,7 @@
 		DEFAULT_SIGNATURE_FONTS_URL,
 		createSignatureEntry,
 		loadSignatureEntries,
+		readSignatureFile,
 		saveSignatureEntries,
 		signaturePlacementRect,
 		signatureStorageKey,
@@ -500,11 +503,6 @@
 	// (public-key certificates) opens in PDF.js but cannot be saved.
 	const PROTECTED_MESSAGE = "This document's encryption is not supported, so it cannot be saved or printed.";
 
-	/** PDF.js rejects an encrypted document without the right password with a PasswordException. */
-	function isPasswordError(failure: unknown): boolean {
-		return failure instanceof Error && failure.name === 'PasswordException';
-	}
-
 	let engine: PdfEngine | null = $state.raw(null);
 	// svelte-ignore state_referenced_locally: `src` intentionally seeds the initial status only.
 	let status = $state<LoadStatus>(src ? 'loading' : 'empty');
@@ -566,7 +564,7 @@
 	/** The text field being typed into: its keystrokes share one undo step. */
 	let typingField: string | null = null;
 	/** The loaded source's bytes, fetched once for URL sources. */
-	let sourceBytesCache: { source: EditorSource; bytes: Promise<Uint8Array> } | null = null;
+	let sourceBytesCache: { url: string; bytes: Promise<Uint8Array> } | null = null;
 	// Sign mode: the saved-signature library and the signature waiting to be placed.
 	let signatures: PdfEditorSignatureEntry[] = $state.raw([]);
 	let placement = $state<{ entryId: string; kind: PdfEditorSignatureKind } | null>(null);
@@ -892,26 +890,6 @@
 	let linkDraft = $state.raw<{ pageNumber: number; rect: PdfEditorRect; rects?: PdfEditorRect[] } | null>(null);
 	const STAMP_MAX = 200;
 
-	/** Natural size of an image file, or a default when the browser cannot decode it here. */
-	async function imageSize(file: Blob, url: string): Promise<{ width: number; height: number }> {
-		if (typeof createImageBitmap === 'function') {
-			try {
-				const bitmap = await createImageBitmap(file);
-				const size = { width: bitmap.width, height: bitmap.height };
-				bitmap.close();
-				return size;
-			} catch {
-				// Fall through to the <img> decoder.
-			}
-		}
-		return await new Promise((resolve) => {
-			const image = new Image();
-			image.onload = () => resolve({ width: image.naturalWidth || 160, height: image.naturalHeight || 120 });
-			image.onerror = () => resolve({ width: 160, height: 120 });
-			image.src = url;
-		});
-	}
-
 	/** Upstream's Image tool: the chosen PNG or JPEG is placed centred on the clicked point. */
 	async function placeStamp(file: File): Promise<void> {
 		const target = pendingStamp;
@@ -921,13 +899,14 @@
 			notify('Choose a PNG or JPEG image.', 'error');
 			return;
 		}
-		const dataUrl = await new Promise<string>((resolve, reject) => {
-			const reader = new FileReader();
-			reader.onload = () => resolve(String(reader.result));
-			reader.onerror = () => reject(reader.error);
-			reader.readAsDataURL(file);
-		});
-		const natural = await imageSize(file, dataUrl);
+		let natural: { dataUrl: string; width: number; height: number };
+		try {
+			natural = await readSignatureFile(file);
+		} catch {
+			notify('The image could not be read.', 'error');
+			return;
+		}
+		const dataUrl = natural.dataUrl;
 		const fit = Math.min(1, STAMP_MAX / natural.width, STAMP_MAX / natural.height);
 		const width = Math.max(8, natural.width * fit);
 		const height = Math.max(8, natural.height * fit);
@@ -1618,15 +1597,17 @@
 		toolStyles[target] = { ...toolStyles[target], ...patch };
 	}
 
-	/** The loaded document's bytes: the source bytes, or the URL fetched once. */
-	function getSourceBytes(source: EditorSource): Promise<Uint8Array> {
+	/** The loaded document's bytes: the source bytes, or the URL's bytes read once (from `read`, else a fetch). */
+	function getSourceBytes(source: EditorSource, read?: () => Promise<Uint8Array>): Promise<Uint8Array> {
 		if (source.kind === 'bytes') return Promise.resolve(source.bytes);
-		if (sourceBytesCache?.source === source) return sourceBytesCache.bytes;
-		const bytes = fetch(source.url).then(async (response) => {
-			if (!response.ok) throw new Error(`Download failed with status ${response.status}.`);
-			return new Uint8Array(await response.arrayBuffer());
-		});
-		const entry = { source, bytes };
+		if (sourceBytesCache?.url === source.url) return sourceBytesCache.bytes;
+		const bytes = read
+			? read()
+			: fetch(source.url).then(async (response) => {
+					if (!response.ok) throw new Error(`Download failed with status ${response.status}.`);
+					return new Uint8Array(await response.arrayBuffer());
+				});
+		const entry = { url: source.url, bytes };
 		sourceBytesCache = entry;
 		// A failed fetch is tried again next time.
 		bytes.catch(() => {
@@ -1842,7 +1823,8 @@
 		formFieldsStatus = 'idle';
 		formFieldsLoad = null;
 		typingField = null;
-		sourceBytesCache = null;
+		// Password retries of the same URL keep the bytes already read.
+		if (sourceBytesCache?.url !== value) sourceBytesCache = null;
 		if (!value) {
 			status = 'empty';
 			numPages = 0;
@@ -1856,17 +1838,20 @@
 		(async () => {
 			let source = await resolveSource(value, name);
 			if (cancelled) return;
-			const count = await eng.load(
-				source.kind === 'url' ? source.url : source.bytes,
-				password === undefined ? undefined : { password }
-			);
+			// A password retry opens the URL's bytes, read once, instead of downloading it again.
+			const data =
+				source.kind === 'bytes' ? source.bytes : password === undefined ? source.url : await getSourceBytes(source);
+			if (cancelled) return;
+			const count = await eng.load(data, password === undefined ? undefined : { password });
 			// The editor edits and saves the decrypted file; its encryption is kept to write again.
 			let security: PdfSourceSecurity | null = null;
 			let blocked = false;
 			try {
 				// A file with an empty open password opens without the prompt; it is decrypted with that empty password.
 				if (password !== undefined || (await eng.isEncrypted?.())) {
-					const unlocked = await unlockPdf(await getSourceBytes(source), password ?? '');
+					// PDF.js already downloaded a URL; take its bytes rather than fetching again.
+					const read = eng.getData ? () => eng.getData!() : undefined;
+					const unlocked = await unlockPdf(await getSourceBytes(source, read), password ?? '');
 					security = unlocked.security;
 					if (security) source = { kind: 'bytes', bytes: unlocked.bytes, name: source.name };
 				}
@@ -1903,7 +1888,7 @@
 			numPages = 0;
 			history = createHistory(createDocumentState(0));
 			// Like upstream, a missing or wrong password asks again instead of failing the load.
-			if (isPasswordError(failure)) {
+			if (isPdfPasswordError(failure)) {
 				passwordIncorrect = password !== undefined;
 				status = 'password';
 				return;

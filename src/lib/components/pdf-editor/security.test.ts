@@ -142,7 +142,7 @@ describe('unlockPdf', () => {
 		['encrypted-aes256.pdf', 6]
 	])('decrypts %s (revision %i) with the open password', async (name, revision) => {
 		const { bytes, security } = await unlockPdf(fixture(name), 'extend');
-		expect(security?.revision).toBe(revision);
+		expect(security?.handler.revision).toBe(revision);
 		expect(security?.ownerUnlocked).toBe(false);
 		// pdf-lib refuses encrypted files, so loading without ignoreEncryption proves /Encrypt is gone.
 		const doc = await PDFDocument.load(bytes, { updateMetadata: false });
@@ -195,7 +195,7 @@ describe('unlockPdf', () => {
 		const name = 'encrypted-owner-only.pdf';
 		const { print, copyContents, extractForAccessibility, printHighQuality } = PDF_EDITOR_PERMISSIONS;
 		const { bytes, security } = await unlockPdf(fixture(name), '');
-		expect(security).toMatchObject({ revision: 6, ownerUnlocked: false, permissions: print | copyContents | extractForAccessibility | printHighQuality });
+		expect(security).toMatchObject({ handler: { revision: 6 }, ownerUnlocked: false, permissions: print | copyContents | extractForAccessibility | printHighQuality });
 		expect(await firstPageContent(bytes)).toBe(await firstPageContent(fixture('sample.pdf')));
 		expect(await checkOwnerPassword(security!, 'extend-owner')).toBe(true);
 		expect((await unlockPdf(fixture(name), 'extend-owner')).security?.ownerUnlocked).toBe(true);
@@ -225,7 +225,7 @@ describe('reprotectPdf', () => {
 		const saved = await reprotectPdf(await edited.save(), security!);
 		expect(latin1(saved)).not.toContain('Edited title');
 		const again = await unlockPdf(saved, 'extend');
-		expect(again.security?.revision).toBe(security!.revision);
+		expect(again.security?.handler.revision).toBe(security!.handler.revision);
 		expect(again.security?.permissions).toBe(security!.permissions);
 		const doc = await PDFDocument.load(again.bytes, { updateMetadata: false });
 		expect(doc.getTitle()).toBe('Edited title');

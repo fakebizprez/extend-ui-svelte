@@ -24,6 +24,13 @@ export interface PdfEditorAttachmentEdits {
 
 export type PdfEditorAttachmentItem = PdfAttachment & { mimeType?: string };
 
+/** Upstream's formatBytes: a file size in B, KB or MB. */
+export function formatBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 /** The Attachments panel's list: the file's attachments without removed ones, then the added ones. */
 export function listAttachments(source: readonly PdfAttachment[], edits: PdfEditorAttachmentEdits): PdfEditorAttachmentItem[] {
 	return [

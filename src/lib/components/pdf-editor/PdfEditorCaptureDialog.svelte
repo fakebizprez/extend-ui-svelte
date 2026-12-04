@@ -7,6 +7,7 @@
 <script lang="ts">
 	import type { Attachment } from 'svelte/attachments';
 	import PdfEditorDialog from './PdfEditorDialog.svelte';
+	import { formatBytes } from './attachments.js';
 
 	interface Props {
 		/** 1-based page of the source file. */
@@ -20,12 +21,6 @@
 	}
 
 	let { pageNumber, blob, canCopy = false, onCopy, onDownload, onClose }: Props = $props();
-
-	function formatBytes(bytes: number): string {
-		if (bytes < 1024) return `${bytes} B`;
-		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-	}
 
 	// The preview URL lives as long as the image shows this blob.
 	const showBlob: Attachment<HTMLImageElement> = (image) => {

@@ -6,7 +6,7 @@
 	permission, like upstream.
 -->
 <script lang="ts">
-	import type { PdfEditorAttachmentItem } from './attachments.js';
+	import { formatBytes, type PdfEditorAttachmentItem } from './attachments.js';
 
 	interface Props {
 		/** null while loading. */
@@ -21,13 +21,6 @@
 	let { items, canModify = true, onDownload, onAttach, onRemove }: Props = $props();
 
 	let fileInput: HTMLInputElement | null = $state(null);
-
-	/** Upstream's formatBytes. */
-	function formatBytes(bytes: number): string {
-		if (bytes < 1024) return `${bytes} B`;
-		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-	}
 </script>
 
 <section class="pdf-editor-attachments" aria-label="Attachments">

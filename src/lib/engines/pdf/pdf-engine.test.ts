@@ -1,6 +1,15 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it, vi } from 'vitest';
-import { createPdfEngine, setPdfWorkerSrc } from './pdf-engine';
+import { createPdfEngine, isPdfPasswordError, setPdfWorkerSrc } from './pdf-engine';
+
+describe('isPdfPasswordError', () => {
+	it("matches PDF.js's PasswordException and nothing else", () => {
+		const needed = Object.assign(new Error('No password given'), { name: 'PasswordException' });
+		expect(isPdfPasswordError(needed)).toBe(true);
+		expect(isPdfPasswordError(new Error('Invalid PDF structure.'))).toBe(false);
+		expect(isPdfPasswordError({ name: 'PasswordException' })).toBe(false);
+	});
+});
 
 describe('pdf engine API shape', () => {
 	it('exposes the engine factory and worker configuration', () => {

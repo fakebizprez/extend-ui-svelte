@@ -60,9 +60,21 @@
 	// Upstream draws the page at most at 100% and 1x; tiles add detail only beyond that.
 	const tiled = $derived(visibleRect !== null && scale * pixelRatio > Math.min(scale, 1));
 	const canvasScale = $derived(tiled ? Math.min(scale, 1) : scale);
-	const tiles = $derived(
-		tiled && visibleRect ? visibleTiles(width, height, visibleRect, TILE_SIZE / pixelRatio) : []
-	);
+	// Scrolling passes a new visibleRect every frame. Reusing the tile objects that
+	// did not move keeps each tile's {@attach} from aborting and restarting its render.
+	let tileCache = new Map<string, PdfTile>();
+	const tiles = $derived.by(() => {
+		const next = tiled && visibleRect ? visibleTiles(width, height, visibleRect, TILE_SIZE / pixelRatio) : [];
+		const cache = new Map<string, PdfTile>();
+		const stable = next.map((tile) => {
+			const id = `${tile.key}:${tile.x}:${tile.y}:${tile.width}:${tile.height}`;
+			const kept = tileCache.get(id) ?? tile;
+			cache.set(id, kept);
+			return kept;
+		});
+		tileCache = cache;
+		return stable;
+	});
 
 	function tileBox(tile: PdfTile): { width: number; height: number } {
 		return {

@@ -113,6 +113,8 @@ export interface PdfEngine {
 	getAttachmentContent?(id: string): Promise<Uint8Array>;
 	/** The document is encrypted, including files that opened without a password. */
 	isEncrypted?(): Promise<boolean>;
+	/** The loaded file's bytes as PDF.js read them, so a URL need not be fetched again. */
+	getData?(): Promise<Uint8Array>;
 }
 
 /** PDF.js's document proxy in the shape document-info.ts reads. */
@@ -134,6 +136,11 @@ function supersededError(): Error {
 /** True when a load() rejected only because a newer load() or destroy() replaced it. */
 export function isPdfLoadSuperseded(error: unknown): boolean {
 	return error instanceof Error && error.name === SUPERSEDED;
+}
+
+/** True when a load() rejected because the document needs a password or the one given is wrong. */
+export function isPdfPasswordError(error: unknown): boolean {
+	return error instanceof Error && error.name === 'PasswordException';
 }
 
 let workerSrcOverride: string | null = null;
@@ -442,6 +449,10 @@ export function createPdfEngine(): PdfEngine {
 
 		isEncrypted(): Promise<boolean> {
 			return readEncrypted(infoSource(loadedDocument('isEncrypted')));
+		},
+
+		getData(): Promise<Uint8Array> {
+			return loadedDocument('getData').getData();
 		}
 	};
 

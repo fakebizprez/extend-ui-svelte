@@ -896,6 +896,29 @@ describe('PdfViewer page pointer callbacks, scroll viewport, handle and tiling',
 		expect(tileKeys(2)).toEqual([]);
 	});
 
+	it('keeps tile renders when a scroll does not change which tiles are visible', async () => {
+		mockState.sizes = [LETTER, LETTER, LETTER];
+		stubViewportSize({ width: 800, height: 600 });
+		const { container } = render(PdfViewer, { src: SRC, defaultZoom: 2, height: 600 });
+		expect(await ready()).toBeVisible();
+		const tileKeys = () =>
+			[...pageBox(container, 1).querySelectorAll<HTMLElement>('[data-testid="pdf-tile"]')].map(
+				(tile) => tile.dataset.tile
+			);
+		await vi.waitFor(() => expect(tileKeys()).toEqual(['0:0', '1:0']));
+		const tileRenders = () => mockState.renders.filter((entry) => entry.region).length;
+		const before = tileRenders();
+		expect(before).toBeGreaterThan(0);
+
+		// 10px down keeps the same two tiles in view; their renders must not restart.
+		const viewport = screen.getByTestId('pdf-viewport');
+		viewport.scrollTop = 10;
+		await fireEvent.scroll(viewport);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(tileKeys()).toEqual(['0:0', '1:0']);
+		expect(tileRenders()).toBe(before);
+	});
+
 	it('keeps a single canvas per page at 100%', async () => {
 		mockState.sizes = [LETTER, LETTER, LETTER];
 		const { container } = render(PdfViewer, { src: SRC });

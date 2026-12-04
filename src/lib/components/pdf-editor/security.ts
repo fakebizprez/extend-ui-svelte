@@ -297,7 +297,6 @@ async function transformContext(lib: PdfLib, context: PDFContext, cipher: PdfCip
 
 /** The loaded file's own encryption, kept to save it encrypted again or to check the owner password. */
 export interface PdfSourceSecurity {
-	revision: number;
 	/** PDF_EDITOR_PERMISSIONS flags the file allows without the owner password. */
 	permissions: number;
 	/** The password given was the owner password (upstream's isOwnerUnlocked). */
@@ -415,7 +414,6 @@ export async function unlockPdf(bytes: Uint8Array, password: string): Promise<{ 
 	context.trailerInfo.Encrypt = undefined;
 	const id = context.trailerInfo.ID;
 	const security: PdfSourceSecurity = {
-		revision: handler.revision,
 		permissions: handler.p & PDF_EDITOR_ALL_PERMISSIONS,
 		ownerUnlocked: ownerKey !== null,
 		handler,

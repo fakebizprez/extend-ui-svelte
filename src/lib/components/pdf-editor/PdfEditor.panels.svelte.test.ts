@@ -16,7 +16,11 @@ const mockState = vi.hoisted(() => ({
 	/** The document's password, like PDF.js's PasswordException for a wrong one. */
 	password: null as string | null,
 	/** PDF.js reports an Encrypt dictionary (a file with an empty open password opens without one). */
-	encrypted: false
+	encrypted: false,
+	/** Every source load() was given. */
+	loads: [] as unknown[],
+	/** What getData() returns, as PDF.js would for the loaded file. */
+	data: null as Uint8Array | null
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -24,7 +28,8 @@ vi.mock('../../engines/pdf/index.js', () => ({
 		const engine = {
 			pageCount: 0,
 			currentPage: 0,
-			load: async (_src: unknown, options?: { password?: string }) => {
+			load: async (src: unknown, options?: { password?: string }) => {
+				mockState.loads.push(src);
 				if (mockState.password !== null && options?.password !== mockState.password) {
 					throw Object.assign(new Error('No password given'), { name: 'PasswordException' });
 				}
@@ -40,7 +45,11 @@ vi.mock('../../engines/pdf/index.js', () => ({
 			getOutline: async () => mockState.outline,
 			getAttachments: async () => mockState.attachments,
 			getAttachmentContent: async () => mockState.content,
-			isEncrypted: async () => mockState.encrypted || mockState.password !== null
+			isEncrypted: async () => mockState.encrypted || mockState.password !== null,
+			getData: async () => {
+				if (!mockState.data) throw new Error('getData: no bytes in this test.');
+				return mockState.data;
+			}
 		};
 		return engine;
 	}
@@ -65,12 +74,15 @@ beforeEach(() => {
 	mockState.attachments = [];
 	mockState.password = null;
 	mockState.encrypted = false;
+	mockState.loads = [];
+	mockState.data = null;
 	scrollTo = vi.fn();
 	Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollTo, configurable: true, writable: true });
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 	delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
 });
 
@@ -382,7 +394,7 @@ describe('Security dialog', () => {
 		// The download keeps the file's own passwords and permissions.
 		const saved = await savedBytes(onSave);
 		const reopened = await unlockPdf(saved, 'extend');
-		expect(reopened.security?.revision).toBe(6);
+		expect(reopened.security?.handler.revision).toBe(6);
 		expect(reopened.security?.ownerUnlocked).toBe(false);
 		const doc = await PDFDocument.load(reopened.bytes, { updateMetadata: false });
 		expect(doc.getPage(0).getRotation().angle).toBe(270);
@@ -409,7 +421,7 @@ describe('Security dialog', () => {
 
 		// Still protected: it opens without a password, with the same limits, and has the edit.
 		const kept = await unlockPdf(await savedBytes(onSave), '');
-		expect(kept.security).toMatchObject({ revision: 6, ownerUnlocked: false });
+		expect(kept.security).toMatchObject({ handler: { revision: 6 }, ownerUnlocked: false });
 		expect((await PDFDocument.load(kept.bytes, { updateMetadata: false })).getPage(0).getRotation().angle).toBe(270);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
@@ -441,6 +453,39 @@ describe('Security dialog', () => {
 		const doc = await PDFDocument.load(await savedBytes(onSave), { updateMetadata: false });
 		expect(doc.context.trailerInfo.Encrypt).toBeUndefined();
 		expect(doc.getPageCount()).toBe(3);
+	});
+
+	it('fetches an encrypted URL once and opens its bytes on every password retry', async () => {
+		const fetchMock = vi.fn(async () => new Response(fixture('encrypted-aes256.pdf') as BlobPart));
+		vi.stubGlobal('fetch', fetchMock);
+		mockState.password = 'extend';
+		render(PdfEditor, { src: 'https://example.com/locked.pdf', defaultZoom: 1 });
+		const submit = async (password: string) => {
+			await fireEvent.input(await screen.findByPlaceholderText('Document password'), { target: { value: password } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Open document' }));
+		};
+		await submit('wrong');
+		await screen.findByText('The password was incorrect. Try again.');
+		await submit('extend');
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		// PDF.js downloads the URL once to ask for the password; retries open the bytes fetched once.
+		expect(mockState.loads[0]).toBe('https://example.com/locked.pdf');
+		expect(mockState.loads.slice(1).every((src) => src instanceof Uint8Array)).toBe(true);
+		expect(mockState.loads).toHaveLength(3);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("takes an owner-only encrypted URL's bytes from PDF.js instead of fetching it again", async () => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+		mockState.encrypted = true;
+		mockState.data = fixture('encrypted-owner-only.pdf');
+		await ready({ src: 'https://example.com/owner-only.pdf' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+		expect(within(screen.getByRole('dialog', { name: 'Security' })).getByTestId('pdf-editor-security-owner')).toHaveTextContent(
+			'Owner locked'
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it('has no Security button when features.security is false', async () => {

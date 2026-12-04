@@ -70,10 +70,23 @@
 	const sameRect = (a: PdfEditorRect, b: PdfEditorRect) =>
 		a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 
+	/** The first item per key, like Array.find, so lookups stay O(1) per widget. */
+	function firstByKey<T>(items: readonly T[], key: (item: T) => string | undefined): Map<string, T> {
+		const map = new Map<string, T>();
+		for (const item of items) {
+			const name = key(item);
+			if (name !== undefined && !map.has(name)) map.set(name, item);
+		}
+		return map;
+	}
+
+	const sourceByName = $derived(firstByKey(sourceFields, (item) => item.name));
+	const fieldBySourceName = $derived(firstByKey(fields, (item) => item.sourceName));
+
 	/** Whether the rendered page already draws this widget where it is. */
 	function inSource(field: PdfEditorDesignField, index: number): boolean {
 		if (fields === sourceFields) return true;
-		const source = field.sourceName === undefined ? undefined : sourceFields.find((item) => item.name === field.sourceName);
+		const source = field.sourceName === undefined ? undefined : sourceByName.get(field.sourceName);
 		const original = source?.widgets[index];
 		return !!original && sameRect(original.rect, field.widgets[index]!.rect);
 	}
@@ -99,7 +112,7 @@
 		if (fields === sourceFields) return [];
 		const list: PdfEditorRect[] = [];
 		for (const source of sourceFields) {
-			const current = fields.find((field) => field.sourceName === source.name);
+			const current = fieldBySourceName.get(source.name);
 			source.widgets.forEach((widget, index) => {
 				if (widget.pageNumber !== pageNumber) return;
 				const now = current?.widgets[index];

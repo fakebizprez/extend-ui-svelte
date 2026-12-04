@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRawStream, PDFString, decodePDFRawStream } from 'pdf-lib';
-import { applyAttachmentEdits, listAttachments } from './attachments.js';
+import { applyAttachmentEdits, formatBytes, listAttachments } from './attachments.js';
 
 // outline.pdf embeds notes.txt ("Reviewed by legal.\n"); see tests/fixtures/generate-pdf-outline.mjs.
 const outlinePdf = () => new Uint8Array(readFileSync(join(process.cwd(), 'tests', 'fixtures', 'outline.pdf')));
@@ -37,6 +37,14 @@ describe('listAttachments', () => {
 			source[1],
 			{ id: 'added-1', name: 'c.csv', description: '', mimeType: 'text/csv', size: 3 }
 		]);
+	});
+});
+
+describe('formatBytes', () => {
+	it('formats sizes in B, KB and MB like upstream', () => {
+		expect(formatBytes(512)).toBe('512 B');
+		expect(formatBytes(1536)).toBe('1.5 KB');
+		expect(formatBytes(3 * 1024 * 1024)).toBe('3.0 MB');
 	});
 });
 

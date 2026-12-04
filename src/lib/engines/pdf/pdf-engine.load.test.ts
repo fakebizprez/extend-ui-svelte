@@ -20,6 +20,7 @@ vi.mock('pdfjs-dist', () => ({
 		const numPages = url === 'a.pdf' ? 3 : 5;
 		const doc = {
 			numPages,
+			getData: async () => new TextEncoder().encode(url),
 			getPage: async (page: number) => ({
 				rotate: 0,
 				getViewport: ({ scale }: { scale: number }) => ({ width: 612 * scale, height: 792 * scale }),
@@ -132,5 +133,18 @@ describe('pdf engine password', () => {
 		expect(loadingTasks[0]!.params).toEqual({ url: 'a.pdf', password: 'secret' });
 		loadingTasks[0]!.resolve();
 		await expect(load).resolves.toBe(3);
+	});
+});
+
+describe('pdf engine getData', () => {
+	it("returns the loaded document's bytes from PDF.js, and fails with nothing loaded", async () => {
+		loadingTasks.length = 0;
+		const engine = createPdfEngine();
+		expect(() => engine.getData!()).toThrow('no document loaded');
+		const load = engine.load('a.pdf');
+		await vi.waitFor(() => expect(loadingTasks).toHaveLength(1));
+		loadingTasks[0]!.resolve();
+		await load;
+		expect(new TextDecoder().decode(await engine.getData!())).toBe('a.pdf');
 	});
 });
