@@ -949,8 +949,8 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
  * blanked out, so only operators and operands remain. An inline image's data
  * runs from ID to the first EI between whitespace, as PDF.js reads it.
  */
-function withoutCommentsAndStrings(stream: string): string {
-	const content = stream.replace(/(^|\s)BI\s[\s\S]*?\sID\s[\s\S]*?\sEI(?=\s|$)/g, '$1 ');
+function withoutCommentsAndStrings(content: string): string {
+	const imageEnd = /\sID\s[\s\S]*?\sEI(?=\s|$)/g;
 	let out = '';
 	let depth = 0;
 	for (let index = 0; index < content.length; index += 1) {
@@ -961,7 +961,18 @@ function withoutCommentsAndStrings(stream: string): string {
 			else if (char === ')') depth -= 1;
 			if (depth === 0) out += ' ';
 		} else if (char === '(') depth = 1;
-		else if (char === '%') {
+		else if (
+			char === 'B' &&
+			content[index + 1] === 'I' &&
+			/^[\s/<[]?$/.test(content[index + 2] ?? '') &&
+			/^[\s)\]>]?$/.test(content[index - 1] ?? '')
+		) {
+			imageEnd.lastIndex = index + 2;
+			const end = imageEnd.exec(content);
+			if (!end) throw new Error('Cannot redact: an inline image on a kept page has no end.');
+			index = end.index + end[0].length - 1;
+			out += ' ';
+		} else if (char === '%') {
 			while (index < content.length && content[index] !== '\n' && content[index] !== '\r') index += 1;
 			out += ' ';
 		} else out += char;

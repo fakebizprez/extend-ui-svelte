@@ -522,7 +522,7 @@ describe('exportEditorPdf: redactions', () => {
 			const content =
 				name === 'Im1'
 					? '/Im1 Do'
-					: '% /Im1 Do\n(/Im1 Do) Tj BI /W 1 /H 1 /CS /G /BPC 8 ID ( EI q 100 0 0 100 0 0 cm /Im2 % note\n Do Q';
+					: '% /Im1 Do BI\n(/Im1 Do, see BI report) Tj BI/W 1 /H 1 /CS /G /BPC 8 ID ( EI q 100 0 0 100 0 0 cm /Im2 % note\n Do Q BI /W 1 ID x EI';
 			page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
 		}
 		const doc = applyRedactions(
