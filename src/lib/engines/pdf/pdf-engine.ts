@@ -11,6 +11,15 @@ import type {
 	PDFPageProxy,
 	RenderParameters
 } from 'pdfjs-dist/types/src/display/api.js';
+import {
+	readAttachmentContent,
+	readAttachments,
+	resolveOutline,
+	type PdfAttachment,
+	type PdfDocumentInfoSource,
+	type PdfOutlineItem,
+	type PdfRawOutlineItem
+} from './document-info.js';
 
 export type PdfSource = string | URL | ArrayBuffer | Uint8Array;
 
@@ -95,6 +104,17 @@ export interface PdfEngine {
 	onPageChange(handler: PdfPageChangeHandler): () => void;
 	/** Release the loaded document and reset to the unloaded state. */
 	destroy(): Promise<void>;
+	/** The bookmark outline, destinations resolved to pages. Optional so light fakes can skip it. */
+	getOutline?(): Promise<PdfOutlineItem[]>;
+	/** Embedded files (the EmbeddedFiles name tree). */
+	getAttachments?(): Promise<PdfAttachment[]>;
+	/** One embedded file's bytes, by the id getAttachments() gave. */
+	getAttachmentContent?(id: string): Promise<Uint8Array>;
+}
+
+/** PDF.js's document proxy in the shape document-info.ts reads. */
+function infoSource(doc: PDFDocumentProxy): PdfDocumentInfoSource {
+	return doc as unknown as PdfDocumentInfoSource;
 }
 
 type PdfjsModule = typeof import('pdfjs-dist');
@@ -402,7 +422,24 @@ export function createPdfEngine(): PdfEngine {
 			loadGeneration += 1;
 			await releaseDocument();
 			currentPage = 0;
-		}
+		},
 
+		async getOutline(): Promise<PdfOutlineItem[]> {
+			const current = loadedDocument('getOutline');
+			return resolveOutline(infoSource(current), (await current.getOutline()) as PdfRawOutlineItem[] | null);
+		},
+
+		getAttachments(): Promise<PdfAttachment[]> {
+			return readAttachments(infoSource(loadedDocument('getAttachments')));
+		},
+
+		getAttachmentContent(id: string): Promise<Uint8Array> {
+			return readAttachmentContent(infoSource(loadedDocument('getAttachmentContent')), id);
+		}
 	};
+
+	function loadedDocument(caller: string): PDFDocumentProxy {
+		if (!doc) throw new Error(`PdfEngine.${caller}: no document loaded.`);
+		return doc;
+	}
 }

@@ -193,3 +193,111 @@ test.describe('annotation tools', () => {
 		await expect(image).toHaveAttribute('height', '20');
 	});
 });
+
+test.describe('stamps', () => {
+	test('loads the fixture manifest, places a stamp and makes a text stamp', async ({ page }) => {
+		// Upstream's default library is on a CDN; keep the test offline.
+		await page.route('https://cdn.jsdelivr.net/**', (route) => route.abort());
+		const editor = await openEditor(page);
+		await editor.getByRole('group', { name: 'Editor mode' }).getByRole('button', { name: 'Annotate' }).click();
+		await editor.getByRole('button', { name: 'Rubber stamps' }).click();
+		const panel = editor.getByRole('region', { name: 'Stamps' });
+		const paid = panel.getByRole('button', { name: 'Paid' });
+		await expect(paid.locator('img')).toHaveAttribute('src', /^data:image\/png;base64,/, { timeout: 30000 });
+		await paid.click();
+		await editor.getByTestId('pdf-editor-draw-surface').click({ position: { x: 200, y: 200 } });
+		const image = editor.locator('[data-testid="pdf-editor-annotation"] image');
+		await expect(image).toHaveCount(1);
+		await expect(image).toHaveAttribute('href', /^data:image\/png;base64,/);
+
+		await panel.getByRole('textbox', { name: 'Stamp text' }).fill('Reviewed');
+		await panel.getByRole('button', { name: 'Add text stamp' }).click();
+		await expect(panel.getByRole('button', { name: 'Reviewed' }).locator('img')).toHaveAttribute(
+			'src',
+			/^data:image\/png/,
+			{ timeout: 30000 }
+		);
+	});
+});
+
+async function openOutlineFixture(page: Page): Promise<Locator> {
+	const editor = await openEditor(page);
+	await editor.getByLabel('Upload PDF').setInputFiles({
+		name: 'outline.pdf',
+		mimeType: 'application/pdf',
+		buffer: await readFile('tests/fixtures/outline.pdf')
+	});
+	await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 1 of 3', { timeout: 30000 });
+	return editor;
+}
+
+test.describe('outline', () => {
+	test('reads the bookmarks with PDF.js and goes to a nested destination', async ({ page }) => {
+		const editor = await openOutlineFixture(page);
+		await editor.getByRole('button', { name: 'Outline' }).click();
+		const panel = editor.getByRole('region', { name: 'Outline' });
+		await expect(panel.getByRole('button', { name: 'Introduction' })).toBeVisible();
+		await panel.getByRole('button', { name: 'Section 1.1' }).click();
+		await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText('Page 3 of 3');
+		await expect.poll(() => editor.getByTestId('pdf-editor-preview').evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+	});
+});
+
+test.describe('attachments', () => {
+	test('lists the embedded file and downloads its bytes', async ({ page }) => {
+		const editor = await openOutlineFixture(page);
+		await editor.getByRole('button', { name: 'Attachments' }).click();
+		const panel = editor.getByRole('region', { name: 'Attachments' });
+		await expect(panel.getByText('notes.txt')).toBeVisible();
+		await expect(panel.getByText('Reviewer notes')).toBeVisible();
+		const download = page.waitForEvent('download');
+		await panel.getByRole('button', { name: 'Download notes.txt' }).click();
+		const file = await download;
+		expect(file.suggestedFilename()).toBe('notes.txt');
+		expect(await readFile(await file.path(), 'utf8')).toBe('Reviewed by legal.\n');
+	});
+});
+
+test.describe('full screen', () => {
+	test('puts the editor root in full screen with a taller body, and exits', async ({ page }) => {
+		const editor = await openEditor(page);
+		const body = editor.locator('.pdf-editor-body');
+		const before = (await body.boundingBox())!.height;
+		await editor.getByRole('button', { name: 'Full screen' }).click();
+		await expect(editor.getByRole('button', { name: 'Exit full screen' })).toBeVisible();
+		expect(await editor.evaluate((node) => document.fullscreenElement === node)).toBe(true);
+		await expect.poll(async () => (await body.boundingBox())!.height).toBeGreaterThan(before);
+		await editor.getByRole('button', { name: 'Exit full screen' }).click();
+		await expect(editor.getByRole('button', { name: 'Full screen' })).toBeVisible();
+		await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
+		await expect.poll(async () => (await body.boundingBox())!.height).toBe(before);
+	});
+});
+
+test.describe('security', () => {
+	test('downloads an AES-256 protected copy that PDF.js opens only with the password', async ({ page }) => {
+		const editor = await openEditor(page);
+		await editor.getByRole('button', { name: 'Security' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Security' });
+		await dialog.getByRole('checkbox', { name: 'Require a password to open the document' }).check();
+		await dialog.getByLabel('Password', { exact: true }).fill('open-sesame');
+		await dialog.getByLabel('Confirm password').fill('open-sesame');
+		await dialog.getByRole('button', { name: 'Apply protection' }).click();
+		await expect(dialog).toBeHidden();
+
+		const download = page.waitForEvent('download');
+		await editor.getByRole('button', { name: 'Download' }).click();
+		const bytes = await readFile(await (await download).path());
+		expect(bytes.toString('latin1')).toContain('/AESV3');
+
+		await editor.getByLabel('Upload PDF').setInputFiles({ name: 'locked.pdf', mimeType: 'application/pdf', buffer: bytes });
+		await expect(editor.getByText('Password required')).toBeVisible({ timeout: 30000 });
+		await editor.getByPlaceholder('Document password').fill('wrong');
+		await editor.getByPlaceholder('Document password').press('Enter');
+		await expect(editor.getByText('The password was incorrect. Try again.')).toBeVisible({ timeout: 30000 });
+		await editor.getByPlaceholder('Document password').fill('open-sesame');
+		await editor.getByRole('button', { name: 'Open document' }).click();
+		await expect(editor.getByTestId('pdf-editor-page-indicator')).toContainText(/Page 1 of \d/, { timeout: 30000 });
+		await expect(editor.locator('.pdf-text-layer span').filter({ hasText: /\w{4,}/ }).first()).toBeVisible({ timeout: 30000 });
+	});
+});

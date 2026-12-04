@@ -21,23 +21,23 @@ export interface PdfEditorFeatureFlags {
 	forms?: boolean;
 	/** Draw, type, or upload signatures and initials, then place them. */
 	sign?: boolean;
-	/** Rubber stamp libraries (not ported; accepted for API parity). */
+	/** The Stamps panel: rubber stamp libraries from manifests, imports and custom stamps. */
 	stamps?: boolean;
 	/** Rotate, reorder and delete pages. */
 	pages?: boolean;
-	/** Password protection (not ported; accepted for API parity). */
+	/** The Security dialog: an open password and reader permissions, written on download. */
 	security?: boolean;
 	/** The Print button, ⌘/Ctrl P and the Print dialog. */
 	print?: boolean;
 	/** Capture area as image (toolbar button and onCapture). */
 	capture?: boolean;
-	/** Bookmark outline (not ported; accepted for API parity). */
+	/** The Outline panel: the bookmark outline; clicking an entry goes to its destination. */
 	outline?: boolean;
-	/** Embedded attachments (not ported; accepted for API parity). */
+	/** The Attachments panel: list the embedded files and download them. */
 	attachments?: boolean;
 	/** The Comments panel listing every annotation. */
 	comments?: boolean;
-	/** Full screen (not ported; accepted for API parity). */
+	/** The Full screen toggle (Fullscreen API on the editor root). */
 	fullscreen?: boolean;
 }
 

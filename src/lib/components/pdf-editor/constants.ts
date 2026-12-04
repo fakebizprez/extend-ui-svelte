@@ -60,7 +60,7 @@ export function resolveMode(mode: PdfEditorMode | undefined, features: PdfEditor
 	return mode && availableModes(features).includes(mode) ? mode : 'view';
 }
 
-export type PdfEditorPanel = 'properties' | 'comments' | 'signatures' | 'forms' | 'redactions';
+export type PdfEditorPanel = 'properties' | 'comments' | 'stamps' | 'signatures' | 'forms' | 'redactions';
 
 /** The side panel each mode opens with, like upstream. */
 export const DEFAULT_PANEL: Record<PdfEditorMode, PdfEditorPanel | null> = {
@@ -132,6 +132,7 @@ export type PdfEditorTool =
 	| PdfEditorFormTool
 	| 'date'
 	| 'signature'
+	| 'rubberStamp'
 	| 'redact'
 	| 'redactText'
 	| 'redactArea'
@@ -157,7 +158,7 @@ export function toolGesture(tool: PdfEditorTool): PdfEditorGesture {
 	if (tool === 'redactText') return 'text-select';
 	if (tool === 'redact') return 'text-or-box';
 	if (tool === 'redactArea' || tool === 'capture' || formToolSpec(tool)) return 'box';
-	if (tool === 'date' || tool === 'signature') return 'point';
+	if (tool === 'date' || tool === 'signature' || tool === 'rubberStamp') return 'point';
 	const kind = toolSpec(tool)?.kind;
 	if (kind === 'markup' || kind === 'caret') return 'text-select';
 	if (kind === 'vertices') return 'vertices';

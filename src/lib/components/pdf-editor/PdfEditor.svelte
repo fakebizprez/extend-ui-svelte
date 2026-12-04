@@ -109,9 +109,29 @@
 	  element (by default the data-slot="scroll-area-viewport" child), which
 	  getViewportElement() then returns. Upstream applies it to every panel's
 	  scroll area too; here the side panels scroll on their own.
-	- Not accepted: `stampManifests`. It configures upstream's Stamps panel
-	  (EmbedPDF rubber-stamp libraries), which is not ported; the Image tool
-	  places image stamps instead.
+	- Stamps panel: libraries load when the panel first opens, from upstream's
+	  default manifest URL (EmbedPDF default-stamps on jsDelivr, locale "en")
+	  plus each `stampManifests` URL; one that fails is skipped with a console
+	  warning. Stamps are rendered with PDF.js and placed as image stamps. The
+	  custom library also takes stamps made from an image or from text, and
+	  lives only as long as the editor (upstream's is in memory too).
+	- Outline: upstream's left-panel tab is a toolbar toggle here; the outline
+	  replaces the page list while it is open. Entries are read with PDF.js
+	  getOutline(); a click selects the page (scrollToPage) and scrolls the
+	  preview to the destination's top on unrotated pages.
+	- Attachments: a toolbar toggle like Outline. Files are read with PDF.js
+	  getAttachments() and download under their own names. Upstream's Attach
+	  file and Remove are not ported: saving goes through pdf-lib, which the
+	  panel does not write embedded files through.
+	- Full screen: a toolbar button (upstream's is in the overflow menu) that
+	  calls requestFullscreen() on the editor root. In full screen the body
+	  fills the screen below the toolbar instead of using `height`.
+	- Security: a toolbar button opens upstream's dialog (open password,
+	  owner password and permissions). pdf-lib cannot encrypt, so security.ts
+	  writes PDF's AES-256 standard security handler (V 5 R 6) with WebCrypto;
+	  it applies to Download and onSave, not to print or extracted pages.
+	  Owner unlock and removing a file's own protection are not available,
+	  because encrypted documents cannot be saved yet.
 -->
 <script lang="ts" module>
 	// Shared by every editor instance so each loaded document gets a unique id.
@@ -119,7 +139,7 @@
 </script>
 
 <script lang="ts">
-	import { onMount, tick, type Snippet } from 'svelte';
+	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import { VirtualList } from '../../virtual-list/index.js';
 	import type { PdfEngine, PdfPageSize } from '../../engines/pdf/index.js';
 	import PdfPage from '../pdf-viewer/PdfPage.svelte';
@@ -134,6 +154,25 @@
 	import PdfEditorFormsPanel from './PdfEditorFormsPanel.svelte';
 	import PdfEditorSignatureDialog from './PdfEditorSignatureDialog.svelte';
 	import PdfEditorSignaturePanel from './PdfEditorSignaturePanel.svelte';
+	import PdfEditorStampsPanel from './PdfEditorStampsPanel.svelte';
+	import PdfEditorOutlinePanel from './PdfEditorOutlinePanel.svelte';
+	import PdfEditorAttachmentsPanel from './PdfEditorAttachmentsPanel.svelte';
+	import PdfEditorSecurityDialog from './PdfEditorSecurityDialog.svelte';
+	import { protectPdf, type PdfEditorProtection } from './security.js';
+	import type { PdfAttachment, PdfOutlineItem } from '../../engines/pdf/index.js';
+	import {
+		CUSTOM_STAMP_LIBRARY_ID,
+		addImageStamp,
+		addPdfStamp,
+		addTextStamp,
+		createCustomLibrary,
+		libraryFromPdf,
+		loadStampManifest,
+		removeStamp,
+		stampManifestUrls,
+		type PdfEditorStampDefinition,
+		type PdfEditorStampLibrary
+	} from './stamps.js';
 	import PdfEditorRedactionPanel from './PdfEditorRedactionPanel.svelte';
 	import PdfEditorDialog from './PdfEditorDialog.svelte';
 	import { createPageRasterizer } from './rasterize.js';
@@ -337,6 +376,8 @@
 		onRedactionsApplied?: (redactions: PdfEditorRedaction[]) => void;
 		/** Keep saved signatures in localStorage; a string is a custom storage key. Defaults to true. */
 		persistSignatures?: boolean | string;
+		/** Extra rubber-stamp manifest URLs (upstream's EmbedPDF manifest format), after the default library. */
+		stampManifests?: string[];
 		/** Stylesheet for the typed-signature fonts; null loads no web fonts. */
 		signatureFontsStylesheetUrl?: string | null;
 		/** Receives the editor's notices instead of the built-in notice bar, like upstream. */
@@ -409,6 +450,7 @@
 		onFormValuesChange,
 		onRedactionsApplied,
 		persistSignatures = true,
+		stampManifests = [],
 		signatureFontsStylesheetUrl = DEFAULT_SIGNATURE_FONTS_URL,
 		onToast,
 		toolbarActions,
@@ -498,6 +540,9 @@
 	let capturing = $state(false);
 	let captured = $state.raw<{ pageNumber: number; blob: Blob } | null>(null);
 	let printDialogOpen = $state(false);
+	let securityDialogOpen = $state(false);
+	// Upstream's Security dialog settings, written into the next download.
+	let protection = $state.raw<PdfEditorProtection | null>(null);
 	/** Id of the loaded document, for selection payloads. */
 	let documentId = $state('');
 	// Upstream's text selection menu: the selected text on the previewed page and where the menu sits.
@@ -576,7 +621,11 @@
 		if (!canEdit || !panel) return null;
 		const allowed: Record<PdfEditorMode, PdfEditorPanel[]> = {
 			view: [],
-			annotate: resolvedFeatures.comments ? ['properties', 'comments'] : ['properties'],
+			annotate: [
+				'properties',
+				...(resolvedFeatures.comments ? (['comments'] as const) : []),
+				...(resolvedFeatures.stamps ? (['stamps'] as const) : [])
+			],
 			sign: ['signatures'],
 			forms: ['forms'],
 			redact: ['redactions']
@@ -857,6 +906,308 @@
 		tool = 'select';
 	}
 
+	// Rubber stamps (upstream's Stamps panel): libraries, their thumbnails, and the stamp being placed.
+	let stampLibraries = $state.raw<PdfEditorStampLibrary[]>([createCustomLibrary()]);
+	let stampThumbnails = $state.raw<Record<string, string>>({});
+	let stampsLoading = $state(false);
+	let stampsRequested = false;
+	let stampsBusy = $state(false);
+	let rubberStamp = $state.raw<{ libraryId: string; stampId: string } | null>(null);
+	const activeRubberStamp = $derived(tool === 'rubberStamp' ? rubberStamp : null);
+	const STAMP_THUMBNAIL_WIDTH = 120;
+	// One PDF.js engine renders every library; calls run one at a time because it holds one document.
+	let stampRasterizer: ReturnType<typeof createPageRasterizer> | null = null;
+	let stampQueue: Promise<unknown> = Promise.resolve();
+
+	function renderStampPage(library: PdfEditorStampLibrary, pageIndex: number, scale: number): Promise<string> {
+		stampRasterizer ??= createPageRasterizer({
+			createEngine: async () => (await import('../../engines/pdf/index.js')).createPdfEngine()
+		});
+		const rasterizer = stampRasterizer;
+		const run = stampQueue.then(() => rasterizer.rasterize(library.pdf, pageIndex + 1, { rotation: 0, scale }));
+		stampQueue = run.catch(() => {});
+		return run.then((png) => `data:image/png;base64,${bytesToBase64(png)}`);
+	}
+
+	function bytesToBase64(bytes: Uint8Array): string {
+		let binary = '';
+		for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+		return btoa(binary);
+	}
+
+	$effect(() => () => void stampRasterizer?.dispose());
+
+	// Load the manifests the first time the panel opens, like upstream's plugin start-up.
+	$effect(() => {
+		if (sidePanel !== 'stamps' || stampsRequested) return;
+		stampsRequested = true;
+		stampsLoading = true;
+		void Promise.allSettled(stampManifestUrls(stampManifests).map((url) => loadStampManifest(url))).then((results) => {
+			const loadedLibraries: PdfEditorStampLibrary[] = [];
+			for (const result of results) {
+				if (result.status === 'fulfilled') loadedLibraries.push(result.value);
+				else console.warn(result.reason);
+			}
+			stampLibraries = [...stampLibraries, ...loadedLibraries];
+			stampsLoading = false;
+		});
+	});
+
+	// Render a thumbnail for each stamp that has none yet.
+	$effect(() => {
+		if (sidePanel !== 'stamps') return;
+		for (const library of stampLibraries) {
+			for (const stamp of library.stamps) {
+				const key = `${library.id}/${stamp.id}`;
+				if (key in untrack(() => stampThumbnails)) continue;
+				const width = library.sizes[stamp.pageIndex]?.width || STAMP_THUMBNAIL_WIDTH;
+				stampThumbnails = { ...stampThumbnails, [key]: '' };
+				renderStampPage(library, stamp.pageIndex, STAMP_THUMBNAIL_WIDTH / width).then(
+					(url) => (stampThumbnails = { ...stampThumbnails, [key]: url }),
+					(error) => console.warn(error)
+				);
+			}
+		}
+	});
+
+	/** Upstream's stamp click: the next click on the page places it; clicking it again cancels. */
+	function toggleRubberStamp(libraryId: string, stamp: PdfEditorStampDefinition): void {
+		if (activeRubberStamp?.libraryId === libraryId && activeRubberStamp.stampId === stamp.id) {
+			rubberStamp = null;
+			tool = 'select';
+			return;
+		}
+		rubberStamp = { libraryId, stampId: stamp.id };
+		tool = 'rubberStamp';
+		selectedIds = [];
+	}
+
+	/** Place the chosen stamp centred on a page point, at its size in points (at most 200). */
+	async function placeRubberStamp(
+		point: { x: number; y: number },
+		pageNumber: number,
+		pageSize: { width: number; height: number }
+	): Promise<void> {
+		const current = activeRubberStamp;
+		rubberStamp = null;
+		tool = 'select';
+		const library = current && stampLibraries.find((item) => item.id === current.libraryId);
+		const stamp = library?.stamps.find((item) => item.id === current?.stampId);
+		if (!library || !stamp) return;
+		const natural = library.sizes[stamp.pageIndex] ?? { width: 160, height: 60 };
+		const fit = Math.min(1, STAMP_MAX / natural.width, STAMP_MAX / natural.height);
+		const width = natural.width * fit;
+		const height = natural.height * fit;
+		let image: string;
+		try {
+			image = await renderStampPage(library, stamp.pageIndex, CAPTURE_SCALE * fit);
+		} catch {
+			notify('The stamp could not be placed.', 'error');
+			return;
+		}
+		const annotation = createAnnotation({
+			tool: 'stamp',
+			pageNumber,
+			rect: clampToPage({ x: point.x - width / 2, y: point.y - height / 2, width, height }, pageSize),
+			color: '#000000',
+			author: annotationAuthor,
+			contents: stamp.subject,
+			imageDataUrl: image
+		});
+		commit(addAnnotation(doc, annotation));
+		selectedIds = [annotation.id];
+	}
+
+	/** Run a library change, replacing the library; resolves to its id for the panel to show. */
+	async function changeStampLibrary(
+		work: () => Promise<PdfEditorStampLibrary>,
+		success: string | ((library: PdfEditorStampLibrary) => string),
+		failure: string
+	): Promise<string | null> {
+		stampsBusy = true;
+		try {
+			const next = await work();
+			const exists = stampLibraries.some((item) => item.id === next.id);
+			stampLibraries = exists
+				? stampLibraries.map((item) => (item.id === next.id ? next : item))
+				: [...stampLibraries, next];
+			notify(typeof success === 'string' ? success : success(next), 'success');
+			return next.id;
+		} catch {
+			notify(failure, 'error');
+			return null;
+		} finally {
+			stampsBusy = false;
+		}
+	}
+
+	const customStampLibrary = () =>
+		stampLibraries.find((item) => item.id === CUSTOM_STAMP_LIBRARY_ID) ?? createCustomLibrary();
+	const SAVED_STAMP = 'Stamp saved to your custom library.';
+
+	function importStampLibrary(file: File): Promise<string | null> {
+		const name = file.name.replace(/\.pdf$/i, '') || 'Imported stamps';
+		return changeStampLibrary(
+			async () => libraryFromPdf(name, new Uint8Array(await file.arrayBuffer())),
+			(library) => `Imported ${library.stamps.length} stamp${library.stamps.length === 1 ? '' : 's'}.`,
+			'The file could not be read as a PDF.'
+		);
+	}
+
+	function exportStampLibraries(ids: string[]): void {
+		try {
+			for (const library of stampLibraries.filter((item) => ids.includes(item.id))) {
+				saveBlob(new Blob([library.pdf as BlobPart], { type: 'application/pdf' }), `${library.name}.pdf`);
+			}
+		} catch {
+			notify('The library could not be exported.', 'error');
+		}
+	}
+
+	async function removeRubberStamp(libraryId: string, stampId: string): Promise<void> {
+		const library = stampLibraries.find((item) => item.id === libraryId);
+		if (!library || library.readonly) return;
+		if (rubberStamp?.libraryId === libraryId && rubberStamp.stampId === stampId) {
+			rubberStamp = null;
+			if (tool === 'rubberStamp') tool = 'select';
+		}
+		const next = await removeStamp(library, stampId);
+		stampLibraries = stampLibraries.map((item) => (item.id === libraryId ? next : item));
+	}
+
+	function createImageStamp(file: File): Promise<string | null> {
+		if (!/^image\/(png|jpe?g)$/i.test(file.type)) {
+			notify('Choose a PNG or JPEG image.', 'error');
+			return Promise.resolve(null);
+		}
+		return changeStampLibrary(
+			async () => addImageStamp(customStampLibrary(), new Uint8Array(await file.arrayBuffer()), file.type),
+			SAVED_STAMP,
+			'The image could not be read.'
+		);
+	}
+
+	function createTextStamp(text: string): Promise<string | null> {
+		return changeStampLibrary(() => addTextStamp(customStampLibrary(), text, '#b91c1c'), SAVED_STAMP, 'The stamp could not be saved.');
+	}
+
+	/** Upstream's Save selection as stamp: the selected annotation alone, cropped to its box. */
+	function createSelectionStamp(): Promise<string | null> {
+		const annotation = visible.find((item) => item.id === selection[0]);
+		if (!annotation) return Promise.resolve(null);
+		const size = baseSizes[annotation.pageNumber - 1] ?? { width: pageWidth, height: pageHeight };
+		return changeStampLibrary(
+			async () => {
+				const { PDFDocument } = await import('pdf-lib');
+				const blank = await PDFDocument.create();
+				blank.addPage([size.width, size.height]);
+				const only = {
+					...createDocumentState(1),
+					annotations: [{ ...annotation, pageNumber: 1, inReplyTo: undefined }]
+				};
+				const bytes = await exportEditorPdf(await blank.save(), only);
+				return addPdfStamp(customStampLibrary(), bytes, annotation.rect);
+			},
+			SAVED_STAMP,
+			'The stamp could not be saved.'
+		);
+	}
+
+	// Upstream's left panel tabs: the page list, the bookmark outline, or the attachments.
+	let leftPanel = $state<'pages' | 'outline' | 'attachments'>('pages');
+	let outline = $state.raw<PdfOutlineItem[] | null>(null);
+
+	function toggleLeftPanel(next: 'outline' | 'attachments'): void {
+		leftPanel = leftPanel === next ? 'pages' : next;
+	}
+
+	let attachments = $state.raw<PdfAttachment[] | null>(null);
+
+	// Read the outline or attachments each time their panel opens on a loaded document, like upstream's panel mount.
+	$effect(() => {
+		const current = engine;
+		const shown = leftPanel;
+		void loaded;
+		if (shown === 'pages' || !current || status !== 'ready') return;
+		let cancelled = false;
+		if (shown === 'outline') {
+			outline = null;
+			(current.getOutline?.() ?? Promise.resolve([])).then(
+				(items) => !cancelled && (outline = items),
+				() => !cancelled && (outline = [])
+			);
+		} else {
+			attachments = null;
+			(current.getAttachments?.() ?? Promise.resolve([])).then(
+				(items) => !cancelled && (attachments = items),
+				() => !cancelled && (attachments = [])
+			);
+		}
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	/** Upstream's attachment download: the embedded file's bytes under its own name. */
+	async function downloadAttachment(item: PdfAttachment): Promise<void> {
+		try {
+			const bytes = await engine!.getAttachmentContent!(item.id);
+			saveBlob(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), item.name);
+		} catch {
+			notify('The attachment could not be downloaded.', 'error');
+		}
+	}
+
+	// Upstream's full screen toggle, with the Fullscreen API on the editor root.
+	let editorRoot: HTMLDivElement | null = $state(null);
+	let isFullscreen = $state(false);
+	let fullscreenHeight = $state<number | null>(null);
+	// In full screen the body fills the screen below the toolbar instead of the `height` prop.
+	const bodyHeight = $derived(fullscreenHeight ?? height);
+
+	function measureFullscreen(): void {
+		const body = editorRoot?.querySelector<HTMLElement>('.pdf-editor-body');
+		fullscreenHeight = isFullscreen && body ? Math.max(200, window.innerHeight - body.getBoundingClientRect().top) : null;
+	}
+
+	$effect(() => {
+		const sync = () => {
+			isFullscreen = Boolean(editorRoot) && document.fullscreenElement === editorRoot;
+			measureFullscreen();
+		};
+		document.addEventListener('fullscreenchange', sync);
+		window.addEventListener('resize', measureFullscreen);
+		return () => {
+			document.removeEventListener('fullscreenchange', sync);
+			window.removeEventListener('resize', measureFullscreen);
+		};
+	});
+
+	async function toggleFullscreen(): Promise<void> {
+		try {
+			if (isFullscreen) await document.exitFullscreen();
+			else await editorRoot?.requestFullscreen();
+		} catch {
+			notify('Full screen is not available.', 'error');
+		}
+	}
+
+	/** Upstream's bookmark navigation: a web address opens; a page is selected and scrolled to the destination's top. */
+	function goToBookmark(item: PdfOutlineItem): void {
+		if (item.url) {
+			window.open(item.url, '_blank', 'noopener');
+			return;
+		}
+		const index = doc.pages.findIndex((page) => page.sourcePage === item.pageNumber);
+		if (index < 0) return;
+		scrollToPage(index + 1);
+		const page = doc.pages[index]!;
+		const top = item.top;
+		if (top === null || page.rotation !== 0) return;
+		const sourceHeight = (baseSizes[page.sourcePage - 1] ?? { height: pageHeight }).height;
+		void tick().then(() => preview?.scrollTo?.({ top: Math.max(0, (sourceHeight - top) * zoom) }));
+	}
+
 	/** Save the link area from the Add link dialog: a web address or a page in the edited order. */
 	function saveLink(target: { uri: string } | { page: number }): void {
 		const draft = linkDraft;
@@ -932,6 +1283,10 @@
 		}
 		if (shape.tool === 'date') {
 			placeDate(shape.rect, page.sourcePage, pageSize);
+			return;
+		}
+		if (shape.tool === 'rubberStamp') {
+			void placeRubberStamp(shape.rect, page.sourcePage, pageSize);
 			return;
 		}
 		const formTool = formToolSpec(shape.tool);
@@ -1608,7 +1963,7 @@
 	let confirmingDelete = $state(false);
 	/** A modal dialog is open: the rest of the editor is inert. */
 	const modalOpen = $derived(
-		confirmingDelete || signatureDialogOpen || redactConfirm !== null || captured !== null || printDialogOpen || linkDraft !== null
+		confirmingDelete || signatureDialogOpen || redactConfirm !== null || captured !== null || printDialogOpen || securityDialogOpen || linkDraft !== null
 	);
 	// The selection menu shows while no tool is active and no dialog is open.
 	const selectionMenu = $derived(tool === 'select' && !modalOpen ? textSelection : null);
@@ -2057,7 +2412,8 @@
 		exporting = true;
 		exportError = '';
 		try {
-			const edited = await exportState(source, doc);
+			const exported = await exportState(source, doc);
+			const edited = protection ? await protectPdf(exported, protection) : exported;
 			const buffer = edited.buffer.slice(
 				edited.byteOffset,
 				edited.byteOffset + edited.byteLength
@@ -2161,6 +2517,8 @@
 	class={rootClass}
 	data-dark={String(isDark)}
 	data-testid="pdf-editor"
+	data-fullscreen={isFullscreen ? "" : undefined}
+	bind:this={editorRoot}
 	tabindex="-1"
 	onkeydown={handleKeyDown}
 >
@@ -2174,6 +2532,36 @@
 			<span class="pdf-editor-indicator" data-testid="pdf-editor-page-indicator">
 				Page {doc.pages.length ? activePage : 1} of {doc.pages.length || '–'}
 			</span>
+			{#if resolvedFeatures.outline}
+				<button
+					type="button"
+					class="pdf-editor-button"
+					aria-label="Outline"
+					title="Outline"
+					aria-pressed={leftPanel === 'outline'}
+					disabled={!canEdit}
+					onclick={() => toggleLeftPanel('outline')}
+				>
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<path d="M4 6h10M8 12h12M8 18h12M4 12h.01M4 18h.01" />
+					</svg>
+				</button>
+			{/if}
+			{#if resolvedFeatures.attachments}
+				<button
+					type="button"
+					class="pdf-editor-button"
+					aria-label="Attachments"
+					title="Attachments"
+					aria-pressed={leftPanel === 'attachments'}
+					disabled={!canEdit}
+					onclick={() => toggleLeftPanel('attachments')}
+				>
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.3 3.3 0 0 1 4.7 4.7L10.2 17.2a1.7 1.7 0 0 1-2.4-2.4L15.5 7" />
+					</svg>
+				</button>
+			{/if}
 			<span class="pdf-editor-separator" aria-hidden="true"></span>
 			<button
 				type="button"
@@ -2295,6 +2683,34 @@
 					</svg>
 				</button>
 			{/if}
+			{#if resolvedFeatures.security}
+				<button
+					type="button"
+					class="pdf-editor-button"
+					aria-label="Security"
+					title="Security"
+					aria-pressed={protection !== null}
+					disabled={!canEdit}
+					onclick={() => (securityDialogOpen = true)}
+				>
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<path d="M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4" />
+					</svg>
+				</button>
+			{/if}
+			{#if resolvedFeatures.fullscreen}
+				<button
+					type="button"
+					class="pdf-editor-button"
+					aria-label={isFullscreen ? 'Exit full screen' : 'Full screen'}
+					title={isFullscreen ? 'Exit full screen' : 'Full screen'}
+					onclick={() => void toggleFullscreen()}
+				>
+					<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<path d={isFullscreen ? 'M9 3v6H3M21 9h-6V3M3 15h6v6M15 21v-6h6' : 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6'} />
+					</svg>
+				</button>
+			{/if}
 			{#if showDownload}
 				<button
 					type="button"
@@ -2379,8 +2795,13 @@
 				{notice.message}
 			</div>
 		{/if}
-		<div class="pdf-editor-body" style={`height: ${height}px;`} inert={modalOpen}>
+		<div class="pdf-editor-body" style={`height: ${bodyHeight}px;`} inert={modalOpen}>
 			<div class="pdf-editor-sidebar">
+				{#if leftPanel === 'outline'}
+					<PdfEditorOutlinePanel items={outline} onNavigate={goToBookmark} />
+				{:else if leftPanel === 'attachments'}
+					<PdfEditorAttachmentsPanel items={attachments} onDownload={(item) => void downloadAttachment(item)} />
+				{:else}
 				<!-- Like upstream's pages panel, page actions act on the selection from a toolbar. -->
 				<div
 					role="toolbar"
@@ -2505,7 +2926,7 @@
 					onkeydown={handleListKeyDown}
 					onmousedown={(event) => event.currentTarget.focus({ preventScroll: true })}
 				>
-					<VirtualList tabindex={null} items={doc.pages} itemHeight={ROW_HEIGHT} height={height - ACTIONS_HEIGHT - STATUS_HEIGHT}>
+					<VirtualList tabindex={null} items={doc.pages} itemHeight={ROW_HEIGHT} height={bodyHeight - ACTIONS_HEIGHT - STATUS_HEIGHT}>
 						{#snippet children(page, index)}
 							{@const thumbScale = thumbnailScale(page)}
 							{@const thumbSize = editedSize(page)}
@@ -2548,6 +2969,7 @@
 						{/snippet}
 					</VirtualList>
 				</div>
+				{/if}
 			</div>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable regions need a keyboard focus target.) -->
 			<!-- Upstream's PdfEditorScrollArea: resolveScrollAreaViewport finds the scrolling element in this container. -->
@@ -2609,7 +3031,7 @@
 			</div>
 			</div>
 			{#if sidePanel}
-				<aside class="pdf-editor-side-panel" aria-label="Side panel" style={`height: ${height}px;`}>
+				<aside class="pdf-editor-side-panel" aria-label="Side panel" style={`height: ${bodyHeight}px;`}>
 					{#if sidePanel === 'properties' || sidePanel === 'comments'}
 						<PdfEditorAnnotationPanel
 							panel={sidePanel}
@@ -2625,6 +3047,22 @@
 							replies={visible.filter((item) => item.inReplyTo)}
 							onReply={replyTo}
 							onDelete={(id) => deleteAnnotations([id])}
+						/>
+					{:else if sidePanel === 'stamps'}
+						<PdfEditorStampsPanel
+							libraries={stampLibraries}
+							loading={stampsLoading}
+							thumbnails={stampThumbnails}
+							active={activeRubberStamp}
+							busy={stampsBusy}
+							canCreateFromSelection={selection.length === 1}
+							onPlace={toggleRubberStamp}
+							onRemove={(libraryId, stampId) => void removeRubberStamp(libraryId, stampId)}
+							onImport={importStampLibrary}
+							onExport={exportStampLibraries}
+							onCreateFromSelection={createSelectionStamp}
+							onCreateFromImage={createImageStamp}
+							onCreateFromText={createTextStamp}
 						/>
 					{:else if sidePanel === 'signatures'}
 						<PdfEditorSignaturePanel
@@ -2739,6 +3177,23 @@
 			onClose={() => (printDialogOpen = false)}
 		/>
 	{/if}
+	{#if securityDialogOpen}
+		<PdfEditorSecurityDialog
+			{protection}
+			sourceEncrypted={encrypted}
+			onApply={(next) => {
+				protection = next;
+				securityDialogOpen = false;
+				notify('Protection is applied the next time you download the document.', 'success');
+			}}
+			onRemove={() => {
+				protection = null;
+				securityDialogOpen = false;
+				notify('Protection is removed the next time you download the document.', 'success');
+			}}
+			onClose={() => (securityDialogOpen = false)}
+		/>
+	{/if}
 	{#if redactConfirm}
 		{@const ids = redactConfirm.ids}
 		{@const count = ids ? ids.length : pendingMarks.length}
@@ -2827,6 +3282,11 @@
 
 	.pdf-editor:focus {
 		outline: none;
+	}
+
+	.pdf-editor[data-fullscreen] {
+		border: 0;
+		border-radius: 0;
 	}
 
 	.pdf-editor.dark {

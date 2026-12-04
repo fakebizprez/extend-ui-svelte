@@ -36,6 +36,7 @@
 			"files": [
 				{ "path": "src/lib/engines/pdf/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pdf/pdf-engine.ts", "type": "registry:lib" },
+				{ "path": "src/lib/engines/pdf/document-info.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/pdf/worker-url.d.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/docx/index.ts", "type": "registry:lib" },
 				{ "path": "src/lib/engines/docx/annotations.ts", "type": "registry:lib" },
@@ -235,6 +236,10 @@
 				{ "path": "src/lib/components/pdf-editor/PdfEditorDialog.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorSignatureDialog.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorSignaturePanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorStampsPanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorOutlinePanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorAttachmentsPanel.svelte", "type": "registry:component" },
+				{ "path": "src/lib/components/pdf-editor/PdfEditorSecurityDialog.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorRedactionPanel.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorSelectionMenu.svelte", "type": "registry:component" },
 				{ "path": "src/lib/components/pdf-editor/PdfEditorCaptureDialog.svelte", "type": "registry:component" },
@@ -255,6 +260,8 @@
 				{ "path": "src/lib/components/pdf-editor/form-fields.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/export-pdf.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/signatures.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/stamps.ts", "type": "registry:lib" },
+				{ "path": "src/lib/components/pdf-editor/security.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/rasterize.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/capture.ts", "type": "registry:lib" },
 				{ "path": "src/lib/components/pdf-editor/print.ts", "type": "registry:lib" }

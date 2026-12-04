@@ -121,6 +121,10 @@
 				{/each}
 			</div>
 		{/each}
+		{#if features.stamps}
+			<span class="pdf-editor-ribbon-separator" aria-hidden="true"></span>
+			{@render panelButton('stamps', 'Rubber stamps')}
+		{/if}
 		<span class="pdf-editor-ribbon-spacer"></span>
 		<button
 			type="button"
