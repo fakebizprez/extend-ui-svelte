@@ -410,14 +410,16 @@
 	async function handleDownload(): Promise<void> {
 		const source = pdfUrl;
 		if (!source || !canExport || isDownloading) return;
+		// Read with the URL, so a record switched during the fetch cannot stamp its fields onto this PDF.
+		const signed = $state.snapshot(fields);
+		const name = getSignedDownloadFileName(fileName, source);
 		isDownloading = true;
 		exportError = '';
 		try {
 			const response = await fetch(source);
 			if (!response.ok) throw new Error(`Unable to load the PDF (status ${response.status}).`);
 			const bytes = new Uint8Array(await response.arrayBuffer());
-			const stamped = await stampSignedFields(bytes, fields);
-			const name = getSignedDownloadFileName(fileName, source);
+			const stamped = await stampSignedFields(bytes, signed);
 			saveBlob(stamped, name);
 			onSignedDownload?.(name);
 		} catch (failure: unknown) {

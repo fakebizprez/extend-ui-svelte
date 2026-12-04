@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import { appendBlankPage, appendPdfPages, extractPdfPages, pagesFileName } from './page-assembly.js';
+import { protectPdf, unlockPdf } from './security.js';
 
 async function pdfOf(widths: number[]): Promise<Uint8Array> {
 	const doc = await PDFDocument.create();
@@ -24,6 +25,15 @@ describe('page assembly', () => {
 		const grown = await appendPdfPages(await pdfOf([100]), await pdfOf([250, 260]));
 		expect(grown.added).toBe(2);
 		expect(await widths(grown.bytes)).toEqual([100, 250, 260]);
+	});
+
+	it('decrypts an encrypted PDF that opens without a password before appending it, and refuses one that needs a password', async () => {
+		const appended = await protectPdf(await pdfOf([250]), { ownerPassword: 'boss', permissions: 0 });
+		const grown = await appendPdfPages(await pdfOf([100]), appended);
+		expect(await widths(grown.bytes)).toEqual([100, 250]);
+		expect((await unlockPdf(grown.bytes, '')).security).toBeNull();
+		const locked = await protectPdf(await pdfOf([250]), { userPassword: 'open', permissions: 0 });
+		await expect(appendPdfPages(await pdfOf([100]), locked)).rejects.toThrow('Cannot append a password-protected PDF.');
 	});
 
 	it('extracts the chosen pages in order', async () => {

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFString } from 'pdf-lib';
 import PdfEditor from './PdfEditor.svelte';
-import { unlockPdf } from './security.js';
+import { protectPdf, unlockPdf } from './security.js';
 
 const mockState = vi.hoisted(() => ({
 	outline: [] as unknown[],
@@ -468,6 +468,17 @@ describe('Security dialog', () => {
 		const open = await PDFDocument.load(await savedBytes(onSave), { updateMetadata: false });
 		expect(open.context.trailerInfo.Encrypt).toBeUndefined();
 		expect(open.getPage(0).getRotation().angle).toBe(270);
+	});
+
+	it('neither extracts pages nor prints from the handle when the file forbids copying and printing', async () => {
+		const plain = await PDFDocument.create();
+		plain.addPage([200, 200]);
+		const locked = await protectPdf(await plain.save(), { ownerPassword: 'boss', permissions: 0 });
+		mockState.encrypted = true;
+		const { component } = render(PdfEditor, { src: locked, defaultZoom: 1 });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		expect(screen.getByRole('button', { name: 'Extract selected pages' })).toBeDisabled();
+		await expect(component.print()).rejects.toThrow('Printing is not available.');
 	});
 
 	it("removes an encrypted file's own protection when opened with the owner password", async () => {

@@ -545,6 +545,8 @@
 	);
 	const canModifyContents = $derived((permissions & PDF_EDITOR_PERMISSIONS.modifyContents) !== 0);
 	const canAssemble = $derived(canModifyContents || (permissions & PDF_EDITOR_PERMISSIONS.assembleDocument) !== 0);
+	// Extracted pages are saved unprotected, so they need the file's copy permission.
+	const canExtract = $derived((permissions & PDF_EDITOR_PERMISSIONS.copyContents) !== 0);
 	let searchOpen = $state(false);
 
 	// Like upstream, the file's permissions turn off what they forbid until the owner unlocks it.
@@ -2286,7 +2288,7 @@
 	async function extractSelected(): Promise<void> {
 		const source = loaded;
 		const indices = selectedIndices;
-		if (!source || assembling || !indices.length) return;
+		if (!source || assembling || !indices.length || !canExtract) return;
 		assembling = 'Extract pages';
 		try {
 			const extracted = await extractPdfPages(await exportState(source, doc), indices);
@@ -2463,8 +2465,8 @@
 	/** The PDF bytes of a document state, like the download. */
 	async function exportState(source: EditorSource, state: PdfEditorDocumentState): Promise<Uint8Array> {
 		if (saveBlocked) throw new Error(PROTECTED_MESSAGE);
-		const sourceBytes = await getSourceBytes(source);
 		const edits = attachmentEdits;
+		const sourceBytes = await getSourceBytes(source);
 		// Redacted pages are replaced by an image of themselves, rendered by a separate PDF.js engine.
 		const rasterizer = state.appliedRedactions.length > 0 ? createPageRasterizer({ createEngine: createExportEngine }) : null;
 		try {
@@ -2483,7 +2485,7 @@
 	 */
 	async function printDocument(options: PdfEditorPrintOptions = {}): Promise<void> {
 		const source = loaded;
-		if (!source || doc.pages.length === 0) throw new Error('Printing is not available.');
+		if (!source || doc.pages.length === 0 || !resolvedFeatures.print) throw new Error('Printing is not available.');
 		const state = doc;
 		const positions = options.pageRange?.trim()
 			? parsePageRange(options.pageRange, state.pages.length)
@@ -2510,13 +2512,16 @@
 		if (!source || exporting || doc.pages.length === 0) return;
 		exporting = true;
 		exportError = '';
+		// Read before the first await, so a document switched meanwhile cannot lend its protection.
+		const newProtection = protection;
+		const security = sourceProtectionRemoved ? null : sourceSecurity;
 		try {
 			const exported = await exportState(source, doc);
 			// New protection replaces the file's own, which is kept unless it was removed.
-			const edited = protection
-				? await protectPdf(exported, protection)
-				: sourceSecurity && !sourceProtectionRemoved
-					? await reprotectPdf(exported, sourceSecurity)
+			const edited = newProtection
+				? await protectPdf(exported, newProtection)
+				: security
+					? await reprotectPdf(exported, security)
 					: exported;
 			const buffer = edited.buffer.slice(
 				edited.byteOffset,
@@ -2982,7 +2987,7 @@
 						class="pdf-editor-icon-button"
 						aria-label="Extract selected pages"
 						title="Extract selected pages"
-						disabled={!selectedPage || assembling !== null}
+						disabled={!selectedPage || assembling !== null || !canExtract}
 						onclick={() => void extractSelected()}
 					>
 						&#9986;

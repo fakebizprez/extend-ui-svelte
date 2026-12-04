@@ -271,6 +271,8 @@
 		formulas: Record<string, Record<string, string>>;
 	}>({ grids: {}, formulas: {} });
 	let styles = $state.raw<Record<string, Record<string, XlsxCellStyle>>>({});
+	// The file's cellXfs index of cells that sort or fill moved a format into, by sheet then `row:col`.
+	let baseStyles = $state.raw<Record<string, Record<string, number>>>({});
 	// Grids hold cell values; for a formula cell, the result saved in the file.
 	// Formulas live here (text without `=`, keyed by sheet then `row:col`), so
 	// text that starts with `=` stays text.
@@ -415,7 +417,8 @@
 		return 'workbook.xlsx';
 	});
 	const exportFileName = $derived(
-		displayName.toLowerCase().endsWith('.xlsx') ? displayName : `${displayName}.xlsx`
+		// The patched package keeps a macro-enabled workbook's content type, so it keeps .xlsm too.
+		/\.xls[xm]$/i.test(displayName) ? displayName : `${displayName}.xlsx`
 	);
 	const rowCountLabel = $derived(`${activeGrid.length} ${activeGrid.length === 1 ? 'row' : 'rows'}`);
 
@@ -458,9 +461,14 @@
 	}
 
 	/** The cellXfs index a cell has in the file (its own, its row's, or its column's). */
-	function fileStyleIndex(sheet: string, row: number, col: number): number {
+	function loadedStyleIndex(sheet: string, row: number, col: number): number {
 		const sheetFormat = formatting.sheets[sheet];
 		return sheetFormat ? cellStyleIndex(sheetFormat, row, col) : 0;
+	}
+
+	/** The cellXfs index a cell shows: the one sort or fill moved there, else the file's. */
+	function fileStyleIndex(sheet: string, row: number, col: number): number {
+		return baseStyles[sheet]?.[styleKey(row, col)] ?? loadedStyleIndex(sheet, row, col);
 	}
 
 	/** The number format code a cell prints with: the edited one, else the file's. */
@@ -616,6 +624,8 @@
 		/** Edited since load: formulas keep the file's saved value until they or an input are. */
 		edited: boolean;
 		style?: XlsxCellStyle;
+		/** The file's cellXfs index the cell carries (moved with it by sort and fill). */
+		base?: number;
 	}
 
 	interface CellWrite {
@@ -632,7 +642,8 @@
 			value: grids[sheet]?.[row]?.[col] ?? null,
 			formula: formulas[sheet]?.[key],
 			edited: edited[sheet]?.has(key) ?? false,
-			style: styles[sheet]?.[key]
+			style: styles[sheet]?.[key],
+			base: fileStyleIndex(sheet, row, col)
 		};
 	}
 
@@ -658,7 +669,7 @@
 	}
 
 	function sameState(a: CellState, b: CellState): boolean {
-		return sameContent(a, b) && a.edited === b.edited && sameStyle(a.style, b.style);
+		return sameContent(a, b) && a.edited === b.edited && sameStyle(a.style, b.style) && a.base === b.base;
 	}
 
 	/**
@@ -672,6 +683,7 @@
 		const sheetFormulas = { ...(formulas[sheet] ?? {}) };
 		const sheetStyles = { ...(styles[sheet] ?? {}) };
 		const sheetEdited = new Set(edited[sheet]);
+		const sheetBases = { ...(baseStyles[sheet] ?? {}) };
 		for (const { row, col, state } of writes) {
 			while (grid.length <= row) grid.push([]);
 			if (!copiedRows.has(row)) {
@@ -688,11 +700,14 @@
 			else delete sheetStyles[key];
 			if (state.edited) sheetEdited.add(key);
 			else sheetEdited.delete(key);
+			if (state.base === undefined || state.base === loadedStyleIndex(sheet, row, col)) delete sheetBases[key];
+			else sheetBases[key] = state.base;
 		}
 		grids = { ...grids, [sheet]: grid };
 		formulas = { ...formulas, [sheet]: sheetFormulas };
 		styles = { ...styles, [sheet]: sheetStyles };
 		edited = { ...edited, [sheet]: sheetEdited };
+		baseStyles = { ...baseStyles, [sheet]: sheetBases };
 		touch();
 	}
 
@@ -1664,7 +1679,9 @@
 		const loadedGrid = baseline.grids[name] ?? [];
 		const loadedFormulas = baseline.formulas[name] ?? {};
 		const sheetStyles = styles[name] ?? {};
+		const sheetBases = baseStyles[name] ?? {};
 		const keys = new Set([
+			...Object.keys(sheetBases),
 			...(edited[name] ?? []),
 			...Object.keys(sheetFormulas),
 			...Object.keys(loadedFormulas),
@@ -1680,12 +1697,14 @@
 				formula !== loadedFormulas[key] || !sameValue(value, loadedGrid[row]?.[col] ?? null);
 			const style = sheetStyles[key];
 			const styled = style !== undefined && Object.keys(style).length > 0;
-			if (!changed && !styled) continue;
+			const base = sheetBases[key];
+			if (!changed && !styled && base === undefined) continue;
 			cells.push({
 				row,
 				col,
 				content: changed ? { value, formula } : undefined,
-				style: styled ? style : undefined
+				style: styled ? style : undefined,
+				base
 			});
 		}
 		const sheetMerges = merges[name] ?? [];
@@ -1766,6 +1785,7 @@
 		formulas = {};
 		edited = {};
 		styles = {};
+		baseStyles = {};
 		formatting = EMPTY_XLSX_FORMATTING;
 		merges = {};
 		columnWidths = {};

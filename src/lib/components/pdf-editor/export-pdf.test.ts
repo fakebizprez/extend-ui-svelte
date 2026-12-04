@@ -10,7 +10,8 @@ import {
 	PDFRawStream,
 	PDFString,
 	PDFHexString,
-	StandardFonts
+	StandardFonts,
+	decodePDFRawStream
 } from 'pdf-lib';
 import {
 	addAnnotation,
@@ -478,6 +479,52 @@ describe('exportEditorPdf: redactions', () => {
 		});
 		const { bytes } = await exported(doc);
 		expect((await textOf(bytes))[0]).toContain('4111');
+	});
+
+	it("paints the marks outside the page's own graphics state", async () => {
+		let firstPass: Uint8Array | undefined;
+		await exportEditorPdf(await sourcePdf(), redacted(createDocumentState(3)), {
+			rasterize: async (bytes) => {
+				firstPass = bytes;
+				return PIXEL_PNG;
+			}
+		});
+		const page = (await PDFDocument.load(firstPass!)).getPage(0);
+		const streams = page.node.Contents() as PDFArray;
+		const text = (index: number) =>
+			new TextDecoder().decode(decodePDFRawStream(page.doc.context.lookup(streams.get(index)) as PDFRawStream).decode()).trim();
+		// q, the page's own content, Q, then the marks.
+		expect(text(0)).toBe('q');
+		expect(text(streams.size() - 2)).toBe('Q');
+		expect(text(streams.size() - 1)).toContain('0 0 0 rg');
+	});
+
+	it("does not keep the redacted page's images in a resource dictionary another page shares", async () => {
+		const source = await PDFDocument.create();
+		const { context } = source;
+		const image = (marker: string) =>
+			context.register(
+				context.stream(marker, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 })
+			);
+		const resources = context.register(context.obj({ XObject: { Im1: image('REDACTED-IMAGE'), Im2: image('KEPT-IMAGE') } }));
+		for (const name of ['Im1', 'Im2']) {
+			const page = source.addPage([612, 792]);
+			page.node.set(PDFName.of('Resources'), resources);
+			page.node.set(PDFName.of('Contents'), context.register(context.stream(`q 100 0 0 100 0 0 cm /${name} Do Q`)));
+		}
+		const doc = applyRedactions(
+			addRedaction(createDocumentState(2), {
+				id: 'r1',
+				kind: 'area',
+				pageNumber: 1,
+				rect: { x: 0, y: 0, width: 612, height: 792 },
+				rects: [{ x: 0, y: 0, width: 612, height: 792 }]
+			})
+		);
+		const bytes = await exportEditorPdf(await source.save({ useObjectStreams: false }), doc, { rasterize: async () => PIXEL_PNG });
+		const text = new TextDecoder('latin1').decode(bytes);
+		expect(text).not.toContain('REDACTED-IMAGE');
+		expect(text).toContain('KEPT-IMAGE');
 	});
 
 	it('refuses to export applied redactions without a rasterizer', async () => {

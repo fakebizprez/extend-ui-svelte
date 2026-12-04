@@ -936,6 +936,47 @@ function annotPageRect(annot: PDFDict, matrix: Matrix, lib: PdfLib): PdfEditorRe
 	});
 }
 
+/** The decoded text of content streams: a page's /Contents (one stream or an array) or a form's. */
+function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: PdfLib): string {
+	const object = contents instanceof lib.PDFRef ? pdf.context.lookup(contents) : contents;
+	if (object instanceof lib.PDFArray) return object.asArray().map((item) => contentText(item, pdf, lib)).join('\n');
+	if (!(object instanceof lib.PDFRawStream)) return '';
+	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
+}
+
+/**
+ * A page that keeps its content can share a resource dictionary with a
+ * redacted page, and so still list the redacted page's original images. Each
+ * such page gets its own copy of the dictionary without the shared entries it
+ * never draws (in its content, or in a form that uses the page's resources),
+ * so the originals are not saved with it.
+ */
+function pruneSharedXObjects(pages: PDFPage[], redactedXObjects: ReadonlySet<PDFObject>, lib: PdfLib): void {
+	const { PDFDict, PDFName, PDFRawStream } = lib;
+	for (const page of pages) {
+		const resources = page.node.Resources();
+		const xobjects = resources?.lookupMaybe(PDFName.of('XObject'), PDFDict);
+		if (!resources || !xobjects) continue;
+		const shared = xobjects.entries().filter(([, value]) => redactedXObjects.has(value));
+		if (!shared.length) continue;
+		const pdf = page.doc;
+		let content = contentText(page.node.Contents(), pdf, lib);
+		for (const [, value] of xobjects.entries()) {
+			const form = pdf.context.lookup(value);
+			if (form instanceof PDFRawStream && !form.dict.has(PDFName.of('Resources'))) content += `\n${contentText(form, pdf, lib)}`;
+		}
+		// A name ends at whitespace or a delimiter.
+		const draws = (name: string) => new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![^\\s/\\[\\]()<>{}%])`).test(content);
+		const unused = shared.filter(([name]) => !draws(name.asString()));
+		if (!unused.length) continue;
+		const own = xobjects.clone();
+		for (const [name] of unused) own.delete(name);
+		const ownResources = resources.clone();
+		ownResources.set(PDFName.of('XObject'), own);
+		page.node.set(PDFName.of('Resources'), ownResources);
+	}
+}
+
 async function saveCompact(pdf: PDFDocument, lib: PdfLib, form: PDFForm | null): Promise<Uint8Array> {
 	if (form) updateAppearances(form, lib);
 	collectGarbage(pdf, lib);
@@ -1033,6 +1074,12 @@ export async function exportEditorPdf(
 	// Paint the marks black, on top of the page content.
 	for (const [pageNumber, rects] of marksByPage) {
 		const page = sourcePages[pageNumber - 1]!;
+		// Inside q/Q, so a transform or clip the page's own content leaves set cannot move or hide the marks.
+		page.node.normalize();
+		page.node.wrapContentStreams(
+			pdf.context.register(pdf.context.contentStream([lib.pushGraphicsState()])),
+			pdf.context.register(pdf.context.contentStream([lib.popGraphicsState()]))
+		);
 		for (const rect of rects) {
 			const r = pageRectToPdfRect(matrices[pageNumber - 1]!, rect);
 			page.drawRectangle({ x: r.x, y: r.y, width: r.width, height: r.height, color: lib.rgb(0, 0, 0) });
@@ -1075,8 +1122,12 @@ export async function exportEditorPdf(
 			if (onRedactedPage) removeField(secondForm, field);
 		}
 	}
+	// Images and forms the redacted pages drew; pages that keep their content may share them.
+	const redactedXObjects = new Set<PDFObject>();
 	for (const { index, image } of images) {
 		const page = secondPages[index]!;
+		const drawn = page.node.Resources()?.lookupMaybe(lib.PDFName.of('XObject'), lib.PDFDict);
+		for (const [, value] of drawn?.entries() ?? []) redactedXObjects.add(value);
 		const [x0, y0, x1, y1] = pageViewBox(page);
 		const { context } = second;
 		const content = context.register(
@@ -1091,5 +1142,10 @@ export async function exportEditorPdf(
 		page.node.set(lib.PDFName.of('Resources'), context.obj({ XObject: { Img0: image.ref } }));
 		for (const key of ['Annots', 'Thumb', 'PieceInfo', 'Metadata', 'Group']) page.node.delete(lib.PDFName.of(key));
 	}
+	pruneSharedXObjects(
+		secondPages.filter((_, index) => !flattened.has(index)),
+		redactedXObjects,
+		lib
+	);
 	return await saveCompact(second, lib, secondForm);
 }

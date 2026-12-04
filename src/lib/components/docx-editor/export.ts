@@ -830,14 +830,17 @@ function defaultTableProperties(doc: Document): Element {
 	]);
 }
 
-function writeCell(writer: Writer, grid: readonly number[], cell: TableCell, column: number): Element {
+function writeCell(writer: Writer, grid: readonly number[], cell: TableCell, column: number, gridChanged: boolean): Element {
 	const { doc } = writer;
 	const tc = wEl(doc, 'tc');
 	if (cell.source) copyAttributes(cell.source, tc);
 	const tcPr = cell.tcPr ? (doc.importNode(cell.tcPr, true) as Element) : wEl(doc, 'tcPr');
 	const width = grid.slice(column, column + cell.gridSpan).reduce((sum, value) => sum + value, 0);
 	const tcW = firstChild(tcPr, 'tcW');
-	if (width > 0 && (!tcW || (wAttr(tcW, 'type') ?? 'dxa') === 'dxa')) {
+	// A text edit keeps the cell's own width; a new grid or span sets it from the grid.
+	const loadedSpan = Number(wAttr(firstChild(cell.tcPr, 'gridSpan'), 'val')) || 1;
+	const resized = !tcW || gridChanged || loadedSpan !== cell.gridSpan;
+	if (width > 0 && resized && (!tcW || (wAttr(tcW, 'type') ?? 'dxa') === 'dxa')) {
 		const element = tcW ?? ensureChild(tcPr, 'tcW', TCPR_ORDER);
 		setW(element, 'w', String(width));
 		setW(element, 'type', 'dxa');
@@ -857,7 +860,7 @@ function writeCell(writer: Writer, grid: readonly number[], cell: TableCell, col
 	return tc;
 }
 
-function writeRow(writer: Writer, grid: readonly number[], row: TableRow): Element {
+function writeRow(writer: Writer, grid: readonly number[], row: TableRow, gridChanged: boolean): Element {
 	const { doc } = writer;
 	const tr = wEl(doc, 'tr');
 	if (row.source) copyAttributes(row.source, tr);
@@ -868,7 +871,7 @@ function writeRow(writer: Writer, grid: readonly number[], row: TableRow): Eleme
 		tr.appendChild(
 			isPristine(cell) && cell.source
 				? doc.importNode(cell.source, true)
-				: writeCell(writer, grid, cell, column)
+				: writeCell(writer, grid, cell, column, gridChanged)
 		);
 		column += cell.gridSpan;
 	}
@@ -884,13 +887,14 @@ function writeTable(writer: Writer, table: TableNode): Element {
 	tbl.appendChild(tblPr);
 	const originalGrid = table.source ? firstChild(table.source, 'tblGrid') : undefined;
 	const originalWidths = originalGrid ? childElements(originalGrid, 'gridCol').map((col) => Number(wAttr(col, 'w')) || 0) : [];
-	if (originalGrid && originalWidths.join() === table.grid.join()) {
+	const gridChanged = !originalGrid || originalWidths.join() !== table.grid.join();
+	if (originalGrid && !gridChanged) {
 		tbl.appendChild(doc.importNode(originalGrid, true));
 	} else {
 		tbl.appendChild(wEl(doc, 'tblGrid', {}, table.grid.map((width) => wEl(doc, 'gridCol', { w: String(width) }))));
 	}
 	for (const row of table.rows) {
-		tbl.appendChild(isPristine(row) && row.source ? doc.importNode(row.source, true) : writeRow(writer, table.grid, row));
+		tbl.appendChild(isPristine(row) && row.source ? doc.importNode(row.source, true) : writeRow(writer, table.grid, row, gridChanged));
 	}
 	return tbl;
 }

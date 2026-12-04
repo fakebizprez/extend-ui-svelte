@@ -11,6 +11,7 @@ import {
 	PDFName,
 	PDFNumber,
 	PDFRawStream,
+	PDFRef,
 	StandardFonts,
 	decodePDFRawStream
 } from 'pdf-lib';
@@ -184,6 +185,42 @@ describe('unlockPdf', () => {
 		const doc = await PDFDocument.load(bytes, { updateMetadata: false });
 		expect(doc.getTitle()).toBe('Quarterly secret');
 		expect(await firstPageContent(bytes)).toBe(await firstPageContent(plain));
+	});
+
+	it('encrypts and decrypts a string that is an indirect object of its own', async () => {
+		const doc = await PDFDocument.create();
+		doc.addPage([200, 100]);
+		const title = doc.context.register(PDFHexString.fromText('Indirect secret'));
+		doc.context.lookup(doc.context.trailerInfo.Info, PDFDict).set(PDFName.of('Title'), title);
+		const locked = await protectPdf(await doc.save({ useObjectStreams: false }), { userPassword: 'u', permissions: 0 });
+		expect(latin1(locked)).not.toContain(PDFHexString.fromText('Indirect secret').asString());
+		const reopened = await PDFDocument.load((await unlockPdf(locked, 'u')).bytes, { updateMetadata: false });
+		expect(reopened.getTitle()).toBe('Indirect secret');
+	});
+
+	it('keeps the newer copy of an object an update moved into an object stream', async () => {
+		const locked = await protectPdf(await samplePdf(), { userPassword: 'u', permissions: 0 });
+		const doc = await PDFDocument.load(locked, { ignoreEncryption: true, updateMetadata: false });
+		const encrypt = doc.context.lookup(doc.context.trailerInfo.Encrypt, PDFDict);
+		const fileKey = (await unlockFileKey(
+			'u',
+			bytesOf(encrypt.get(PDFName.of('U')) as PDFHexString),
+			bytesOf(encrypt.get(PDFName.of('UE')) as PDFHexString)
+		))!;
+		// An appended update: the Info dictionary again, newer, inside an AES-256 encrypted object stream.
+		const header = `${(doc.context.trailerInfo.Info as PDFRef).objectNumber} 0 `;
+		const plain = new TextEncoder().encode(`${header}<< /Title (Newer title) >>`);
+		const key = await crypto.subtle.importKey('raw', fileKey as BufferSource, 'AES-CBC', false, ['encrypt']);
+		const iv = new Uint8Array(16);
+		const sealed = new Uint8Array([...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, plain))]);
+		const update = new Uint8Array([
+			...new TextEncoder().encode(`\n900 0 obj\n<< /Type /ObjStm /N 1 /First ${header.length} /Length ${sealed.length} >>\nstream\n`),
+			...sealed,
+			...new TextEncoder().encode('\nendstream\nendobj\ntrailer\n<< >>\nstartxref\n0\n%%EOF\n')
+		]);
+		const updated = new Uint8Array([...locked, ...update]);
+		const reopened = await PDFDocument.load((await unlockPdf(updated, 'u')).bytes, { updateMetadata: false });
+		expect(reopened.getTitle()).toBe('Newer title');
 	});
 
 	it('refuses a security handler other than the standard one', async () => {

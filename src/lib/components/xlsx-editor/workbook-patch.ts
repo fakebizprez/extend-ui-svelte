@@ -73,6 +73,8 @@ export interface CellPatch {
 		formula?: string;
 	};
 	style?: CellStyleEdit;
+	/** The cell's own cellXfs index, when sort or fill moved another cell's format here; `style` applies over it. */
+	base?: number;
 }
 
 export interface SheetPatch {
@@ -745,7 +747,7 @@ export async function patchWorkbookBytes(
 				if (existing) unshareFormula(sheet, existing, edit.formulas ?? {});
 			}
 			const blank = patch.content?.value === null && patch.content.formula === undefined;
-			if (blank && !patch.style) {
+			if (blank && !patch.style && !patch.base) {
 				// Clearing keeps a formatted cell's format; a blank, unformatted cell is no cell at all.
 				if (!existing) continue;
 				if (!existing.getAttribute('s')) {
@@ -755,6 +757,10 @@ export async function patchWorkbookBytes(
 			}
 			const cell = sheet.cell(patch.row, patch.col);
 			if (patch.content) writeContent(cell, patch.content.value, patch.content.formula);
+			if (patch.base !== undefined) {
+				if (patch.base) cell.setAttribute('s', String(patch.base));
+				else cell.removeAttribute('s');
+			}
 			if (patch.style) {
 				const base = numberAttr(cell, 's') ?? 0;
 				const style = styles.derive(base, patch.style);

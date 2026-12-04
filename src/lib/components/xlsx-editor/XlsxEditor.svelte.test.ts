@@ -877,6 +877,29 @@ describe("XlsxEditor interaction", () => {
     expect(columnTexts(0, 6)).toEqual(["N", "1", "2", "", "", ""]);
   });
 
+  it("fills with the file's own number format, on screen and in the export", async () => {
+    const onExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: formattedBytes(), onExport });
+    await screen.findByRole("gridcell", { name: "North" });
+    // Fill B2 ($10,000.50, a currency format) left over A2 (General text).
+    await fireEvent.pointerDown(cellAt(1, 1));
+    await fireEvent.pointerUp(window);
+    await fireEvent.pointerDown(screen.getByTestId("fill-handle"));
+    await fireEvent.pointerEnter(cellAt(1, 0), { buttons: 1 });
+    await fireEvent.pointerUp(window);
+    expect(cellAt(1, 0).textContent?.trim()).toBe("$10,000.50");
+    const workbook = await exportedWorkbook(onExport);
+    expect(workbook.Sheets.Revenue?.A2?.w).toBe("$10,000.50");
+  });
+
+  it("keeps a macro-enabled workbook's .xlsm name on export", async () => {
+    const onExport = vi.fn();
+    render(XlsxEditor, { ...DARK, data: formattedBytes(), fileName: "Budget.xlsm", onExport });
+    await screen.findByRole("gridcell", { name: "North" });
+    await exportedBytes(onExport);
+    expect(onExport.mock.calls[0]?.[1]).toBe("Budget.xlsm");
+  });
+
   it("moves relative references when filling and sorting formulas, as Excel does", async () => {
     render(XlsxEditor, { ...DARK, data: formulaSeriesBytes() });
     await screen.findByRole("gridcell", { name: "N" });

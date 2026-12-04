@@ -62,6 +62,20 @@ describe('applyAttachmentEdits', () => {
 		expect(await embedded(saved)).toEqual({ 'notes.txt': 'Reviewed by legal.\n', 'data.csv': 'a,b\n1,2\n' });
 	});
 
+	it('adds files to a branched name tree where readers find them', async () => {
+		// Move outline.pdf's one entry into a leaf under /Kids, as large trees store them.
+		const doc = await PDFDocument.load(outlinePdf(), { updateMetadata: false });
+		const tree = doc.catalog.lookup(PDFName.of('Names'), PDFDict).lookup(PDFName.of('EmbeddedFiles'), PDFDict);
+		const leaf = doc.context.obj({ Names: tree.get(PDFName.of('Names'))!, Limits: ['notes.txt', 'notes.txt'] });
+		tree.delete(PDFName.of('Names'));
+		tree.set(PDFName.of('Kids'), doc.context.obj([doc.context.register(leaf)]));
+		const saved = await applyAttachmentEdits(await doc.save(), {
+			added: [{ id: 'added-1', name: 'data.csv', description: '', mimeType: 'text/csv', data: text('a,b\n') }],
+			removed: []
+		});
+		expect(await embedded(saved)).toEqual({ 'notes.txt': 'Reviewed by legal.\n', 'data.csv': 'a,b\n' });
+	});
+
 	it('drops a removed file from the name tree, its data and the FileAttachment annotations that point to it', async () => {
 		// Point a FileAttachment annotation on page 1 at notes.txt's file specification.
 		const doc = await PDFDocument.load(outlinePdf());

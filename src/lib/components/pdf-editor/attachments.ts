@@ -89,12 +89,36 @@ function removeEmbeddedFiles(lib: PdfLib, doc: PDFDocument, ids: ReadonlySet<str
 	});
 }
 
+/**
+ * pdf-lib's attach adds to the root /Names of the /EmbeddedFiles tree, which
+ * readers ignore beside /Kids: move every leaf's entries to the root first.
+ */
+function flattenEmbeddedFiles(lib: PdfLib, doc: PDFDocument): void {
+	const { PDFArray, PDFDict, PDFName } = lib;
+	const tree = doc.catalog.lookupMaybe(PDFName.of('Names'), PDFDict)?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict);
+	if (!tree?.has(PDFName.of('Kids'))) return;
+	const entries = doc.context.obj([]);
+	// Leaves are in key order, so their entries stay sorted.
+	const collect = (node: PDFDict) => {
+		for (const item of node.lookupMaybe(PDFName.of('Names'), PDFArray)?.asArray() ?? []) entries.push(item);
+		for (const kid of node.lookupMaybe(PDFName.of('Kids'), PDFArray)?.asArray() ?? []) {
+			const child = doc.context.lookup(kid);
+			if (child instanceof PDFDict) collect(child);
+		}
+	};
+	collect(tree);
+	tree.delete(PDFName.of('Kids'));
+	tree.delete(PDFName.of('Limits'));
+	tree.set(PDFName.of('Names'), entries);
+}
+
 /** Write the Attachments panel's edits into `bytes`. */
 export async function applyAttachmentEdits(bytes: Uint8Array, edits: PdfEditorAttachmentEdits): Promise<Uint8Array> {
 	if (!edits.added.length && !edits.removed.length) return bytes;
 	const lib = await import('pdf-lib');
 	const doc = await lib.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
 	removeEmbeddedFiles(lib, doc, new Set(edits.removed));
+	if (edits.added.length) flattenEmbeddedFiles(lib, doc);
 	for (const file of edits.added) {
 		await doc.attach(file.data, file.name, { mimeType: file.mimeType, description: file.description || undefined });
 	}

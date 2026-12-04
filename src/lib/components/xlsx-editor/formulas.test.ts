@@ -294,6 +294,13 @@ describe("shiftFormula", () => {
     expect(shiftFormula("$A$1+$A1+A$1", 3, 2)).toBe("$A$1+$A4+C$1");
   });
 
+  it("leaves cell-like sheet names, table columns and names past the sheet alone", () => {
+    expect(shiftFormula("Q1!A2+FY24!B2", 1, 0)).toBe("Q1!A3+FY24!B3");
+    expect(shiftFormula("SUM(Sales[Q1])+[@Q1]*A1", 1, 0)).toBe("SUM(Sales[Q1])+[@Q1]*A2");
+    expect(shiftFormula("Sales[[#This Row],[Q1]]", 1, 0)).toBe("Sales[[#This Row],[Q1]]");
+    expect(shiftFormula("YTD1+A1", 1, 0)).toBe("YTD1+A2");
+  });
+
   it("leaves function names, text and sheet names alone", () => {
     expect(shiftFormula('LOG10(A1)&"B2"', 1, 0)).toBe('LOG10(A2)&"B2"');
     expect(shiftFormula("'Q1 B2'!A1+Sheet2!B1", 1, 0)).toBe(

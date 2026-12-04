@@ -569,13 +569,15 @@ export function evaluateCell(
   return evaluate(-1, -1);
 }
 
-const QUOTED_PATTERN = /("(?:[^"]|"")*"|'(?:[^']|'')*')/;
+// Text in quotes, quoted sheet names and structured table references (Table1[Q1], [@[Q1]]) never move.
+const QUOTED_PATTERN = /("(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^[\]]|\[[^\]]*\])*\])/;
+// Not followed by `!`: Q1!A2 names a sheet, not cell Q1.
 const A1_PATTERN =
-  /(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])/g;
+  /(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(!])/g;
 const COLUMN_RANGE_PATTERN =
   /(?<![A-Za-z0-9_.$:])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.(:!])/g;
 const ROW_RANGE_PATTERN =
-  /(?<![A-Za-z0-9_.$:])(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_.(:])/g;
+  /(?<![A-Za-z0-9_.$:])(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_.(:!])/g;
 const BROKEN_RANGE_PATTERN =
   /#REF!:(?:#REF!|\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)|\$?[A-Za-z]{1,3}\$?[1-9][0-9]*:#REF!/g;
 /** Last zero-based column (XFD) and row (1048576) of an Excel sheet. */
@@ -631,7 +633,9 @@ export function shiftFormula(
             )
             .replace(
               A1_PATTERN,
-              (_match, colAbs: string, letters: string, rowAbs: string, digits: string) => {
+              (match: string, colAbs: string, letters: string, rowAbs: string, digits: string) => {
+                // Past XFD or row 1048576 it is a name (YTD1), not a cell.
+                if (columnLetterToIndex(letters) > MAX_COL || Number(digits) - 1 > MAX_ROW) return match;
                 const col = letter(colAbs, movedIndex(colAbs, columnLetterToIndex(letters), colOffset, MAX_COL));
                 const row = number(rowAbs, movedIndex(rowAbs, Number(digits) - 1, rowOffset, MAX_ROW));
                 return col === null || row === null ? "#REF!" : `${col}${row}`;

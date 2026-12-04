@@ -451,6 +451,19 @@ describe('exportDocxPackage', () => {
 		expect(xml).toContain('descr="Revenue chart"');
 	});
 
+	it("keeps an edited cell's own width when the grid did not change", async () => {
+		const pkg = await openDocxPackage(RICH);
+		const cell = (pkg.blocks[6] as TableNode).rows[1].cells[0];
+		const tcW = cell.tcPr?.getElementsByTagNameNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'tcW')[0];
+		expect(tcW).toBeDefined();
+		// A preferred width other than the grid's, as Word often saves.
+		tcW!.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:w', '3333');
+		const edited = insertText(state(pkg, caretAt((cell.blocks[0] as ParagraphNode).id, 0)), 'Far ');
+		const xml = await partText(await exportDocxPackage(pkg, edited.blocks), 'word/document.xml');
+		expect(xml).toContain('Far ');
+		expect(xml).toContain('<w:tcW w:w="3333"');
+	});
+
 	it('serializes an inserted table and edits to an existing one', async () => {
 		const pkg = await openDocxPackage(RICH);
 		const title = paragraphAt(pkg, 0);

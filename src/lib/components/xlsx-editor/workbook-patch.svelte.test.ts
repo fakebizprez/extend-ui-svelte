@@ -206,6 +206,26 @@ describe('patchWorkbookBytes', () => {
 		expect(read(out, { type: 'array' }).Sheets.Notes?.B2).toBeUndefined();
 	});
 
+	it('gives a cell the format sort or fill moved there, with toolbar edits over it', async () => {
+		const original = fixture();
+		const before = await readWorkbookFormatting(original);
+		const out = await patchWorkbookBytes(original, [
+			{
+				name: 'Revenue',
+				cells: [
+					{ row: 0, col: 0, base: 2 },
+					{ row: 1, col: 0, base: 2, style: { bold: true } }
+				]
+			}
+		]);
+		const formatting = await readWorkbookFormatting(out);
+		expect(formatting.sheets.Revenue?.cellStyles['0:0']).toBe(2);
+		expect(formatting.styles[formatting.sheets.Revenue?.cellStyles['1:0'] ?? 0]).toEqual({
+			...before.styles[2],
+			bold: true
+		});
+	});
+
 	it('writes bold, alignment and fill edits as new cell formats over the old one', async () => {
 		const original = fixture();
 		const out = await patchWorkbookBytes(original, [

@@ -290,7 +290,9 @@ async function transformContext(lib: PdfLib, context: PDFContext, cipher: PdfCip
 			if (!cipher.encryptMetadata && object.dict.get(PDFName.of('Type')) === PDFName.of('Metadata')) continue;
 			context.assign(ref, PDFRawStream.of(object.dict, await crypt(cipher, cipher.streams, ref, object.getContents(), encrypt)));
 		} else {
-			await strings(object);
+			// An indirect string is replaced, not changed in place.
+			const next = await strings(object);
+			if (next !== object) context.assign(ref, next);
 		}
 	}
 }
@@ -368,11 +370,15 @@ interface ParserInternals {
  * Parse `bytes` with pdf-lib, keeping object streams aside: they are
  * encrypted, so they can only be read after the file key is known.
  */
-async function parseKeepingObjectStreams(lib: PdfLib, bytes: Uint8Array): Promise<{ context: PDFContext; objectStreams: [PDFRef, PDFRawStream][] }> {
+async function parseKeepingObjectStreams(
+	lib: PdfLib,
+	bytes: Uint8Array
+): Promise<{ context: PDFContext; parsed: (PDFRef | [PDFRef, PDFRawStream])[] }> {
 	const { PDFName, PDFRawStream } = lib;
 	const parser = lib.PDFParser.forBytesWithOptions(bytes);
 	const internals = parser as unknown as ParserInternals;
-	const objectStreams: [PDFRef, PDFRawStream][] = [];
+	// Objects and object streams in file order: in an updated file, a later copy of an object wins.
+	const parsed: (PDFRef | [PDFRef, PDFRawStream])[] = [];
 	// shortcut: replaces pdf-lib 1.17's private parseIndirectObject (same steps, minus parsing ObjStm);
 	// recheck it if pdf-lib is upgraded.
 	internals.parseIndirectObject = async function (this: ParserInternals) {
@@ -383,11 +389,14 @@ async function parseKeepingObjectStreams(lib: PdfLib, bytes: Uint8Array): Promis
 		this.matchKeyword(ENDOBJ);
 		const type = object instanceof PDFRawStream ? object.dict.lookup(PDFName.of('Type')) : undefined;
 		if (type === PDFName.of('XRef')) lib.PDFXRefStreamParser.forStream(object as PDFRawStream).parseIntoContext();
-		else if (type === PDFName.of('ObjStm')) objectStreams.push([ref, object as PDFRawStream]);
-		else this.context.assign(ref, object);
+		else if (type === PDFName.of('ObjStm')) parsed.push([ref, object as PDFRawStream]);
+		else {
+			this.context.assign(ref, object);
+			parsed.push(ref);
+		}
 		return ref;
 	};
-	return { context: await parser.parseDocument(), objectStreams };
+	return { context: await parser.parseDocument(), parsed };
 }
 
 /**
@@ -396,7 +405,7 @@ async function parseKeepingObjectStreams(lib: PdfLib, bytes: Uint8Array): Promis
  */
 export async function unlockPdf(bytes: Uint8Array, password: string): Promise<{ bytes: Uint8Array; security: PdfSourceSecurity | null }> {
 	const lib = await import('pdf-lib');
-	const { context, objectStreams } = await parseKeepingObjectStreams(lib, bytes);
+	const { context, parsed } = await parseKeepingObjectStreams(lib, bytes);
 	const encryptEntry = context.trailerInfo.Encrypt;
 	if (!encryptEntry) return { bytes, security: null };
 	const encrypt = context.lookup(encryptEntry, lib.PDFDict);
@@ -408,13 +417,18 @@ export async function unlockPdf(bytes: Uint8Array, password: string): Promise<{ 
 
 	await transformContext(lib, context, cipher, false, encryptEntry instanceof lib.PDFRef ? encryptEntry : undefined);
 	// Objects in object streams are not encrypted one by one: decrypt the stream, then read them.
-	// An object outside the streams is the newer copy, so it wins.
-	const outside = context.enumerateIndirectObjects();
-	for (const [ref, stream] of objectStreams) {
+	// Replayed in file order, so whichever copy of an object comes last wins, inside a stream or not.
+	const outside = new Map(context.enumerateIndirectObjects());
+	for (const entry of parsed) {
+		if (entry instanceof lib.PDFRef) {
+			const object = outside.get(entry);
+			if (object) context.assign(entry, object);
+			continue;
+		}
+		const [ref, stream] = entry;
 		const plain = lib.PDFRawStream.of(stream.dict, await crypt(cipher, cipher.streams, ref, stream.contents, false));
 		await lib.PDFObjectStreamParser.forStream(plain).parseIntoContext();
 	}
-	for (const [ref, object] of outside) context.assign(ref, object);
 
 	if (encryptEntry instanceof lib.PDFRef) context.delete(encryptEntry);
 	context.trailerInfo.Encrypt = undefined;

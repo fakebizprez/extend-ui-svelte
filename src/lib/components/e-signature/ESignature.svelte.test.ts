@@ -357,6 +357,25 @@ describe('ESignature fields', () => {
 		expect(click).toHaveBeenCalledTimes(1);
 	});
 
+	it('stamps the fields of the record it fetched, even if the record changes during the fetch', async () => {
+		const fetchMock = await stubPdfFetch();
+		stubDownloads();
+		const onSignedDownload = vi.fn();
+		const { rerender } = render(ESignature, { file: SRC, fileName: 'contract', fields: TWO_FIELDS, onSignedDownload });
+		await signWith(await overlay('buyer'));
+		await signWith(await overlay('seller'));
+		const pdf = (await blankPdfBytes()).slice().buffer as ArrayBuffer;
+		const loaded = { ok: true, arrayBuffer: async () => pdf };
+		let finish: (value: unknown) => void = () => {};
+		fetchMock.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+		await fireEvent.click(screen.getByRole('button', { name: 'Export signed PDF' }));
+		await rerender({ file: 'https://example.com/files/other.pdf', fileName: 'other', fields: [] });
+		finish(loaded);
+
+		await waitFor(() => expect(onSignedDownload).toHaveBeenCalledWith('contract-signed.pdf'));
+		expect((stampGate.calls.at(-1)![1] as SignatureField[]).map((field) => field.id)).toEqual(['buyer', 'seller']);
+	});
+
 	it('downloads the signed PDF from the viewer toolbar too', async () => {
 		const { names } = stubDownloads();
 		render(ESignature, { file: SRC });
