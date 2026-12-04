@@ -110,10 +110,13 @@
 		file too: each row's stored height and the sheet's default row height, with rows drawn at
 		least 16px tall as upstream does; rows are windowed by their offsets. Also read: hidden rows
 		and columns (drawn zero-size and skipped by the keyboard), rich text runs, and conditional
-		formats (cell value rules with constant operands, text, blank, error, top/bottom, average,
-		duplicate and unique rules, color scales and data bars, by priority with stopIfTrue; not
-		formula expressions, icon sets or date periods). Wrapped rows that store no height grow to
-		fit their text, like Excel's auto-fit (cells with their own wrap format; merged cells
+		formats (cell value and formula expression rules, text, blank, error, date period,
+		top/bottom, average, duplicate and unique rules, color scales, data bars and icon sets, by
+		priority with stopIfTrue). Formulas run on a small evaluator: same-sheet references and
+		ranges, arithmetic, comparisons and common functions such as AND, OR, IF, MOD, ROW, ISBLANK,
+		SEARCH, SUM and TODAY; a formula it cannot read formats nothing. Icons are drawn as colored
+		text glyphs at the cell's left edge. Wrapped rows that store no height grow to fit their
+		text, like Excel's auto-fit (cells wrapped by their own, row or column format; merged cells
 		skipped). Text that is not wrapped or merged spills over empty neighbor cells as in Excel:
 		right from left-aligned text, left from right-aligned, both ways when centered, within its
 		frozen pane.

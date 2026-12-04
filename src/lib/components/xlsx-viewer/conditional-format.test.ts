@@ -44,8 +44,11 @@ describe('evaluateConditionalFormats', () => {
 			'0:3'
 		]);
 		expect(hits(evaluate(values, [{ operator: 'equal', formulas: ['"ABC"'] }]))).toEqual(['0:3']);
-		// Formulas that are not constants (references, functions) are not evaluated.
-		expect(hits(evaluate(values, [{ operator: 'equal', formulas: ['$A$1'] }]))).toEqual([]);
+		// Operands that are references or formulas are evaluated, relative to the range's top-left.
+		expect(hits(evaluate(values, [{ operator: 'equal', formulas: ['$A$1'] }]))).toEqual(['0:0']);
+		expect(hits(evaluate([[1, 3], [5, 2]], [{ operator: 'greaterThan', formulas: ['$A1*2'] }]))).toEqual([
+			'0:1'
+		]);
 	});
 
 	it('matches text rules case-insensitively, and blanks and errors', () => {
@@ -132,11 +135,104 @@ describe('evaluateConditionalFormats', () => {
 		expect(stopped.get('0:0')?.style).toEqual({ bold: true });
 	});
 
+	it('evaluates formula expressions with references relative to the range top-left', () => {
+		const values = [
+			['Done', 120, 4],
+			['Open', 80, 7],
+			['done', 150, null]
+		];
+		const expression = (formula: string) =>
+			hits(evaluate(values, [{ type: 'expression', formulas: [formula] }]));
+		const wholeRows = (...rows: number[]) => rows.flatMap((row) => [`${row}:0`, `${row}:1`, `${row}:2`]);
+		// $A1 pins the column, so every cell of a matching row is formatted.
+		expect(expression('$A1="done"')).toEqual(wholeRows(0, 2));
+		expect(expression('AND($B1>100,$C1<>"")')).toEqual(wholeRows(0));
+		expect(expression('MOD(ROW(),2)=0')).toEqual(wholeRows(1));
+		expect(expression('OR(ISBLANK($C1),$C1>5)')).toEqual(wholeRows(1, 2));
+		expect(expression('$B1>=SUM($B$1:$B$3)/3')).toEqual(wholeRows(0, 2));
+		expect(expression('ISNUMBER(SEARCH("on",$A1))')).toEqual(wholeRows(0, 2));
+		expect(expression('IF(LEN($A1)>3,TRUE,FALSE)')).toEqual(wholeRows(0, 1, 2));
+		expect(expression('IFERROR(1/0,TRUE)')).toEqual(wholeRows(0, 1, 2));
+		// Text results, errors and functions the evaluator does not know format nothing.
+		expect(expression('$A1')).toEqual([]);
+		expect(expression('1/0')).toEqual([]);
+		expect(expression('VLOOKUP(A1,$A$1:$B$3,2,FALSE)>1')).toEqual([]);
+		expect(expression('Sheet2!A1>0')).toEqual([]);
+	});
+
+	it('matches dates in time periods counted from today', () => {
+		// Today is Tuesday 2025-12-09 (serial 46000); weeks run Sunday to Saturday.
+		const today = new Date(2025, 11, 9, 15, 30);
+		const dates = [
+			46000.75, // today
+			45999, // yesterday
+			46001, // tomorrow
+			45994, // Wed Dec 3
+			45993, // Tue Dec 2, a week ago
+			45997, // Sat Dec 6
+			46004, // Sat Dec 13
+			46005, // Sun Dec 14
+			45991, // Sun Nov 30
+			46022, // Dec 31
+			46023, // Jan 1 2026
+			'46000',
+			null
+		];
+		const rule = (timePeriod: string): XlsxConditionalRule => ({
+			type: 'timePeriod',
+			timePeriod,
+			priority: 1,
+			ranges: [range(0, 0, dates.length - 1, 0)],
+			formulas: [],
+			style: HIT
+		});
+		const period = (timePeriod: string) =>
+			hits(
+				evaluateConditionalFormats([rule(timePeriod)], (row) => dates[row] ?? null, dates.length, 1, today)
+			).map((key) => Number(key.split(':')[0]));
+		expect(period('today')).toEqual([0]);
+		expect(period('yesterday')).toEqual([1]);
+		expect(period('tomorrow')).toEqual([2]);
+		expect(period('last7Days')).toEqual([0, 1, 3, 5]);
+		expect(period('thisWeek')).toEqual([0, 1, 2, 6]);
+		expect(period('lastWeek')).toEqual([3, 4, 5, 8]);
+		expect(period('nextWeek')).toEqual([7]);
+		expect(period('thisMonth')).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 9]);
+		expect(period('lastMonth')).toEqual([8]);
+		expect(period('nextMonth')).toEqual([10]);
+	});
+
+	it('picks icon set icons by threshold, with gte, reverse and showValue', () => {
+		const values = [[0], [32], [33], [67], [100], ['x']];
+		const icons = (rule: Partial<XlsxConditionalRule>) => {
+			const result = evaluate(values, [{ type: 'iconSet', style: undefined, ...rule }]);
+			return values.map((_, row) => result.get(`${row}:0`)?.icon ?? null);
+		};
+		const indexes = (rule: Partial<XlsxConditionalRule>) => icons(rule).map((icon) => icon?.index ?? null);
+		const thresholds = [
+			{ type: 'percent', value: '0' },
+			{ type: 'percent', value: '33' },
+			{ type: 'percent', value: '67' }
+		];
+		expect(indexes({ iconSet: '3Arrows', thresholds })).toEqual([0, 0, 1, 2, 2, null]);
+		expect(icons({ iconSet: '3Arrows', thresholds })[0]).toEqual({ set: '3Arrows', index: 0, count: 3 });
+		const strict = thresholds.map((threshold) => ({ ...threshold, gte: false }));
+		expect(indexes({ iconSet: '3Arrows', thresholds: strict })).toEqual([0, 0, 0, 1, 2, null]);
+		expect(indexes({ iconSet: '3Arrows', thresholds, reverse: true })).toEqual([2, 2, 1, 0, 0, null]);
+		// Without an iconSet name Excel uses 3TrafficLights1; showValue=0 hides the number.
+		expect(icons({ thresholds, showValue: false })[4]).toEqual({
+			set: '3TrafficLights1',
+			index: 2,
+			count: 3,
+			hideValue: true
+		});
+	});
+
 	it('skips rule types it cannot evaluate and clamps ranges to the sheet', () => {
 		const result = evaluate(
 			[[1]],
 			[
-				{ type: 'expression', formulas: ['A1>0'] },
+				{ type: 'unknownRule', formulas: ['A1>0'] },
 				{ type: 'containsBlanks', ranges: [range(0, 0, 1048575, 16383)] }
 			]
 		);

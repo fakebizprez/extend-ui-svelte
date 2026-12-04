@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
+import JSZip from 'jszip';
 import { utils, write } from 'xlsx';
 import XlsxViewer from './XlsxViewer.svelte';
 import XlsxEditor from '../xlsx-editor/XlsxEditor.svelte';
@@ -1049,6 +1050,23 @@ describe('XlsxViewer hidden rows, conditional formats, rich text, spill and sele
 		);
 	});
 
+	it('draws icon sets and formula expression rules', async () => {
+		const { container } = await renderFeatures();
+		// D2:D6 3Arrows on growth: South falls, North sits in the middle third, Central rises.
+		const icon = (ref: string) => cell(container, ref)?.querySelector<HTMLElement>('.xlsx-cell-icon');
+		expect(icon('D3')?.textContent).toBe('↓');
+		expect(icon('D2')?.textContent).toBe('→');
+		expect(icon('D6')?.textContent).toBe('↑');
+		expect(icon('D6')?.style.color).toBe('rgb(58, 158, 74)');
+		expect(icon('D6')).toHaveAttribute('aria-hidden', 'true');
+		expect(cell(container, 'D6')).toHaveTextContent('40.6%');
+		expect(icon('B2')).toBeNull();
+		// A2:A6 formatted where $E2="On track".
+		expect(cell(container, 'A2')?.style.backgroundColor).toBe('rgb(198, 239, 206)');
+		expect(cell(container, 'A6')?.style.backgroundColor).toBe('rgb(198, 239, 206)');
+		expect(cell(container, 'A3')?.style.backgroundColor).toBe('');
+	});
+
 	it('renders rich text runs with their own fonts', async () => {
 		const { container } = await renderFeatures();
 		const runs = [...(cell(container, 'A11')?.querySelectorAll<HTMLElement>('.xlsx-run') ?? [])];
@@ -1078,6 +1096,44 @@ describe('XlsxViewer hidden rows, conditional formats, rich text, spill and sele
 		expect(rowStyle(container, 7)).toContain('height: 20px');
 	});
 
+	it('grows rows for text wrapped by its column or row style', async () => {
+		const long = 'Text long enough to need several lines in a default-width column';
+		const workbook = utils.book_new();
+		utils.book_append_sheet(
+			workbook,
+			utils.aoa_to_sheet([
+				['short', long],
+				[long, 'x'],
+				['plain', 'plain']
+			]),
+			'Wrap'
+		);
+		const zip = await JSZip.loadAsync(write(workbook, { type: 'array', bookType: 'xlsx' }));
+		// Column B and row 2 carry a wrap style (xf 1); the cells have none of their own.
+		zip.file(
+			'xl/styles.xml',
+			`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" applyAlignment="1"><alignment wrapText="1"/></xf></cellXfs></styleSheet>`
+		);
+		const sheet = (await zip.file('xl/worksheets/sheet1.xml')?.async('string')) ?? '';
+		zip.file(
+			'xl/worksheets/sheet1.xml',
+			sheet
+				.replace(
+					'<sheetData>',
+					'<sheetFormatPr defaultRowHeight="15"/><cols><col min="2" max="2" width="9" style="1"/></cols><sheetData>'
+				)
+				.replace('<row r="2"', '<row r="2" s="1" customFormat="1"')
+		);
+		const data = await zip.generateAsync({ type: 'uint8array' });
+		const { container } = render(XlsxViewer, { ...DARK, data });
+		await screen.findAllByRole('gridcell', { name: 'plain' });
+		const heightOf = (index: number) =>
+			parseFloat(/height: ([\d.]+)px/.exec(rowStyle(container, index))?.[1] ?? '0');
+		expect(heightOf(0)).toBeGreaterThan(20);
+		expect(heightOf(1)).toBeGreaterThan(20);
+		expect(heightOf(2)).toBe(20);
+	});
+
 	it('resizes rows from the keyboard, by dragging and by double-click to fit', async () => {
 		const { container } = await renderFeatures();
 		const handle = screen.getByRole('separator', { name: 'Resize row 2' });
@@ -1104,7 +1160,8 @@ describe('XlsxViewer hidden rows, conditional formats, rich text, spill and sele
 		expect(cell(container, 'D2')).toHaveTextContent('25.0%');
 		await fireEvent.click(cell(container, 'A2')!);
 		await fireEvent.keyDown(grid(), { key: '`', ctrlKey: true });
-		expect(cell(container, 'D2')).toHaveTextContent('=C2/B2-1');
+		// The formula alone, without D2's icon set arrow, as Excel's formula view.
+		expect(cell(container, 'D2')?.textContent).toBe('=C2/B2-1');
 		expect(cell(container, 'B7')).toHaveTextContent('=SUM(B2:B6)');
 		expect(cell(container, 'A2')).toHaveTextContent('North');
 

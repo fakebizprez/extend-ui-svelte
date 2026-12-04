@@ -70,11 +70,13 @@ export interface XlsxTextRun {
 	font?: XlsxCellStyle;
 }
 
-/** One threshold of a color scale or data bar (`<cfvo>`). */
+/** One threshold of a color scale, data bar or icon set (`<cfvo>`). */
 export interface XlsxConditionalThreshold {
 	/** min, max, num, percent, percentile or formula. */
 	type: string;
 	value?: string;
+	/** False when an icon set threshold is exclusive (`gte="0"`). */
+	gte?: boolean;
 }
 
 /** One conditional formatting rule (`<cfRule>`) and the ranges it covers. */
@@ -98,10 +100,18 @@ export interface XlsxConditionalRule {
 	/** False for below-average rules; Excel's default is true. */
 	aboveAverage?: boolean;
 	equalAverage?: boolean;
-	/** Color scale and data bar thresholds. */
+	/** Color scale, data bar and icon set thresholds. */
 	thresholds?: XlsxConditionalThreshold[];
 	/** Color scale stops, or the data bar color. `#rrggbb`. */
 	colors?: string[];
+	/** Period of a timePeriod rule: today, yesterday, last7Days, thisMonth, ... */
+	timePeriod?: string;
+	/** Icon set name (3Arrows, 3TrafficLights1, ...); Excel's default is 3TrafficLights1. */
+	iconSet?: string;
+	/** Icon set order flipped. */
+	reverse?: boolean;
+	/** False when an icon set or data bar hides the cell's value. */
+	showValue?: boolean;
 }
 
 /** An Excel table (ListObject) on a sheet. */
@@ -488,16 +498,24 @@ function parseConditionalRule(
 	const above = boolAttr(rule, 'aboveAverage');
 	if (above !== undefined) parsed.aboveAverage = above;
 	if (boolAttr(rule, 'equalAverage')) parsed.equalAverage = true;
-	const scale = child(rule, 'colorScale') ?? child(rule, 'dataBar');
+	const period = rule.getAttribute('timePeriod');
+	if (period) parsed.timePeriod = period;
+	const scale = child(rule, 'colorScale') ?? child(rule, 'dataBar') ?? child(rule, 'iconSet');
 	if (scale) {
 		parsed.thresholds = children(scale, 'cfvo').map((cfvo) => {
 			const type = cfvo.getAttribute('type') ?? 'num';
 			const value = cfvo.getAttribute('val');
-			return value === null ? { type } : { type, value };
+			const threshold: XlsxConditionalThreshold = value === null ? { type } : { type, value };
+			if (boolAttr(cfvo, 'gte') === false) threshold.gte = false;
+			return threshold;
 		});
 		parsed.colors = children(scale, 'color')
 			.map((color) => resolveColor(color, context))
 			.filter((color): color is string => Boolean(color));
+		const iconSet = scale.getAttribute('iconSet');
+		if (iconSet) parsed.iconSet = iconSet;
+		if (boolAttr(scale, 'reverse')) parsed.reverse = true;
+		if (boolAttr(scale, 'showValue') === false) parsed.showValue = false;
 	}
 	return parsed;
 }

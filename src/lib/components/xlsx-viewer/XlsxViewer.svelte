@@ -30,15 +30,19 @@
 	  sheet's default row height, with rows drawn at least 16px tall as
 	  upstream does; rows are windowed by their offsets. Also read: hidden
 	  rows and columns (drawn zero-size and skipped by the keyboard), rich
-	  text runs, and conditional formats (cell value rules with constant
-	  operands, text, blank, error, top/bottom, average, duplicate and unique
-	  rules, color scales and data bars, by priority with stopIfTrue; not
-	  formula expressions, icon sets or date periods). Wrapped rows that
-	  store no height grow to fit their text, like Excel's auto-fit (cells
-	  with their own wrap format; merged cells skipped). Text that is not
-	  wrapped or merged spills over empty neighbor cells as in Excel: right
-	  from left-aligned text, left from right-aligned, both ways when
-	  centered, within its frozen pane.
+	  text runs, and conditional formats (cell value and formula expression
+	  rules, text, blank, error, date period, top/bottom, average, duplicate
+	  and unique rules, color scales, data bars and icon sets, by priority
+	  with stopIfTrue). Formulas run on a small evaluator: same-sheet
+	  references and ranges, arithmetic, comparisons and common functions
+	  (AND, OR, IF, MOD, ROW, ISBLANK, SEARCH, SUM, TODAY and others; see
+	  conditional-format.ts); a formula it cannot read formats nothing. Icons
+	  are drawn as colored text glyphs at the cell's left edge. Wrapped rows
+	  that store no height grow to fit their text, like Excel's auto-fit
+	  (cells wrapped by their own, row or column format; merged cells
+	  skipped). Text that is not wrapped or merged spills over empty neighbor
+	  cells as in Excel: right from left-aligned text, left from
+	  right-aligned, both ways when centered, within its frozen pane.
 	- Zoom and search follow upstream: zoom steps through 10% to 400% and
 	  resets to 100% for each workbook (the zoom picker is a native select);
 	  "Search workbook" finds text in every sheet's shown values and formulas
@@ -89,7 +93,11 @@
 	import WorkbookTableHeaderMenu, {
 		type XlsxTableHeaderMenuRenderProps
 	} from './WorkbookTableHeaderMenu.svelte';
-	import { evaluateConditionalFormats, type ConditionalCellFormat } from './conditional-format.js';
+	import {
+		evaluateConditionalFormats,
+		iconGlyph,
+		type ConditionalCellFormat
+	} from './conditional-format.js';
 	import {
 		clipboardHtml,
 		clipboardText,
@@ -353,9 +361,9 @@
 	let measurer: MeasureText | null = null;
 	/**
 	 * Unzoomed heights that wrapped text needs in rows the file gives no
-	 * height, like Excel's auto-fit row height.
-	 * shortcut: only cells with their own wrap format count, not wrap set on
-	 * a whole row or column, and merged cells are skipped as Excel does.
+	 * height, like Excel's auto-fit row height. A cell wraps by its own
+	 * format, else its row's, else its column's; merged cells are skipped as
+	 * Excel does.
 	 */
 	function fittedRowHeights(
 		grid: XlsxSheetGrid,
@@ -364,18 +372,22 @@
 	): Record<number, number> {
 		const styles = workbookCache?.formatting.styles ?? [];
 		const fitted: Record<number, number> = {};
-		for (const [key, index] of Object.entries(format.cellStyles)) {
-			const style = styles[index];
-			if (!style?.wrap) continue;
-			const [row, col] = key.split(':').map(Number) as [number, number];
+		if (!styles.some((style) => style?.wrap)) return fitted;
+		for (const [row, values] of grid.values.entries()) {
 			if (grid.rowHeights[row] !== undefined) continue;
-			if (format.merges.some((m) => row >= m.startRow && row <= m.endRow && col >= m.startCol && col <= m.endCol)) continue;
-			const text = displayText(grid, row, col);
-			if (!text) continue;
-			measurer ??= createTextMeasurer();
-			const width = columnWidthOf(format, resizedCols, col) - cellTextInset(style);
-			const lines = wrappedLineCount(text, width, cellFont(style), measurer);
-			fitted[row] = Math.max(fitted[row] ?? 0, wrappedRowHeight(lines, cellFontSize(style)));
+			for (const col of values.keys()) {
+				const style = styles[cellStyleIndex(format, row, col)];
+				if (!style?.wrap) continue;
+				if (format.merges.some((m) => row >= m.startRow && row <= m.endRow && col >= m.startCol && col <= m.endCol)) continue;
+				const text = displayText(grid, row, col);
+				if (!text) continue;
+				measurer ??= createTextMeasurer();
+				const width = columnWidthOf(format, resizedCols, col) - cellTextInset(style);
+				const lines = wrappedLineCount(text, width, cellFont(style), measurer);
+				// One line fits the default height, so a wrap column does not grow every row.
+				if (lines < 2) continue;
+				fitted[row] = Math.max(fitted[row] ?? 0, wrappedRowHeight(lines, cellFontSize(style)));
+			}
 		}
 		return fitted;
 	}
@@ -600,6 +612,8 @@
 		spill?: { width: number; side: 'left' | 'right' | 'both' };
 		/** The Excel table header this cell is, for its column menu. */
 		header?: { table: (typeof sheetFormat.tables)[number]; index: number };
+		/** A conditional format icon set icon, drawn at the cell's left edge. */
+		icon?: { glyph: string; color: string };
 	}
 
 	/** How far text in a cell can spill into empty neighbours, as Excel draws it. */
@@ -679,14 +693,17 @@
 				const percent = cf.dataBar.percent;
 				parts.push(`background-image: linear-gradient(90deg, ${bar} ${percent}%, transparent ${percent}%)`);
 			}
-			const text = shownText(grid, row, col);
 			const formulaShown = showFormulas && grid.formulas[key] !== undefined;
+			// Formula view shows the formula, without the icon, as Excel does.
+			const icon = formulaShown ? undefined : cf?.icon;
+			const hideValue = Boolean(icon?.hideValue);
+			const text = hideValue ? '' : shownText(grid, row, col);
 			// Formulas are left-aligned in formula display mode, as in Excel.
 			const justify =
 				view?.justify ?? (formulaShown ? 'flex-start' : generalJustify(values[col]));
 			parts.push(alignmentCss(justify, view?.align));
 			const wrap = Boolean(view?.wrap);
-			const richRuns = formulaShown ? undefined : sheetFormat.richText[key];
+			const richRuns = formulaShown || hideValue ? undefined : sheetFormat.richText[key];
 			// Only text spills (numbers never do), and not from wrapped or merged cells.
 			const spills =
 				text !== '' &&
@@ -705,7 +722,8 @@
 				frozen,
 				runs: richRuns?.map((run) => ({ text: run.text, css: cellStyleView(run.font, scale).css })),
 				spill: spills ? spillOf(grid, row, col, justify) : undefined,
-				header: tableHeaders.get(key)
+				header: tableHeaders.get(key),
+				icon: icon ? iconGlyph(icon) : undefined
 			});
 		}
 		return cells;
@@ -1529,6 +1547,7 @@
 					class:wrap={cell.wrap}
 					class:spill={cell.spill !== undefined}
 					class:table-header={cell.header !== undefined}
+					class:has-icon={cell.icon !== undefined}
 					aria-selected={isActive || inRange}
 					aria-colspan={cell.colSpan > 1 ? cell.colSpan : undefined}
 					aria-rowspan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
@@ -1539,7 +1558,11 @@
 					onpointerenter={(event) => extendCellDrag(event, index, cell.col)}
 					onclick={(event) => selectCell(index, cell.col, event.shiftKey)}
 				>
-					<span
+					{#if cell.icon}<span
+							class="xlsx-cell-icon"
+							aria-hidden="true"
+							style={`color: ${cell.icon.color}`}>{cell.icon.glyph}</span
+						>{/if}<span
 						class="xlsx-cell-text"
 						style={cell.spill ? `width: ${cell.spill.width}px` : undefined}
 						>{#if cell.runs}{#each cell.runs as run, runIndex (runIndex)}<span
@@ -2455,6 +2478,23 @@
 
 	.xlsx-cell.table-header {
 		gap: 0.25rem;
+	}
+
+	/* Icon set icons sit at the cell's left edge, as in Excel, whatever the text alignment. */
+	.xlsx-cell.has-icon {
+		padding-left: calc(var(--xlsx-cell-padding) + 1.25em);
+	}
+
+	.xlsx-cell.has-icon:not(.frozen) {
+		position: relative;
+	}
+
+	.xlsx-cell-icon {
+		position: absolute;
+		left: var(--xlsx-cell-padding);
+		top: 50%;
+		transform: translateY(-50%);
+		line-height: 1;
 	}
 
 	.xlsx-cell.table-header .xlsx-cell-text {

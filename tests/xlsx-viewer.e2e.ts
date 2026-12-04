@@ -508,7 +508,8 @@ test('xlsx-viewer resizes rows, shows formulas, selects and copies ranges', asyn
 	await page.keyboard.press('Control+Backquote');
 	await expect(cell('D2')).toHaveText('=C2/B2-1');
 	await page.keyboard.press('Control+Backquote');
-	await expect(cell('D2')).toHaveText('25.0%');
+	// D2 also carries the fixture's icon set arrow, outside its text.
+	await expect(cell('D2').locator('.xlsx-cell-text')).toHaveText('25.0%');
 
 	await cell('A2').click();
 	await cell('B3').click({ modifiers: ['Shift'] });

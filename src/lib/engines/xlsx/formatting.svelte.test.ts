@@ -278,6 +278,36 @@ describe('hidden rows and columns, conditional formats, rich text and tables', (
 		]);
 	});
 
+	it('reads icon sets and time period rules', () => {
+		const sheet = parseSheetFormatting(
+			`<worksheet ${NS}><sheetData/>
+				<conditionalFormatting sqref="A1:A5"><cfRule type="iconSet" priority="1"><iconSet iconSet="3Arrows" reverse="1" showValue="0"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="num" val="50" gte="0"/></iconSet></cfRule></conditionalFormatting>
+				<conditionalFormatting sqref="B1:B5"><cfRule type="timePeriod" dxfId="0" priority="2" timePeriod="last7Days"><formula>AND(TODAY()-FLOOR(B1,1)&lt;=6,FLOOR(B1,1)&lt;=TODAY())</formula></cfRule></conditionalFormatting>
+			</worksheet>`,
+			{ dxfs: [{ bold: true }] }
+		);
+		expect(sheet.conditionalFormats[0]).toEqual({
+			type: 'iconSet',
+			priority: 1,
+			ranges: [{ startRow: 0, startCol: 0, endRow: 4, endCol: 0 }],
+			formulas: [],
+			thresholds: [
+				{ type: 'percent', value: '0' },
+				{ type: 'percent', value: '33' },
+				{ type: 'num', value: '50', gte: false }
+			],
+			colors: [],
+			iconSet: '3Arrows',
+			reverse: true,
+			showValue: false
+		});
+		expect(sheet.conditionalFormats[1]).toMatchObject({
+			type: 'timePeriod',
+			timePeriod: 'last7Days',
+			style: { bold: true }
+		});
+	});
+
 	it('reads rich text runs from shared strings and inline strings', () => {
 		const shared = parseSharedStrings(`<sst ${NS}>
 			<si><t>plain</t></si>
@@ -309,6 +339,8 @@ describe('hidden rows and columns, conditional formats, rich text and tables', (
 			'cellIs',
 			'containsText',
 			'colorScale',
+			'iconSet',
+			'expression',
 			'dataBar'
 		]);
 		expect(pipeline?.conditionalFormats[1]).toMatchObject({

@@ -1,7 +1,8 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Generates tests/fixtures/features.xlsx: one "Pipeline" sheet with a hidden
 // row (4) and column (F), conditional formats (cellIs, containsText, a color
-// scale and a data bar, each with dxf styles where Excel uses them), a rich
+// scale, a data bar, an icon set and a formula expression, each with dxf
+// styles where Excel uses them), a rich
 // text shared string, long text that spills into empty neighbours (left and
 // right aligned), a wrapped cell in a row that stores no height, and
 // formulas with cached values; and an "Orders" sheet holding an Excel table
@@ -159,6 +160,8 @@ const SHEET = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <conditionalFormatting sqref="B2:C6"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>1000</formula></cfRule></conditionalFormatting>
   <conditionalFormatting sqref="E2:E6"><cfRule type="containsText" dxfId="1" priority="2" operator="containsText" text="Late"><formula>NOT(ISERROR(SEARCH("Late",E2)))</formula></cfRule></conditionalFormatting>
   <conditionalFormatting sqref="G2:G6"><cfRule type="colorScale" priority="3"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFF8696B"/><color rgb="FF63BE7B"/></colorScale></cfRule></conditionalFormatting>
+  <conditionalFormatting sqref="D2:D6"><cfRule type="iconSet" priority="5"><iconSet iconSet="3Arrows"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet></cfRule></conditionalFormatting>
+  <conditionalFormatting sqref="A2:A6"><cfRule type="expression" dxfId="0" priority="6"><formula>$E2="On track"</formula></cfRule></conditionalFormatting>
   <conditionalFormatting sqref="H2:H6"><cfRule type="dataBar" priority="4"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>
 </worksheet>`;
 
