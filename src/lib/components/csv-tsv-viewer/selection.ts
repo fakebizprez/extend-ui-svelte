@@ -27,7 +27,8 @@ export function rangeContains(range: CellRange, row: number, col: number): boole
 	return row >= range.start.row && row <= range.end.row && col >= range.start.col && col <= range.end.col;
 }
 
-function columnLetters(index: number): string {
+/** Zero-based column index to spreadsheet letters (0 is A, 26 is AA). */
+export function columnLetters(index: number): string {
 	let letters = '';
 	for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
 		letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;

@@ -39,6 +39,7 @@
 	import {
 		clipboardHtml,
 		clipboardText,
+		columnLetters,
 		moveCell,
 		normalizeRange,
 		rangeAddress,
@@ -69,15 +70,6 @@
 
 	const SEARCH_DEBOUNCE_MS = 300;
 	const UPLOAD_ACCEPT = '.csv,.tsv,text/csv,text/tab-separated-values';
-
-	/** Zero-based column index to spreadsheet letters (0 is A, 26 is AA). */
-	function columnIndexToLetter(index: number): string {
-		let letters = '';
-		for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
-			letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;
-		}
-		return letters;
-	}
 
 	interface SearchResult {
 		row: number;
@@ -806,7 +798,7 @@
 						<div data-testid="search-result-label">{resultLabel}</div>
 						{#if activeResult}
 							<div data-testid="search-result-address">
-								{parsed.headers[activeResult.col] ?? `Column ${activeResult.col + 1}`}!{columnIndexToLetter(
+								{parsed.headers[activeResult.col] ?? `Column ${activeResult.col + 1}`}!{columnLetters(
 									activeResult.col
 								)}{activeResult.row + 1}
 							</div>
