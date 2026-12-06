@@ -110,7 +110,8 @@ export function downloadXlsxBytes(bytes: Uint8Array, fileName: string): boolean 
 		document.body.appendChild(anchor);
 		anchor.click();
 		anchor.remove();
-		URL.revokeObjectURL(url);
+		// Revoked after the click is handled: some browsers start the download later.
+		setTimeout(() => URL.revokeObjectURL(url), 0);
 		return true;
 	} catch {
 		// Non-browser DOMs (jsdom under Node) expose createObjectURL but reject

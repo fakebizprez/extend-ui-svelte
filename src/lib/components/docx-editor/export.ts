@@ -18,6 +18,7 @@ import {
 	A_NS,
 	childElements,
 	firstChild,
+	canTrackChange,
 	isPristine,
 	listParagraphs,
 	PIC_NS,
@@ -35,6 +36,7 @@ import {
 	type Inline,
 	type LinkMark,
 	type ParagraphNode,
+	type ListProps,
 	type ParagraphProps,
 	type RunStyle,
 	type TableCell,
@@ -392,8 +394,8 @@ interface NewImage {
 interface Writer {
 	pkg: DocxPackage;
 	doc: XMLDocument;
-	/** w:numId for new lists of each kind. */
-	numIds: Partial<Record<'bullet' | 'number', string>>;
+	/** w:numId for new lists, by newListKey. */
+	numIds: Partial<Record<string, string>>;
 	newImages: Map<string, NewImage>;
 	/** Relationship ids of links made in the editor, by address. */
 	newLinks: Map<string, string>;
@@ -464,9 +466,14 @@ function serializeXml(doc: Document, declaration: string): string {
 
 // --- Paragraph and run properties --------------------------------------------
 
+/** Which numbering definition a list without a w:numId gets: one per editor list, else one per kind. */
+function newListKey(list: ListProps): string {
+	return list.listKey ? `list:${list.listKey}` : list.kind;
+}
+
 function sameList(a: ParagraphProps['list'], b: ParagraphProps['list']): boolean {
 	if (!a || !b) return a === b;
-	return a.kind === b.kind && a.numId === b.numId && a.ilvl === b.ilvl;
+	return a.kind === b.kind && a.numId === b.numId && a.ilvl === b.ilvl && a.listKey === b.listKey;
 }
 
 function patchParagraphProps(writer: Writer, pPr: Element, props: ParagraphProps, base: ParagraphProps): void {
@@ -480,7 +487,7 @@ function patchParagraphProps(writer: Writer, pPr: Element, props: ParagraphProps
 	}
 	if (!sameList(props.list, base.list)) {
 		removeChildren(pPr, 'numPr');
-		const numId = props.list && (props.list.numId ?? writer.numIds[props.list.kind]);
+		const numId = props.list && (props.list.numId ?? writer.numIds[newListKey(props.list)]);
 		if (props.list && numId) {
 			const doc = pPr.ownerDocument;
 			insertOrdered(
@@ -784,10 +791,12 @@ function writeInlines(writer: Writer, paragraph: Element, inlines: readonly Inli
 			link = inline.link ? linkElement(writer, inline.link) : null;
 			if (link) paragraph.appendChild(link);
 		}
-		const key = inline.change ? `${inline.change.kind}:${inline.change.id}:${inline.change.author}` : undefined;
+		// w:ins and w:del hold run content only: paragraph-level fields and the like stay outside.
+		const tracked = inline.change && canTrackChange(inline) ? inline.change : undefined;
+		const key = tracked ? `${tracked.kind}:${tracked.id}:${tracked.author}` : undefined;
 		if (key !== changeKey) {
 			changeKey = key;
-			change = inline.change ? changeElement(doc, inline.change) : null;
+			change = tracked ? changeElement(doc, tracked) : null;
 			if (change) (link ?? paragraph).appendChild(change);
 		}
 		const container = change ?? link ?? paragraph;
@@ -802,12 +811,24 @@ function writeInlines(writer: Writer, paragraph: Element, inlines: readonly Inli
 
 // --- Blocks ------------------------------------------------------------------
 
+/** Writes a tracked paragraph mark as w:pPr/w:rPr/w:ins or w:del, replacing the one read from the file. */
+function syncParagraphMark(doc: Document, pPr: Element, mark: ChangeMark | undefined): void {
+	const rPr = firstChild(pPr, 'rPr');
+	if (rPr) {
+		removeChildren(rPr, 'ins');
+		removeChildren(rPr, 'del');
+		if (!mark && !rPr.firstElementChild && rPr.attributes.length === 0) rPr.remove();
+	}
+	if (mark) insertOrdered(ensureChild(pPr, 'rPr', PPR_ORDER), changeElement(doc, mark), RPR_ORDER);
+}
+
 function writeParagraph(writer: Writer, paragraph: ParagraphNode): Element {
 	const { doc } = writer;
 	const p = wEl(doc, 'p');
 	if (paragraph.source) copyAttributes(paragraph.source, p);
 	const pPr = paragraph.pPr ? (doc.importNode(paragraph.pPr, true) as Element) : wEl(doc, 'pPr');
 	patchParagraphProps(writer, pPr, paragraph.props, paragraph.baseProps ?? {});
+	syncParagraphMark(doc, pPr, paragraph.mark);
 	if (pPr.firstElementChild || pPr.attributes.length > 0) p.appendChild(pPr);
 	writeInlines(writer, p, paragraph.inlines);
 	return p;
@@ -959,19 +980,20 @@ interface PartEdits {
 
 /** Creates numbering definitions for lists that do not have a w:numId yet. */
 async function prepareNumbering(writer: Writer, blocks: readonly BlockNode[], edits: PartEdits): Promise<void> {
-	const kinds = new Set<'bullet' | 'number'>();
+	// One definition (abstractNum and num) per new list, so each counts from 1.
+	const lists = new Map<string, 'bullet' | 'number'>();
 	for (const ref of listParagraphs(blocks)) {
 		const list = ref.paragraph.props.list;
-		if (list && !list.numId) kinds.add(list.kind);
+		if (list && !list.numId) lists.set(newListKey(list), list.kind);
 	}
-	if (kinds.size === 0) return;
+	if (lists.size === 0) return;
 	const { pkg } = writer;
 	const rel = [...pkg.rels.values()].find((entry) => entry.type === NUMBERING_REL && !entry.external);
 	// An unreferenced numbering.xml is not the document's: add a new part instead.
 	const path = rel ? resolvePartPath(pkg.documentPath, rel.target) : freePartPath(writer, 'numbering', 'xml');
 	const text = rel ? await readPart(pkg.zip, path) : null;
 	const numbering = parseXmlText(text ?? `<w:numbering xmlns:w="${W_NS}"/>`);
-	for (const kind of kinds) writer.numIds[kind] = addNumberingDefinition(numbering, kind);
+	for (const [key, kind] of lists) writer.numIds[key] = addNumberingDefinition(numbering, kind);
 	edits.parts.set(path, serializeXml(numbering, declarationOf(text)));
 	if (!rel) {
 		const target = path.slice(documentFolder(pkg).length);

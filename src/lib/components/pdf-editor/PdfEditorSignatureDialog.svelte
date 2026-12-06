@@ -51,6 +51,7 @@
 	});
 	let typed: Record<PdfEditorSignatureKind, string> = $state({ signature: '', initials: '' });
 	let uploadError = $state('');
+	let padError = $state('');
 	let dragging = $state(false);
 
 	const canSave = $derived(Boolean(results.signature || results.initials));
@@ -80,15 +81,21 @@
 			let cancelled = false;
 			let instance: SignaturePadType | null = null;
 			const ratio = Math.max(window.devicePixelRatio || 1, 1);
-			void import('signature_pad').then(({ default: SignaturePad }) => {
-				if (cancelled || !canvas.getContext('2d')) return;
-				canvas.width = Math.max(1, canvas.offsetWidth) * ratio;
-				canvas.height = Math.max(1, canvas.offsetHeight) * ratio;
-				canvas.getContext('2d')?.scale(ratio, ratio);
-				instance = new SignaturePad(canvas, { penColor: color, minWidth: 1.5, maxWidth: 3 });
-				instance.addEventListener('endStroke', () => setResult(kind, cropCanvas(canvas, ratio)));
-				pads[kind] = instance;
-			});
+			import('signature_pad')
+				.then(({ default: SignaturePad }) => {
+					if (cancelled || !canvas.getContext('2d')) return;
+					canvas.width = Math.max(1, canvas.offsetWidth) * ratio;
+					canvas.height = Math.max(1, canvas.offsetHeight) * ratio;
+					canvas.getContext('2d')?.scale(ratio, ratio);
+					instance = new SignaturePad(canvas, { penColor: color, minWidth: 1.5, maxWidth: 3 });
+					instance.addEventListener('endStroke', () => setResult(kind, cropCanvas(canvas, ratio)));
+					pads[kind] = instance;
+				})
+				.catch((error: unknown) => {
+					if (cancelled) return;
+					console.error('[PdfEditor] could not load signature_pad', error);
+					padError = 'The drawing pad could not be loaded. Type or upload a signature instead.';
+				});
 			return () => {
 				cancelled = true;
 				instance?.off();
@@ -264,6 +271,9 @@
 	{/each}
 	{#if uploadError}
 		<p class="pdf-editor-sign-error" role="alert">{uploadError}</p>
+	{/if}
+	{#if padError && tab === 'draw'}
+		<p class="pdf-editor-sign-error" role="alert">{padError}</p>
 	{/if}
 
 	<div class="pdf-editor-sign-row pdf-editor-sign-options">

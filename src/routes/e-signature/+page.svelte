@@ -228,8 +228,8 @@
 			upstream's PDF editor (drawn in an <em>Add initials</em> dialog) and date fields its
 			"Click to add today's date" tool (<code>toLocaleDateString()</code>, overridable with
 			<code>formatDate</code>). Confirming a signature also fills empty date fields. Dates are
-			stamped as Helvetica text; text the standard PDF font cannot encode falls back to the ISO
-			signing date.
+			stamped as Helvetica text; if a date holds text the standard PDF font cannot encode, the
+			export stops with an error naming the field rather than stamping different text.
 		</li>
 		<li>
 			Port addition: signers. Upstream's block has a single implicit signer. A

@@ -589,6 +589,11 @@
 	let protection = $state.raw<PdfEditorProtection | null>(null);
 	/** Id of the loaded document, for selection payloads. */
 	let documentId = $state('');
+	/**
+	 * Bumped each time the engine loads a document, including the grown source of Insert
+	 * and Append: loading cancels the engine's renders, so pages and search start again.
+	 */
+	let documentVersion = $state(0);
 	// Upstream's text selection menu: the selected text on the previewed page and where the menu sits.
 	let textSelection = $state.raw<{
 		pageNumber: number;
@@ -638,7 +643,15 @@
 	const editable = $derived(canEdit && (mode === 'annotate' || mode === 'sign'));
 	// The fields after form design, or the source's own.
 	const formFields: PdfEditorDesignField[] = $derived(doc.fields ?? sourceFormFields);
-	const canDesignForms = $derived.by(() => canEdit && resolvedFeatures.forms && formFieldsStatus === 'ready');
+	// Creating or changing fields needs both the modify contents and the modify annotations permission (PDF bits 4 and 6).
+	const canDesignForms = $derived.by(
+		() =>
+			canEdit &&
+			resolvedFeatures.forms &&
+			formFieldsStatus === 'ready' &&
+			canModifyContents &&
+			(permissions & PDF_EDITOR_PERMISSIONS.modifyAnnotations) !== 0
+	);
 	const designing = $derived(mode === 'forms' && formDesign && canDesignForms);
 	const designField = $derived(designing ? formFields.find((field) => field.name === selectedField) : undefined);
 	const visible = $derived(visibleAnnotations(doc));
@@ -901,6 +914,7 @@
 	/** Upstream's Image tool: the chosen PNG or JPEG is placed centred on the clicked point. */
 	async function placeStamp(file: File): Promise<void> {
 		const target = pendingStamp;
+		const placedOn = documentId;
 		pendingStamp = null;
 		if (!target) return;
 		if (!/^image\/(png|jpe?g)$/i.test(file.type)) {
@@ -914,6 +928,8 @@
 			notify('The image could not be read.', 'error');
 			return;
 		}
+		// Another document loaded while the image was read: the click was on the old one.
+		if (documentId !== placedOn || !loaded) return;
 		const dataUrl = natural.dataUrl;
 		const fit = Math.min(1, STAMP_MAX / natural.width, STAMP_MAX / natural.height);
 		const width = Math.max(8, natural.width * fit);
@@ -1014,6 +1030,7 @@
 		pageSize: { width: number; height: number }
 	): Promise<void> {
 		const current = activeRubberStamp;
+		const placedOn = documentId;
 		rubberStamp = null;
 		tool = 'select';
 		const library = current && stampLibraries.find((item) => item.id === current.libraryId);
@@ -1030,6 +1047,8 @@
 			notify('The stamp could not be placed.', 'error');
 			return;
 		}
+		// Another document loaded while the stamp rendered: the click was on the old one.
+		if (documentId !== placedOn || !loaded) return;
 		const annotation = createAnnotation({
 			tool: 'stamp',
 			pageNumber,
@@ -1096,8 +1115,7 @@
 			rubberStamp = null;
 			if (tool === 'rubberStamp') tool = 'select';
 		}
-		const next = await removeStamp(library, stampId);
-		stampLibraries = stampLibraries.map((item) => (item.id === libraryId ? next : item));
+		await changeStampLibrary(() => removeStamp(library, stampId), 'Stamp removed.', 'The stamp could not be removed.');
 	}
 
 	function createImageStamp(file: File): Promise<string | null> {
@@ -1147,6 +1165,7 @@
 	}
 
 	let attachments = $state.raw<PdfAttachment[] | null>(null);
+	let attachmentsError = $state('');
 	// Upstream's Attach file and Remove, written on save. Like upstream's, they are not undoable.
 	let attachmentEdits = $state.raw<PdfEditorAttachmentEdits>({ added: [], removed: [] });
 	let attachmentCounter = 0;
@@ -1167,9 +1186,15 @@
 			);
 		} else {
 			attachments = null;
+			attachmentsError = '';
 			(current.getAttachments?.() ?? Promise.resolve([])).then(
 				(items) => !cancelled && (attachments = items),
-				() => !cancelled && (attachments = [])
+				(failure: unknown) => {
+					if (cancelled) return;
+					console.warn('pdf-editor: could not read the attachments.', failure);
+					attachments = [];
+					attachmentsError = 'The attachments could not be read.';
+				}
 			);
 		}
 		return () => {
@@ -1609,6 +1634,10 @@
 	function getSourceBytes(source: EditorSource, read?: () => Promise<Uint8Array>): Promise<Uint8Array> {
 		if (source.kind === 'bytes') return Promise.resolve(source.bytes);
 		if (sourceBytesCache?.url === source.url) return sourceBytesCache.bytes;
+		// While the engine holds this document, take PDF.js's bytes: a revoked blob: URL
+		// or an expired signed URL cannot be fetched again.
+		const eng = engine;
+		if (!read && loaded === source && eng?.getData) read = () => eng.getData!();
 		const bytes = read
 			? read()
 			: fetch(source.url).then(async (response) => {
@@ -1638,10 +1667,12 @@
 		if (!source) return Promise.resolve();
 		if (formFieldsLoad?.source === source) return formFieldsLoad.done;
 		formFieldsStatus = 'loading';
-		const done = getSourceBytes(source)
+		// Insert and Append move this entry to the grown source, so a read in flight still lands.
+		const entry = { source, done: Promise.resolve() };
+		entry.done = getSourceBytes(source)
 			.then(readFormFields)
 			.then((fields) => {
-				if (loaded !== source) return;
+				if (formFieldsLoad !== entry) return;
 				sourceFormFields = fields;
 				formFieldsStatus = 'ready';
 				// The document's values join every stored state without adding an undo step.
@@ -1658,13 +1689,13 @@
 				});
 			})
 			.catch((failure: unknown) => {
-				if (loaded !== source) return;
+				if (formFieldsLoad !== entry) return;
 				console.warn('pdf-editor: could not read the form fields.', failure);
 				sourceFormFields = [];
 				formFieldsStatus = 'error';
 			});
-		formFieldsLoad = { source, done };
-		return done;
+		formFieldsLoad = entry;
+		return entry.done;
 	}
 
 	/** Fill a field. Keystrokes in one text field share an undo step until it loses focus. */
@@ -1694,7 +1725,7 @@
 
 	/** Upstream's Export values: the values as `<name>-form-values.json`. */
 	function exportFormValues(): void {
-		const base = getPdfFileName(loaded?.name).replace(/\.pdf$/i, '');
+		const base = currentFileName(loaded).replace(/\.pdf$/i, '');
 		saveBlob(
 			new Blob([JSON.stringify(currentFormValues(), null, 2)], { type: 'application/json' }),
 			`${base}-form-values.json`
@@ -1714,14 +1745,44 @@
 			notify('The form values could not be applied.', 'error');
 			return;
 		}
-		const known = new Set(formFields.map((field) => field.name));
-		const values = Object.fromEntries(
-			Object.entries(parsed)
-				.filter(([name]) => known.has(name))
-				.map(([name, value]) => [name, String(value ?? '')])
+		const values: PdfEditorFormValues = {};
+		const rejected: string[] = [];
+		for (const [name, raw] of Object.entries(parsed)) {
+			const field = formFields.find((item) => item.name === name);
+			const value = field ? importedFieldValue(field, raw) : null;
+			if (value === null) rejected.push(name);
+			else values[name] = value;
+		}
+		if (Object.keys(values).length) commit(withFormValues(doc, values));
+		if (!rejected.length) {
+			notify('Form values imported.', 'success');
+			return;
+		}
+		const names = rejected.map((name) => `"${name}"`).join(', ');
+		notify(
+			Object.keys(values).length
+				? `Form values imported, except ${names}: no such field or not a valid value.`
+				: `No form values imported: ${names} ${rejected.length === 1 ? 'is' : 'are'} not a field or not a valid value.`,
+			'error'
 		);
-		commit(withFormValues(doc, values));
-		notify('Form values imported.', 'success');
+	}
+
+	/** A JSON value as the field's string value, or null when the field cannot take it. */
+	function importedFieldValue(field: PdfEditorFormField, raw: unknown): string | null {
+		if (raw === null || raw === undefined) return emptyFormValue(field);
+		if (typeof raw === 'boolean') {
+			// JSON true/false tick or clear a checkbox; "false" would otherwise read as checked.
+			if (field.type !== 'checkbox') return null;
+			return raw ? (field.widgets[0]?.exportValue ?? 'Yes') : 'Off';
+		}
+		if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+		const value = String(raw);
+		if (field.type === 'radio') return value === '' || value === 'Off' || field.options.includes(value) ? value : null;
+		if (field.type === 'combobox') return value === '' || field.options.includes(value) ? value : null;
+		if (field.type === 'listbox') {
+			return value === '' || value.split('\n').every((option) => field.options.includes(option)) ? value : null;
+		}
+		return value;
 	}
 
 	/** Show a field's page and focus its control. */
@@ -1771,26 +1832,30 @@
 		return Math.min(THUMBNAIL_WIDTH / size.width, THUMBNAIL_HEIGHT / size.height);
 	}
 
-	/** Normalize every accepted `src` form, matching upstream's naming rules. */
+	/** Upstream's naming rules for every accepted `src` form. */
+	function sourceFileName(value: string | ArrayBuffer | Uint8Array | Blob, name: string | undefined): string {
+		if (typeof value === 'string') return getPdfFileName(name, value);
+		if (value instanceof Blob) return getPdfFileName(name ?? (value instanceof File ? value.name : undefined));
+		return getPdfFileName(name);
+	}
+
+	/** Normalize every accepted `src` form. */
 	async function resolveSource(
 		value: string | ArrayBuffer | Uint8Array | Blob,
 		name: string | undefined
 	): Promise<EditorSource> {
-		if (typeof value === 'string') {
-			return { kind: 'url', url: value, name: getPdfFileName(name, value) };
-		}
-		if (value instanceof ArrayBuffer) {
-			return { kind: 'bytes', bytes: new Uint8Array(value.slice(0)), name: getPdfFileName(name) };
-		}
-		if (value instanceof Uint8Array) {
-			return { kind: 'bytes', bytes: new Uint8Array(value), name: getPdfFileName(name) };
-		}
-		const blobName = name ?? (value instanceof File ? value.name : undefined);
-		return {
-			kind: 'bytes',
-			bytes: new Uint8Array(await value.arrayBuffer()),
-			name: getPdfFileName(blobName)
-		};
+		const resolvedName = sourceFileName(value, name);
+		if (typeof value === 'string') return { kind: 'url', url: value, name: resolvedName };
+		if (value instanceof ArrayBuffer) return { kind: 'bytes', bytes: new Uint8Array(value.slice(0)), name: resolvedName };
+		if (value instanceof Uint8Array) return { kind: 'bytes', bytes: new Uint8Array(value), name: resolvedName };
+		return { kind: 'bytes', bytes: new Uint8Array(await value.arrayBuffer()), name: resolvedName };
+	}
+
+	/** The loaded document's file name under the current `fileName` prop, which may change without a reload. */
+	function currentFileName(source: EditorSource | null): string {
+		const value = input;
+		if (!source || !value) return getPdfFileName(source?.name);
+		return sourceFileName(value, upload && value === upload.file ? upload.file.name : fileName);
 	}
 
 	// Browser-only: the engine (and PDF.js behind it) loads on the client.
@@ -1817,7 +1882,8 @@
 	// Client-only: $effect never runs on the server.
 	$effect(() => {
 		const value = input;
-		const name = upload && value === upload.file ? upload.file.name : fileName;
+		// Renaming does not reload (and drop the edits); saves read the name when they run.
+		const name = upload && value === upload.file ? upload.file.name : untrack(() => fileName);
 		const eng = engine;
 		const password = unlock && unlock.input === value ? unlock.password : undefined;
 		if (!eng) return;
@@ -1881,6 +1947,8 @@
 			documentCounter += 1;
 			const loadedId = `pdf-editor-document-${documentCounter}`;
 			documentId = loadedId;
+			documentVersion += 1;
+			searchResults = { matches: [], active: 0 };
 			loaded = source;
 			pageSizes = sizes;
 			numPages = count;
@@ -2020,7 +2088,7 @@
 	}
 
 	export function undo(): void {
-		if (!canUndo(history)) return;
+		if (!canUndo(history) || assembling) return;
 		const before = doc;
 		typingField = null;
 		history = undoHistory(history);
@@ -2030,7 +2098,7 @@
 	}
 
 	export function redo(): void {
-		if (!canRedo(history)) return;
+		if (!canRedo(history) || assembling) return;
 		const before = doc;
 		typingField = null;
 		history = redoHistory(history);
@@ -2040,7 +2108,7 @@
 	}
 
 	function rotateSelected(direction: 'clockwise' | 'counter-clockwise'): void {
-		if (!selectedIndices.length) return;
+		if (!selectedIndices.length || assembling) return;
 		applyEdit(rotateEditPages(doc, selectedIndices, direction));
 	}
 
@@ -2073,6 +2141,7 @@
 	$effect(() => () => clearTimeout(noticeTimer));
 
 	function requestDelete(): void {
+		if (assembling) return;
 		if (selectedIndices.length >= doc.pages.length) {
 			notify('A document needs at least one page.', 'error');
 			return;
@@ -2196,6 +2265,7 @@
 
 	/** Upstream's Move up/down: a contiguous selection moves one step as a block. */
 	function moveSelected(delta: -1 | 1): void {
+		if (assembling) return;
 		const indices = selectedIndices;
 		const next = moveEditBlock(doc, indices, delta);
 		if (next === doc) return;
@@ -2219,6 +2289,7 @@
 	let loadedPageCount = 0;
 
 	function reset(): void {
+		if (assembling) return;
 		selectedIndex = 0;
 		pageSelection = [];
 		applyEdit(createEditState(loadedPageCount));
@@ -2250,8 +2321,11 @@
 				.catch(() => []);
 			if (loaded !== source) return;
 			loaded = { kind: 'bytes', bytes: grown.bytes, name: source.name };
-			// Form fields were read from the same pages; keep them for the grown source.
-			if (formFieldsLoad?.source === source) formFieldsLoad = { ...formFieldsLoad, source: loaded };
+			// Form fields were read from the same pages; keep them (and a read in flight) for the grown source.
+			if (formFieldsLoad?.source === source) formFieldsLoad.source = loaded;
+			// The engine cancelled its renders and holds new text: draw the pages again and search afresh.
+			documentVersion += 1;
+			searchResults = { matches: [], active: 0 };
 			pageSizes = sizes;
 			numPages = count;
 			const added = Array.from({ length: grown.added }, (_, i) => ({ sourcePage: before + i + 1, rotation: 0 }));
@@ -2264,7 +2338,7 @@
 			// A newer document load replaced this one; it reports its own result.
 			if (failure instanceof Error && failure.name === 'AbortError') return;
 			console.error(failure);
-			notify(`${label} failed.`, 'error');
+			notify(exportFailureMessage(failure, `${label} failed.`), 'error');
 		} finally {
 			assembling = null;
 		}
@@ -2292,7 +2366,7 @@
 		assembling = 'Extract pages';
 		try {
 			const extracted = await extractPdfPages(await exportState(source, doc), indices);
-			saveBlob(new Blob([extracted.slice()], { type: 'application/pdf' }), pagesFileName(getPdfFileName(source.name)));
+			saveBlob(new Blob([extracted.slice()], { type: 'application/pdf' }), pagesFileName(currentFileName(source)));
 			notify(`Extracted ${indices.length} page${indices.length === 1 ? '' : 's'}.`, 'success');
 		} catch (failure) {
 			console.error(failure);
@@ -2398,6 +2472,7 @@
 		}
 		capturing = true;
 		const state = doc;
+		const capturedOn = documentId;
 		const createEngine = async () => (await import('../../engines/pdf/index.js')).createPdfEngine();
 		try {
 			const sourceBytes = await getSourceBytes(source);
@@ -2412,6 +2487,8 @@
 			}
 			const pageSize = baseSizes[page.sourcePage - 1] ?? { width: pageWidth, height: pageHeight };
 			const blob = await captureArea({ createEngine, bytes, pageNumber: 1, rect, pageSize, rotation: page.rotation });
+			// Another document loaded meanwhile: this image belongs to the old one.
+			if (documentId !== capturedOn || !loaded) return;
 			onCapture?.({
 				pageIndex: page.sourcePage - 1,
 				rect: toCaptureRect(rect),
@@ -2443,7 +2520,7 @@
 	}
 
 	function downloadCapture(shot: { pageNumber: number; blob: Blob }): void {
-		const base = getPdfFileName(loaded?.name).replace(/\.pdf$/i, '');
+		const base = currentFileName(loaded).replace(/\.pdf$/i, '');
 		saveBlob(shot.blob, `${base}-page-${shot.pageNumber}.png`);
 		captured = null;
 	}
@@ -2531,7 +2608,7 @@
 				edited.byteOffset,
 				edited.byteOffset + edited.byteLength
 			) as ArrayBuffer;
-			const name = getPdfFileName(nameOverride ?? source.name);
+			const name = getPdfFileName(nameOverride ?? currentFileName(source));
 			saveBlob(new Blob([buffer], { type: 'application/pdf' }), name);
 			onSave?.({ buffer, fileName: name });
 		} catch (failure: unknown) {
@@ -2681,7 +2758,7 @@
 				class="pdf-editor-button"
 				aria-label="Undo"
 				title="Undo (⌘Z)"
-				disabled={!canEdit || !canUndo(history)}
+				disabled={!canEdit || !canUndo(history) || assembling !== null}
 				onclick={undo}
 			>
 				&#8630;
@@ -2691,7 +2768,7 @@
 				class="pdf-editor-button"
 				aria-label="Redo"
 				title="Redo (⌘⇧Z)"
-				disabled={!canEdit || !canRedo(history)}
+				disabled={!canEdit || !canRedo(history) || assembling !== null}
 				onclick={redo}
 			>
 				&#8631;
@@ -2771,6 +2848,7 @@
 				{@render toolbarActions()}
 				<span class="pdf-editor-separator" aria-hidden="true"></span>
 			{/if}
+			{#key documentVersion}
 			<PdfEditorSearch
 				{engine}
 				pageCount={numPages}
@@ -2782,6 +2860,7 @@
 				isHidden={(pageNumber, rect) =>
 					isRedacted(pageNumber, { x: rect.left, y: rect.top, width: rect.width, height: rect.height })}
 			/>
+			{/key}
 			{#if resolvedFeatures.print}
 				<button
 					type="button"
@@ -2839,7 +2918,7 @@
 				type="button"
 				class="pdf-editor-button"
 				aria-label="Reset edits"
-				disabled={!canEdit}
+				disabled={!canEdit || assembling !== null}
 				onclick={reset}
 			>
 				Reset
@@ -2915,6 +2994,7 @@
 				{:else if leftPanel === 'attachments'}
 					<PdfEditorAttachmentsPanel
 						items={attachmentItems}
+						error={attachmentsError}
 						canModify={canModifyContents}
 						onDownload={(item) => void downloadAttachment(item)}
 						onAttach={(file) => void attachFile(file)}
@@ -2932,7 +3012,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Rotate left"
-						disabled={!selectedPage || !canAssemble}
+						disabled={!selectedPage || assembling !== null || !canAssemble}
 						onclick={() => rotateSelected('counter-clockwise')}
 					>
 						&#10226;
@@ -2941,7 +3021,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Rotate right"
-						disabled={!selectedPage || !canAssemble}
+						disabled={!selectedPage || assembling !== null || !canAssemble}
 						onclick={() => rotateSelected('clockwise')}
 					>
 						&#10227;
@@ -2951,7 +3031,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Move up"
-						disabled={!canAssemble || !canMoveSelection || selectedIndices[0] === 0}
+						disabled={!canAssemble || assembling !== null || !canMoveSelection || selectedIndices[0] === 0}
 						onclick={() => moveSelected(-1)}
 					>
 						&#8593;
@@ -2960,7 +3040,7 @@
 						type="button"
 						class="pdf-editor-icon-button"
 						aria-label="Move down"
-						disabled={!canAssemble || !canMoveSelection || selectedIndices[selectedIndices.length - 1] === doc.pages.length - 1}
+						disabled={!canAssemble || assembling !== null || !canMoveSelection || selectedIndices[selectedIndices.length - 1] === doc.pages.length - 1}
 						onclick={() => moveSelected(1)}
 					>
 						&#8595;
@@ -3000,7 +3080,7 @@
 						type="button"
 						class="pdf-editor-icon-button pdf-editor-delete"
 						aria-label="Delete pages"
-						disabled={!selectedPage || !canAssemble}
+						disabled={!selectedPage || assembling !== null || !canAssemble}
 						bind:this={deleteButton}
 						onclick={requestDelete}
 					>
@@ -3066,6 +3146,8 @@
 							>
 								<span class="pdf-editor-thumb">
 									{#if engine}
+										<!-- A new document load cancels the engine's renders: draw again. -->
+										{#key documentVersion}
 										<PdfPage
 											engine={engine}
 											pageNumber={page.sourcePage}
@@ -3078,6 +3160,7 @@
 												? thumbnailRedactions
 												: undefined}
 										/>
+										{/key}
 									{/if}
 								</span>
 								<span class="pdf-editor-entry-label">
@@ -3098,6 +3181,7 @@
 			<div class="pdf-editor-preview" data-slot="scroll-area-viewport" data-testid="pdf-editor-preview" role="group" aria-label="PDF page preview" tabindex="0">
 				{#if selectedPage && engine}
 					{@const size = editedSize(selectedPage)}
+					{#key documentVersion}
 					<PdfPage
 						engine={engine}
 						pageNumber={selectedPage.sourcePage}
@@ -3148,6 +3232,7 @@
 							{@render renderPageOverlay?.(overlayProps)}
 						{/snippet}
 					</PdfPage>
+					{/key}
 				{/if}
 			</div>
 			</div>

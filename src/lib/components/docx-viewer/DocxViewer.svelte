@@ -748,11 +748,12 @@
 	// Like upstream: a URL source is fetched and saved as a blob, so the
 	// download name holds even for cross-origin files.
 	async function handleDownload(): Promise<void> {
-		const name = ensureDocxExtension(displayFileName);
+		// An upload is saved as is, under its own name (a legacy .doc stays .doc).
 		if (uploadedFile) {
-			downloadBlob(uploadedFile, name);
+			downloadBlob(uploadedFile, uploadedFile.name || 'document.docx');
 			return;
 		}
+		const name = ensureDocxExtension(displayFileName);
 		if (!src || preparingDownload) return;
 		preparingDownload = true;
 		downloadFailure = null;

@@ -44,14 +44,9 @@ function widgetPages(pdf: PDFDocument, lib: PdfLib): Map<unknown, number> {
 	return map;
 }
 
-/** Read every AcroForm field of a loaded pdf-lib document. */
+/** Read every AcroForm field of a loaded pdf-lib document. An unreadable form throws rather than reading as none. */
 export function readFormFieldsFromDocument(pdf: PDFDocument, lib: PdfLib): PdfEditorFormField[] {
-	let fields;
-	try {
-		fields = pdf.getForm().getFields();
-	} catch {
-		return [];
-	}
+	const fields = pdf.getForm().getFields();
 	const pages = pdf.getPages();
 	const matrices = pages.map((page) => pageMatrix(page));
 	const owners = widgetPages(pdf, lib);

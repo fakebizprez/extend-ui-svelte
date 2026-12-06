@@ -235,6 +235,8 @@
 	let openedFile = $state.raw<{ file: FileEntry; kind: FileSystemViewerKind; url: string } | null>(
 		null
 	);
+	// A file whose getFileUrl lookup failed: the dialog shows the error instead.
+	let failedFile = $state.raw<FileEntry | null>(null);
 	// Upstream GALLERY_STAGE_POOL_SIZE: recently shown previews stay mounted,
 	// so returning to one skips the download and parse.
 	const STAGE_POOL_SIZE = 4;
@@ -428,11 +430,20 @@
 	function closeFile(): void {
 		openRequest += 1;
 		openedFile = null;
+		failedFile = null;
 	}
 
 	async function openFile(file: FileEntry): Promise<void> {
 		const request = ++openRequest;
-		const url = await resolveFileUrl(file, getFileUrl, urlCache);
+		failedFile = null;
+		let url: string | null;
+		try {
+			url = await resolveFileUrl(file, getFileUrl, urlCache);
+		} catch {
+			// resolveFileUrl logged it; onFileOpen never sees a failed lookup as a null URL.
+			if (request === openRequest) failedFile = file;
+			return;
+		}
 		if (request !== openRequest) return;
 		if (onFileOpen) {
 			onFileOpen(file, url);
@@ -775,6 +786,15 @@
 				<div class="fs-dialog-stage" {@attach dialogHost}></div>
 			{/if}
 		</FileSystemModal>
+	{:else if failedFile}
+		{@const failed = failedFile}
+		<FileSystemModal label={failed.name} onClose={closeFile} class="fs-viewer-dialog fs-viewer-dialog-error">
+			<div class="fs-dialog-bar">
+				<span class="fs-dialog-title">{failed.name}</span>
+				{@render closePreview()}
+			</div>
+			<div class="fs-dialog-error" role="alert">Could not open {failed.name}</div>
+		</FileSystemModal>
 	{/if}
 	<!-- The keep-alive pool. Each preview stays mounted while it moves between hosts. -->
 	<div class="fs-stage-pool" hidden>
@@ -1093,6 +1113,16 @@
 	.file-system :global(.fs-viewer-dialog-text) {
 		width: min(96vw, 68rem);
 		height: 85vh;
+	}
+
+	.file-system :global(.fs-viewer-dialog-error) {
+		width: min(96vw, 28rem);
+	}
+
+	.fs-dialog-error {
+		padding: 1.5rem 1rem;
+		color: var(--fs-muted);
+		text-align: center;
 	}
 
 	.file-system :global(.fs-viewer-dialog-image) {

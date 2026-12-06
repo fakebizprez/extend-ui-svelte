@@ -48,7 +48,8 @@
 	}: Props = $props();
 
 	const kind = $derived(viewerKindForFile(file));
-	let resolved = $state<{ path: string; url: string | null } | null>(null);
+	let resolved = $state<{ path: string; url: string | null; failed?: boolean } | null>(null);
+	const failed = $derived(resolved?.path === file.path && resolved.failed === true);
 	const url = $derived(
 		resolved?.path === file.path ? resolved.url : kind ? knownFileUrl(file, urlCache) : null
 	);
@@ -60,9 +61,15 @@
 		if (!kind) return;
 		const target = file;
 		let isCurrent = true;
-		void resolveFileUrl(target, getFileUrl, urlCache).then((next) => {
-			if (isCurrent) resolved = { path: target.path, url: next };
-		});
+		resolveFileUrl(target, getFileUrl, urlCache).then(
+			(next) => {
+				if (isCurrent) resolved = { path: target.path, url: next };
+			},
+			() => {
+				// resolveFileUrl logged the failure; show it instead of a silent thumbnail.
+				if (isCurrent) resolved = { path: target.path, url: null, failed: true };
+			}
+		);
 		return () => {
 			isCurrent = false;
 		};
@@ -71,6 +78,8 @@
 
 {#if kind && isResolving}
 	<span class="fs-stage-spinner" role="status" aria-label="Loading preview"></span>
+{:else if failed}
+	<div class="fs-stage-error" role="alert">Could not open {file.name}</div>
 {:else if kind && url}
 	<FileSystemViewer {file} {kind} {url} {variant} {isDark} {onIsDarkChange} {toolbarActions} />
 {:else}
@@ -86,6 +95,12 @@
 {/if}
 
 <style>
+	.fs-stage-error {
+		padding: 1rem;
+		color: var(--fs-muted);
+		text-align: center;
+	}
+
 	.fs-stage-spinner {
 		width: 1.5rem;
 		height: 1.5rem;

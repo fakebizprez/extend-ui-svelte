@@ -6,16 +6,19 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import {
+	acceptAllChanges,
 	addComment,
 	caretAt,
 	deleteBackward,
 	insertImage,
+	insertParagraphBreak,
 	insertTable,
 	insertTableColumn,
 	insertText,
 	listChanges,
 	listComments,
 	rangeOf,
+	rejectAllChanges,
 	resizeImage,
 	applyBorderPreset,
 	setAlignment,
@@ -334,6 +337,41 @@ describe('exportDocxPackage', () => {
 		]);
 	});
 
+	it('writes tracked paragraph marks in w:pPr/w:rPr and reads them back', async () => {
+		const pkg = await openDocxPackage(await minimalPackage('Hello world'));
+		const first = paragraphAt(pkg, 0);
+		const edited = insertParagraphBreak(state(pkg, caretAt(first.id, 5)), { track: tracking() });
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const children = bodyChildren(await partText(out, 'word/document.xml'));
+		expect(children[0]).toContain(
+			'<w:pPr><w:rPr><w:ins w:id="101" w:author="Avery" w:date="2026-02-01T10:00:00Z"/></w:rPr></w:pPr>'
+		);
+		expect(children[1]).not.toContain('<w:ins');
+		const reopened = await openDocxPackage(out);
+		expect(paragraphAt(reopened, 0).mark).toMatchObject({ kind: 'insertion', id: '101', author: 'Avery' });
+		const rejected = rejectAllChanges(state(reopened, null));
+		expect(rejected.blocks.filter((block) => block.type === 'paragraph').map((block) => paragraphText(block as ParagraphNode))).toEqual([
+			'Hello world'
+		]);
+		// Accepting drops the mark from the paragraph properties again.
+		const accepted = acceptAllChanges(state(reopened, null));
+		const xml = bodyChildren(await partText(await exportDocxPackage(reopened, accepted.blocks), 'word/document.xml'));
+		expect(xml[0]).not.toContain('<w:ins');
+	});
+
+	it('never puts a simple field inside w:del, which may hold only run content', async () => {
+		const field = 'A</w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>3</w:t></w:r></w:fldSimple><w:r><w:t>B';
+		const pkg = await openDocxPackage(await minimalPackage(field));
+		const first = paragraphAt(pkg, 0);
+		const edited = deleteBackward(state(pkg, rangeOf(first.id, 0, first.id, 3)), { track: tracking() });
+		const out = await exportDocxPackage(pkg, edited.blocks);
+		const xml = bodyChildren(await partText(out, 'word/document.xml'))[0];
+		expect(xml).toContain('<w:fldSimple');
+		expect(xml).not.toMatch(/<w:del\b[^>]*>(?:(?!<\/w:del>).)*<w:fldSimple/);
+		const reopened = await openDocxPackage(out);
+		expect(listChanges(reopened.blocks).map((change) => change.text)).toEqual(['A', 'B']);
+	});
+
 	it('writes font family, size, color, highlight and flags, and reads them back', async () => {
 		const pkg = await openDocxPackage(RICH);
 		const title = paragraphAt(pkg, 0);
@@ -490,6 +528,25 @@ describe('exportDocxPackage', () => {
 		expect(listParagraphs(reopened.blocks).length).toBe(listParagraphs(edited.blocks).length);
 	});
 
+
+	it('gives each new numbered list its own numbering, never the file’s list', async () => {
+		const pkg = await openDocxPackage(RICH);
+		const firstStep = pkg.blocks.find((block) => block.type === 'paragraph' && paragraphText(block) === 'First step') as ParagraphNode;
+		const title = paragraphAt(pkg, 0);
+		const revenue = paragraphAt(pkg, 2);
+		let edited = toggleList(state(pkg, caretAt(title.id, 0)), 'number');
+		edited = toggleList({ ...edited, selection: caretAt(revenue.id, 0) }, 'number');
+		const reopened = await openDocxPackage(await exportDocxPackage(pkg, edited.blocks));
+		const numIds = [paragraphAt(reopened, 0), paragraphAt(reopened, 2)].map((paragraph) => paragraph.props.list?.numId);
+		expect(numIds[0]).toBeTruthy();
+		expect(numIds[1]).toBeTruthy();
+		expect(numIds[0]).not.toBe(numIds[1]);
+		expect(numIds).not.toContain(firstStep.props.list?.numId);
+		const numbering = await reopened.zip.file('word/numbering.xml')!.async('string');
+		// Each new list has its own abstract definition, so Word numbers it from 1.
+		const abstractOf = (numId: string) => new RegExp(`<w:num w:numId="${numId}"[^>]*><w:abstractNumId w:val="(\\d+)"`).exec(numbering)?.[1];
+		expect(abstractOf(numIds[0]!)).not.toBe(abstractOf(numIds[1]!));
+	});
 
 	it('adds numbering definitions for a new list when the document has none', async () => {
 		const pkg = await openDocxPackage(await minimalPackage('Step one'));

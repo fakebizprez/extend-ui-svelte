@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-editor. Upstream: extend-hq/ui (MIT).
 // Unit tests for the workbook export helper: run in the Vitest node project.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { read, utils } from 'xlsx';
 import { XlsxCellError } from '../../engines/xlsx/index.js';
 import { downloadXlsxBytes, sheetsToXlsxBytes } from './workbook-export.js';
@@ -109,5 +109,27 @@ describe('sheetsToXlsxBytes', () => {
 describe('downloadXlsxBytes', () => {
 	it('reports false outside a browser DOM', () => {
 		expect(downloadXlsxBytes(new Uint8Array([1, 2, 3]), 'out.xlsx')).toBe(false);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it('revokes the object URL after the click has been handled, not during it', () => {
+		vi.useFakeTimers();
+		const anchor = { href: '', download: '', click: vi.fn(), remove: vi.fn() };
+		vi.stubGlobal('document', {
+			createElement: () => anchor,
+			body: { appendChild: vi.fn() }
+		});
+		vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:workbook');
+		const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+		expect(downloadXlsxBytes(new Uint8Array([1, 2, 3]), 'out.xlsx')).toBe(true);
+		expect(anchor.click).toHaveBeenCalledTimes(1);
+		expect(revoke).not.toHaveBeenCalled();
+		vi.runAllTimers();
+		expect(revoke).toHaveBeenCalledWith('blob:workbook');
 	});
 });

@@ -11,6 +11,7 @@
 import type { DocxTrackedChange } from '../../engines/docx/index.js';
 import type { DocxEditorComment } from './package.js';
 import {
+	canTrackChange,
 	createId,
 	findParagraph,
 	getBlock,
@@ -270,6 +271,84 @@ function withParagraph(paragraph: ParagraphNode, inlines: Inline[]): ParagraphNo
 	return { ...paragraph, inlines: normalizeInlines(inlines) };
 }
 
+/** A paragraph without its tracked paragraph mark. */
+function withoutMark(paragraph: ParagraphNode): ParagraphNode {
+	const { mark: _mark, ...rest } = paragraph;
+	return rest;
+}
+
+function hasSectionBreak(pPr: Element | undefined): boolean {
+	return !!pPr && Array.from(pPr.children).some((child) => child.localName === 'sectPr' && child.namespaceURI === W_NS);
+}
+
+/**
+ * Joins two paragraphs by removing the first one's paragraph mark. The result
+ * keeps the first paragraph's identity and formatting, and takes the second's
+ * mark: its tracked change and the section break it ends.
+ */
+function joinParagraphs(first: ParagraphNode, second: ParagraphNode): ParagraphNode {
+	const joined: ParagraphNode = {
+		...withoutMark(first),
+		...(second.mark ? { mark: second.mark } : {}),
+		...(hasSectionBreak(second.pPr) && !hasSectionBreak(first.pPr) ? { pPr: second.pPr, baseProps: second.baseProps } : {})
+	};
+	return withParagraph(joined, [...first.inlines, ...second.inlines]);
+}
+
+/**
+ * Joins every paragraph whose id is in `ids` with the paragraph after it in
+ * the same container (tables included). A paragraph with nothing to join
+ * (last in its container, or before a table) just loses its mark. Untouched
+ * containers stay the same objects.
+ */
+function joinMarked(list: readonly BlockNode[], ids: ReadonlySet<string>): BlockNode[] {
+	let changed = false;
+	let pending = false;
+	const out: BlockNode[] = [];
+	const settle = () => {
+		if (!pending) return;
+		out[out.length - 1] = withoutMark(out[out.length - 1] as ParagraphNode);
+		changed = true;
+		pending = false;
+	};
+	for (const block of list) {
+		if (block.type === 'paragraph') {
+			if (pending) {
+				out[out.length - 1] = joinParagraphs(out[out.length - 1] as ParagraphNode, block);
+				changed = true;
+			} else {
+				out.push(block);
+			}
+			pending = ids.has(block.id);
+			continue;
+		}
+		settle();
+		if (block.type === 'table') {
+			let tableChanged = false;
+			const rows = block.rows.map((row) => {
+				let rowChanged = false;
+				const cells = row.cells.map((cell) => {
+					const blocks = joinMarked(cell.blocks, ids);
+					if (blocks === cell.blocks) return cell;
+					rowChanged = true;
+					return { ...cell, blocks };
+				});
+				if (!rowChanged) return row;
+				tableChanged = true;
+				return { ...row, cells };
+			});
+			if (tableChanged) {
+				out.push({ ...block, rows });
+				changed = true;
+				continue;
+			}
+		}
+		out.push(block);
+	}
+	settle();
+	return changed ? out : (list as BlockNode[]);
+}
+
 // ---------------------------------------------------------------------------
 // Selection resolution
 
@@ -344,6 +423,55 @@ function deletionMark(track: TrackOptions): ChangeMark {
 	return { kind: 'deletion', id: track.nextId(), author: track.author, date: track.date };
 }
 
+const FIELD_MARKERS = new Set(['fldChar', 'instrText', 'delInstrText']);
+
+function isFieldMarker(inline: Inline): boolean {
+	return inline.type === 'opaque' && inline.element.namespaceURI === W_NS && FIELD_MARKERS.has(inline.element.localName);
+}
+
+function fieldCharType(inline: Inline): string | null {
+	return inline.type === 'opaque' && inline.element.localName === 'fldChar' && inline.element.namespaceURI === W_NS
+		? wAttr(inline.element, 'fldCharType')
+		: null;
+}
+
+/** Complex fields (fldChar begin ... separate ... end) that open and close within `inlines`. */
+function complexFields(inlines: readonly Inline[]): { begin: number; end: number; result: number | null }[] {
+	const open: { begin: number; result: number | null }[] = [];
+	const out: { begin: number; end: number; result: number | null }[] = [];
+	inlines.forEach((inline, index) => {
+		const type = fieldCharType(inline);
+		if (type === 'begin') open.push({ begin: index, result: null });
+		else if (type === 'separate' && open.length) open[open.length - 1].result = 0;
+		else if (type === 'end') {
+			const field = open.pop();
+			if (field) out.push({ ...field, end: index });
+		} else {
+			const length = inlineLength(inline);
+			if (length) for (const field of open) if (field.result !== null) field.result += length;
+		}
+	});
+	return out;
+}
+
+/**
+ * After an untracked delete, removes the markers of every complex field whose
+ * result the delete emptied, so Word does not regenerate the deleted result.
+ * Fields are matched by their begin marker, which the delete keeps; other
+ * markers (bookmarks, comment ranges) stay.
+ */
+function dropEmptiedFields(before: readonly Inline[], after: Inline[]): Inline[] {
+	const hadResult = new Set<Inline>();
+	for (const field of complexFields(before)) if (field.result) hadResult.add(before[field.begin]);
+	if (hadResult.size === 0) return after;
+	const drop = new Set<number>();
+	for (const field of complexFields(after)) {
+		if (field.result !== 0 || !hadResult.has(after[field.begin])) continue;
+		for (let index = field.begin; index <= field.end; index += 1) if (isFieldMarker(after[index])) drop.add(index);
+	}
+	return drop.size ? after.filter((_, index) => !drop.has(index)) : after;
+}
+
 /** Marks a range deleted (tracked) or removes it, keeping invisible markers. */
 function deleteInParagraph(
 	paragraph: ParagraphNode,
@@ -356,27 +484,37 @@ function deleteInParagraph(
 		const { left, middle, right } = mapRange(paragraph.inlines, from, to, (inline) =>
 			inlineLength(inline) === 0 ? inline : null
 		);
-		return withParagraph(paragraph, [...left, ...middle, ...right]);
+		return withParagraph(paragraph, dropEmptiedFields(paragraph.inlines, [...left, ...middle, ...right]));
 	}
+	// Content w:del cannot hold (paragraph-level w:fldSimple and the like) stays
+	// in place and splits the deletion in two, each with its own w:id.
+	const marks: ChangeMark[] = [];
 	let mark: ChangeMark | null = null;
 	const { left, middle, right } = mapRange(paragraph.inlines, from, to, (inline) => {
 		if (inlineLength(inline) === 0) return inline;
+		if (!canTrackChange(inline)) {
+			mark = null;
+			return inline;
+		}
 		if (inline.change?.kind === 'insertion') return null;
 		if (inline.change?.kind === 'deletion') return inline;
-		mark ??= deletionMark(track);
+		if (!mark) marks.push((mark = deletionMark(track)));
 		return { ...inline, change: mark };
 	});
 	// A deletion next to one by the same author joins it, so a run of Backspace
 	// presses reads as one change.
-	if (mark) {
-		const created = mark as ChangeMark;
-		const adjacent = [left[left.length - 1], right[0]].find(
-			(inline) => inline?.change?.kind === 'deletion' && inline.change.author === track.author
-		)?.change;
-		if (adjacent) {
-			for (let index = 0; index < middle.length; index += 1) {
-				if (middle[index].change === created) middle[index] = { ...middle[index], change: adjacent };
-			}
+	const joins = (inline: Inline | undefined) =>
+		inline?.change?.kind === 'deletion' && inline.change.author === track.author ? inline.change : undefined;
+	const replace = new Map<ChangeMark, ChangeMark>();
+	const before = joins(left[left.length - 1]);
+	const after = joins(right[0]);
+	if (marks.length && before) replace.set(marks[0], before);
+	if (marks.length && after && !replace.has(marks[marks.length - 1])) replace.set(marks[marks.length - 1], after);
+	if (replace.size) {
+		for (let index = 0; index < middle.length; index += 1) {
+			const change = middle[index].change;
+			const joined = change && replace.get(change);
+			if (joined) middle[index] = { ...middle[index], change: joined };
 		}
 	}
 	return withParagraph(paragraph, [...left, ...middle, ...right]);
@@ -400,9 +538,14 @@ function deleteResolved(
 	if (!track && startContainer === endContainer) {
 		// Same container: join the start of the first paragraph with the end of
 		// the last, dropping whatever lies between (tables included).
-		const [head] = splitInlines(start.ref.paragraph.inlines, start.offset);
-		const [, tail] = splitInlines(end.ref.paragraph.inlines, end.offset);
-		const merged = withParagraph(start.ref.paragraph, [...head, ...tail]);
+		// Invisible markers in the removed range (bookmarks, comment ranges,
+		// field characters) move into the joined paragraph.
+		const [head, rest] = splitInlines(start.ref.paragraph.inlines, start.offset);
+		const [removed, tail] = splitInlines(end.ref.paragraph.inlines, end.offset);
+		const between = resolved.refs.slice(start.ref.index + 1, end.ref.index).flatMap((ref) => ref.paragraph.inlines);
+		const markers = [...rest, ...between, ...removed].filter((inline) => inlineLength(inline) === 0);
+		const before = resolved.refs.slice(start.ref.index, end.ref.index + 1).flatMap((ref) => ref.paragraph.inlines);
+		const merged = withParagraph(start.ref.paragraph, dropEmptiedFields(before, [...head, ...markers, ...tail]));
 		const from = start.ref.path[start.ref.path.length - 1];
 		const to = end.ref.path[end.ref.path.length - 1];
 		const next = updateContainer(blocks, start.ref.path.slice(0, -1), (list) => {
@@ -411,13 +554,21 @@ function deleteResolved(
 		});
 		return { blocks: next, caret };
 	}
-	// Across containers, or tracked: clear each paragraph's part, never merge.
+	// Across containers, or tracked: clear each paragraph's part. Tracked, the
+	// paragraph marks inside the range are deleted too (an inserted one goes at
+	// once), so accepting the deletion joins the paragraphs.
 	let next = blocks;
-	for (const part of rangeParts(resolved)) {
-		const paragraph = deleteInParagraph(part.ref.paragraph, part.from, part.to, track);
+	const join = new Set<string>();
+	const parts = rangeParts(resolved);
+	parts.forEach((part, index) => {
+		let paragraph = deleteInParagraph(part.ref.paragraph, part.from, part.to, track);
+		if (track && index < parts.length - 1 && siblingParagraph(blocks, part.ref, 1)) {
+			if (paragraph.mark?.kind === 'insertion') join.add(paragraph.id);
+			else if (!paragraph.mark) paragraph = { ...paragraph, mark: deletionMark(track) };
+		}
 		if (paragraph !== part.ref.paragraph) next = replaceBlock(next, part.ref.path, [paragraph]);
-	}
-	return { blocks: next, caret };
+	});
+	return { blocks: join.size ? joinMarked(next, join) : next, caret };
 }
 
 /** Deletes the selected range, if any. */
@@ -475,8 +626,16 @@ export function deleteBackward(
 		const previous = siblingParagraph(state.blocks, ref, -1);
 		if (!previous) return state;
 		const previousLength = paragraphLength(previous.paragraph);
-		if (options.track) return { ...state, selection: caretAt(previous.paragraph.id, previousLength) };
-		const merged = withParagraph(previous.paragraph, [...previous.paragraph.inlines, ...paragraph.inlines]);
+		// Tracked, Backspace deletes the paragraph mark before the caret; one
+		// inserted while tracking (a tracked Enter) is removed at once.
+		const mark = previous.paragraph.mark;
+		if (options.track && mark?.kind !== 'insertion') {
+			const blocks = mark
+				? state.blocks
+				: replaceBlock(state.blocks, previous.path, [{ ...previous.paragraph, mark: deletionMark(options.track) }]);
+			return { blocks, selection: caretAt(previous.paragraph.id, previousLength) };
+		}
+		const merged = joinParagraphs(previous.paragraph, paragraph);
 		const index = previous.path[previous.path.length - 1];
 		const blocks = updateContainer(state.blocks, previous.path.slice(0, -1), (list) => {
 			list.splice(index, 2, merged);
@@ -509,8 +668,14 @@ export function deleteForward(
 	if (options.track) while (offset < length && isDeletedAt(paragraph, offset)) offset += 1;
 	if (offset >= length) {
 		const following = siblingParagraph(state.blocks, ref, 1);
-		if (!following || options.track) return { ...state, selection: caretAt(paragraph.id, offset) };
-		const merged = withParagraph(paragraph, [...paragraph.inlines, ...following.paragraph.inlines]);
+		if (!following) return { ...state, selection: caretAt(paragraph.id, offset) };
+		if (options.track && paragraph.mark?.kind !== 'insertion') {
+			const blocks = paragraph.mark
+				? state.blocks
+				: replaceBlock(state.blocks, ref.path, [{ ...paragraph, mark: deletionMark(options.track) }]);
+			return { blocks, selection: caretAt(following.paragraph.id, 0) };
+		}
+		const merged = joinParagraphs(paragraph, following.paragraph);
 		const index = ref.path[ref.path.length - 1];
 		const blocks = updateContainer(state.blocks, ref.path.slice(0, -1), (list) => {
 			list.splice(index, 2, merged);
@@ -622,10 +787,15 @@ export function insertParagraphBreak(state: EditorState, options: CommandOptions
 		};
 	}
 	const [left, right] = splitInlines(paragraph.inlines, offset);
+	// The new paragraph mark ends the first part; the original one (and any
+	// tracked change on it) ends the second. Tracked, the new mark is an insertion.
+	const { before, after } = neighbours(paragraph.inlines, offset);
+	const mark = options.track ? insertionMark(options.track, before, after) : undefined;
 	const first: ParagraphNode = {
-		...paragraph,
+		...withoutMark(paragraph),
 		inlines: normalizeInlines(left),
-		...(paragraph.pPr ? { pPr: withoutSectionBreak(paragraph.pPr) } : {})
+		...(paragraph.pPr ? { pPr: withoutSectionBreak(paragraph.pPr) } : {}),
+		...(mark ? { mark } : {})
 	};
 	const props = { ...paragraph.props };
 	if (offset >= length && props.styleId && options.headingStyleIds?.has(props.styleId)) delete props.styleId;
@@ -634,7 +804,8 @@ export function insertParagraphBreak(state: EditorState, options: CommandOptions
 		id: createId('p'),
 		props,
 		...(paragraph.pPr ? { pPr: paragraph.pPr, baseProps: paragraph.baseProps } : {}),
-		inlines: normalizeInlines(right)
+		inlines: normalizeInlines(right),
+		...(paragraph.mark ? { mark: paragraph.mark } : {})
 	};
 	return {
 		blocks: replaceBlock(cleared.blocks, ref.path, [first, second]),
@@ -882,7 +1053,12 @@ export function setLineSpacing(state: EditorState, multiple: number): EditorStat
 	return updateParagraphProps(state, (props) => ({ ...props, lineSpacing: multiple }));
 }
 
-/** Bulleted or numbered list on, or off when every selected paragraph already is one. */
+/**
+ * Bulleted or numbered list on, or off when every selected paragraph already is one.
+ * Bullets use `bulletNumId`. A numbered list continues the numbered paragraph
+ * right above (same paragraph style), else starts a list of its own that counts
+ * from 1, unless `numberNumId` names the list to join.
+ */
 export function toggleList(
 	state: EditorState,
 	kind: ListProps['kind'],
@@ -891,11 +1067,26 @@ export function toggleList(
 	const refs = selectedParagraphRefs(state);
 	const allSet = refs.length > 0 && refs.every((ref) => ref.paragraph.props.list?.kind === kind);
 	const numId = kind === 'bullet' ? numbering.bulletNumId : numbering.numberNumId;
+	let identity: Pick<ListProps, 'numId' | 'listKey'> = numId ? { numId } : {};
+	if (kind === 'number' && !numId && !allSet && refs.length > 0) {
+		const first = refs[0];
+		const above = siblingParagraph(state.blocks, first, -1)?.paragraph;
+		const continued =
+			above?.props.list?.kind === 'number' && above.props.styleId === first.paragraph.props.styleId
+				? above.props.list
+				: undefined;
+		identity = continued
+			? {
+					...(continued.numId ? { numId: continued.numId } : {}),
+					...(continued.listKey ? { listKey: continued.listKey } : {})
+				}
+			: { listKey: createId('list') };
+	}
 	return updateParagraphProps(state, (props) => {
 		if (allSet) {
 			delete props.list;
 		} else {
-			props.list = { kind, ...(numId ? { numId } : {}), ilvl: props.list?.ilvl ?? 0 };
+			props.list = { kind, ...identity, ilvl: props.list?.ilvl ?? 0 };
 		}
 		return props;
 	});
@@ -994,15 +1185,63 @@ function rowPropertiesLike(row: TableRow): Element | undefined {
 	return copy;
 }
 
+/** The cell of a row that starts at grid column `column`, if any. */
+function cellStartingAt(row: TableRow | undefined, column: number): TableCell | undefined {
+	let start = 0;
+	for (const cell of row?.cells ?? []) {
+		if (start === column) return cell;
+		if (start > column) return undefined;
+		start += cell.gridSpan;
+	}
+	return undefined;
+}
+
+/**
+ * Repairs vertical merges after rows were removed: a "continue" with nothing
+ * above to continue starts the merge instead, and a merge start with nothing
+ * continuing it below is a plain cell.
+ */
+function repairVerticalMerges(rows: TableRow[]): TableRow[] {
+	const out = [...rows];
+	for (let r = 0; r < out.length; r += 1) {
+		let start = 0;
+		let changed = false;
+		const cells = out[r].cells.map((cell): TableCell => {
+			const column = start;
+			start += cell.gridSpan;
+			if (!cell.vMerge) return cell;
+			const above = cell.vMerge === 'continue' ? cellStartingAt(out[r - 1], column) : undefined;
+			if (above?.vMerge) return cell;
+			const continued = cellStartingAt(out[r + 1], column)?.vMerge === 'continue';
+			const vMerge = continued ? ('restart' as const) : undefined;
+			if (vMerge === cell.vMerge) return cell;
+			changed = true;
+			const { vMerge: _vMerge, ...rest } = cell;
+			return vMerge ? { ...rest, vMerge } : rest;
+		});
+		if (changed) out[r] = { ...out[r], cells };
+	}
+	return out;
+}
+
 export function insertTableRow(state: EditorState, where: 'above' | 'below'): EditorState {
 	const context = tableContext(state);
 	if (!context) return state;
 	const like = context.table.rows[context.rowIndex];
 	const trPr = rowPropertiesLike(like);
+	// A row inserted inside a vertical merge continues it: the cell below the
+	// new row at the same column must continue a merge.
+	const belowRow = context.table.rows[where === 'above' ? context.rowIndex : context.rowIndex + 1];
+	let column = 0;
 	const row: TableRow = {
 		id: createId('r'),
 		...(trPr ? { trPr } : {}),
-		cells: like.cells.map((cell) => newCell(cell, cell.gridSpan))
+		cells: like.cells.map((cell) => {
+			const created = newCell(cell, cell.gridSpan);
+			const inside = cell.vMerge && cellStartingAt(belowRow, column)?.vMerge === 'continue';
+			column += cell.gridSpan;
+			return inside ? { ...created, vMerge: 'continue' as const } : created;
+		})
 	};
 	const rows = [...context.table.rows];
 	rows.splice(where === 'above' ? context.rowIndex : context.rowIndex + 1, 0, row);
@@ -1012,7 +1251,7 @@ export function insertTableRow(state: EditorState, where: 'above' | 'below'): Ed
 export function deleteTableRow(state: EditorState): EditorState {
 	const context = tableContext(state);
 	if (!context) return state;
-	const rows = context.table.rows.filter((_, index) => index !== context.rowIndex);
+	const rows = repairVerticalMerges(context.table.rows.filter((_, index) => index !== context.rowIndex));
 	if (rows.length === 0) return deleteTable(state);
 	const target = rows[Math.min(context.rowIndex, rows.length - 1)];
 	const cell = target.cells[Math.min(context.cellIndex, target.cells.length - 1)];
@@ -1097,8 +1336,10 @@ export function deleteTable(state: EditorState): EditorState {
 export function listChanges(blocks: readonly BlockNode[]): DocxTrackedChange[] {
 	const byId = new Map<string, DocxTrackedChange>();
 	for (const ref of listParagraphs(blocks)) {
-		for (const inline of ref.paragraph.inlines) {
-			const change = inline.change;
+		// A tracked paragraph mark (null here) reads as a pilcrow after the paragraph's text.
+		const items: (Inline | null)[] = ref.paragraph.mark ? [...ref.paragraph.inlines, null] : ref.paragraph.inlines;
+		for (const inline of items) {
+			const change = inline ? inline.change : ref.paragraph.mark;
 			if (!change) continue;
 			const key = `${change.kind}:${change.id}`;
 			let entry = byId.get(key);
@@ -1113,7 +1354,8 @@ export function listChanges(blocks: readonly BlockNode[]): DocxTrackedChange[] {
 				};
 				byId.set(key, entry);
 			}
-			if (inline.type === 'text') entry.text += inline.text;
+			if (!inline) entry.text += '¶';
+			else if (inline.type === 'text') entry.text += inline.text;
 			else if (inline.type === 'image') entry.text += ' [image] ';
 		}
 	}
@@ -1122,8 +1364,13 @@ export function listChanges(blocks: readonly BlockNode[]): DocxTrackedChange[] {
 
 function resolveChanges(state: EditorState, accept: boolean, id?: string): EditorState {
 	let blocks = state.blocks;
+	const selected = (change: ChangeMark | undefined) => !!change && (id === undefined || change.id === id);
+	// Paragraphs whose mark goes away: they join the paragraph after them.
+	const join = new Set<string>();
 	for (const ref of listParagraphs(state.blocks)) {
-		const matches = ref.paragraph.inlines.some((inline) => inline.change && (id === undefined || inline.change.id === id));
+		const { mark } = ref.paragraph;
+		const markMatches = selected(mark);
+		const matches = markMatches || ref.paragraph.inlines.some((inline) => selected(inline.change));
 		if (!matches) continue;
 		const inlines: Inline[] = [];
 		for (const inline of ref.paragraph.inlines) {
@@ -1138,8 +1385,15 @@ function resolveChanges(state: EditorState, accept: boolean, id?: string): Edito
 				inlines.push(rest as Inline);
 			}
 		}
-		blocks = replaceBlock(blocks, ref.path, [withParagraph(ref.paragraph, inlines)]);
+		let paragraph = withParagraph(ref.paragraph, inlines);
+		if (markMatches) {
+			const keep = accept ? mark!.kind === 'insertion' : mark!.kind === 'deletion';
+			if (keep) paragraph = withoutMark(paragraph);
+			else join.add(paragraph.id);
+		}
+		blocks = replaceBlock(blocks, ref.path, [paragraph]);
 	}
+	if (join.size) blocks = joinMarked(blocks, join);
 	if (blocks === state.blocks) return state;
 	return { blocks, selection: clampSelection(blocks, state.selection) };
 }

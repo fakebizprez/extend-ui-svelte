@@ -17,8 +17,9 @@
 	  dialog, after upstream's PDF editor) and 'date' (filled with today's
 	  date on click, like upstream's PDF editor date tool, and auto-filled
 	  when a signature is confirmed; `formatDate` sets the text, default
-	  `toLocaleDateString()`). Dates are stamped as Helvetica text; text the
-	  standard font cannot encode falls back to the ISO signing date.
+	  `toLocaleDateString()`). Dates are stamped as Helvetica text; a date
+	  the standard font cannot encode blocks the export with an error that
+	  names the field, rather than stamping different text.
 	- Port addition: signers. Upstream has one implicit signer. `signers` lists
 	  who signs; a field's `signerId` assigns it and colors it (signer `color`
 	  or SIGNER_COLORS by position). The panel's "Signing as" list sets the

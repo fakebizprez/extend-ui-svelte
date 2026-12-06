@@ -1,5 +1,5 @@
 // MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PDFDocument, degrees } from 'pdf-lib';
 import { emptyFormValue, formValuesOf, readFormFields } from './form-fields.js';
 
@@ -84,6 +84,18 @@ describe('readFormFields', () => {
 		const name = fields.find((field) => field.name === 'name');
 		// Turned 90°: PDF x runs down the view, PDF y runs right.
 		expect(name?.widgets[0]?.rect).toEqual({ x: 691.5, y: 71.5, width: 21, height: 201 });
+	});
+
+	it('fails, instead of reporting no fields, when the form cannot be read', async () => {
+		const bytes = await formPdf();
+		const spy = vi.spyOn(PDFDocument.prototype, 'getForm').mockImplementation(() => {
+			throw new Error('broken AcroForm');
+		});
+		try {
+			await expect(readFormFields(bytes)).rejects.toThrow('broken AcroForm');
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it('returns no fields for a document without a form', async () => {

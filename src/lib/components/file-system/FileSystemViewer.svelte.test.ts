@@ -212,6 +212,49 @@ describe('FileSystem built-in viewer', () => {
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 	});
 
+	it('shows an error and logs when getFileUrl rejects', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const getFileUrl = vi.fn(async () => {
+			throw new Error('denied');
+		});
+		render(FileSystem, { items: ITEMS, getFileUrl });
+
+		await fireEvent.dblClick(tile('signed.pdf'));
+		const dialog = await screen.findByRole('dialog', { name: 'signed.pdf' });
+		expect(within(dialog).getByRole('alert')).toHaveTextContent('Could not open signed.pdf');
+		expect(String(error.mock.calls[0]?.[0])).toContain('signed.pdf');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('does not call onFileOpen with a null url when getFileUrl rejects', async () => {
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const onFileOpen = vi.fn();
+		const getFileUrl = vi.fn(async () => {
+			throw new Error('denied');
+		});
+		render(FileSystem, { items: ITEMS, getFileUrl, onFileOpen });
+
+		await fireEvent.dblClick(tile('signed.pdf'));
+		const dialog = await screen.findByRole('dialog', { name: 'signed.pdf' });
+		expect(within(dialog).getByRole('alert')).toHaveTextContent('Could not open signed.pdf');
+		expect(onFileOpen).not.toHaveBeenCalled();
+	});
+
+	it('shows an error in the gallery stage when getFileUrl rejects', async () => {
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const getFileUrl = vi.fn(async () => {
+			throw new Error('denied');
+		});
+		render(FileSystem, { items: ITEMS, defaultView: 'gallery', getFileUrl });
+
+		const strip = screen.getByRole('listbox', { name: 'Files' });
+		await fireEvent.click(within(strip).getByRole('option', { name: 'signed.pdf' }));
+		expect(
+			await screen.findByText('Could not open signed.pdf', {}, { timeout: 2000 })
+		).toHaveAttribute('role', 'alert');
+	});
+
 	it('passes the parent-controlled isDark to the viewer', async () => {
 		render(FileSystem, { items: ITEMS, isDark: true });
 

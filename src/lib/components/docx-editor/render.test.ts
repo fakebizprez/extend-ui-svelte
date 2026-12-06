@@ -125,6 +125,17 @@ describe('DocumentRenderer', () => {
 		);
 	});
 
+	it('marks a tracked paragraph mark on its paragraph while markup is on', () => {
+		const a = createParagraph('Hello');
+		const marked: ParagraphNode = { ...a, mark: { kind: 'insertion', id: '5', author: 'Avery' } };
+		render([marked]);
+		expect(paragraphEl(a.id).dataset.markChange).toBe('insertion');
+		expect(paragraphEl(a.id).title).toContain('Avery');
+		root.innerHTML = '';
+		render([marked], { showChanges: false });
+		expect(paragraphEl(a.id).dataset.markChange).toBeUndefined();
+	});
+
 	it('keeps the elements of unchanged blocks and replaces edited ones', () => {
 		const a = createParagraph('Alpha');
 		const b = createParagraph('Beta');
@@ -201,6 +212,30 @@ describe('DocumentRenderer: borders', () => {
 		const el = paragraphEl(a.id);
 		expect(el.style.borderBottom).toContain('solid');
 		expect(el.style.borderTop).toBe('');
+	});
+
+	it('draws a cell that continues a vertical merge nothing above it starts', () => {
+		const cell = (id: string, vMerge?: 'restart' | 'continue') => ({
+			id,
+			gridSpan: 1,
+			...(vMerge ? { vMerge } : {}),
+			blocks: [createParagraph(id)]
+		});
+		const table: TableNode = {
+			type: 'table',
+			id: 'orphan',
+			grid: [1000, 1000],
+			rows: [
+				{ id: 'r0', cells: [cell('a0'), cell('b0')] },
+				{ id: 'r1', cells: [cell('a1', 'continue'), cell('b1')] },
+				{ id: 'r2', cells: [cell('a2', 'restart'), cell('b2')] },
+				{ id: 'r3', cells: [cell('a3', 'continue'), cell('b3')] }
+			]
+		};
+		render([table]);
+		const rows = [...root.querySelectorAll('tr')].map((tr) => [...tr.querySelectorAll('td')].map((td) => td.dataset.cellId));
+		expect(rows).toEqual([['a0', 'b0'], ['a1', 'b1'], ['a2', 'b2'], ['b3']]);
+		expect(root.querySelector<HTMLTableCellElement>('td[data-cell-id="a2"]')!.rowSpan).toBe(2);
 	});
 
 	it('draws table borders per cell edge and diagonal lines', () => {

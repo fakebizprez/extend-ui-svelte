@@ -206,6 +206,7 @@
 	import { pageAt, paginate, type EditorPage, type MeasuredBlock } from './pages.js';
 	import {
 		DocumentRenderer,
+		domPointToPosition,
 		paragraphElement,
 		positionToDomPoint,
 		readDomSelection,
@@ -653,6 +654,16 @@
 		return { ...state, selection: rangeOf(focus.blockId, focus.offset, focus.blockId, end) };
 	}
 
+	/** The state with the selection on the event's first target range, when it maps into the document. */
+	function withTargetRange(state: EditorState, event: InputEvent): EditorState {
+		const root = contentEl;
+		const range = typeof event.getTargetRanges === 'function' ? event.getTargetRanges()[0] : undefined;
+		if (!root || !range) return state;
+		const anchor = domPointToPosition(root, range.startContainer, range.startOffset);
+		const focus = domPointToPosition(root, range.endContainer, range.endOffset);
+		return anchor && focus ? { ...state, selection: { anchor, focus } } : state;
+	}
+
 	function handleBeforeInput(event: InputEvent): void {
 		if (!canEdit) {
 			event.preventDefault();
@@ -664,7 +675,9 @@
 			return;
 		}
 		event.preventDefault();
-		const current = liveState();
+		let current = liveState();
+		// Spellcheck and autocorrect replace a word that is usually not under the caret.
+		if (type === 'insertReplacementText') current = withTargetRange(current, event);
 		if (!current.selection) return;
 		const options = commandOptions();
 		const blockId = current.selection.focus.blockId;
@@ -1022,7 +1035,6 @@
 	}
 
 	function downloadBlob(blob: Blob, name: string): void {
-		if (typeof URL.createObjectURL !== 'function') return;
 		const url = URL.createObjectURL(blob);
 		const anchor = document.createElement('a');
 		anchor.href = url;
@@ -1042,7 +1054,12 @@
 		try {
 			const bytes = await exportDocxPackage(opened, blocks, editedComments);
 			onExport?.(bytes);
-			downloadBlob(new Blob([bytes as BlobPart], { type: DOCX_MIME_TYPE }), ensureDocxExtension(displayFileName));
+			if (typeof URL.createObjectURL === 'function') {
+				downloadBlob(new Blob([bytes as BlobPart], { type: DOCX_MIME_TYPE }), ensureDocxExtension(displayFileName));
+			} else if (!onExport) {
+				// Nothing would happen: say so instead of failing silently.
+				throw new Error('this browser cannot save files.');
+			}
 		} catch (failure) {
 			exportError = failure instanceof Error ? failure.message : String(failure);
 		} finally {
@@ -1670,7 +1687,7 @@
 				onmousedown={keepSelection}
 				onclick={() =>
 					run((state) =>
-						toggleList(state, 'number', { numberNumId: pkg?.numbering.numberNumId })
+						toggleList(state, 'number')
 					)}
 			>
 				{@render icon('numbers')}
@@ -2323,6 +2340,21 @@
 		display: inline-block;
 		width: 1.5em;
 		margin-left: -1.5em;
+	}
+	.docx-editor-content :global(p[data-mark-change]::after) {
+		content: '¶';
+		margin-left: 0.15em;
+		padding: 0 0.1em;
+		user-select: none;
+	}
+	.docx-editor-content :global(p[data-mark-change='insertion']::after) {
+		color: #15803d;
+		background-color: rgb(34 197 94 / 0.16);
+	}
+	.docx-editor-content :global(p[data-mark-change='deletion']::after) {
+		color: #dc2626;
+		background-color: rgb(239 68 68 / 0.14);
+		text-decoration: line-through;
 	}
 	.docx-editor-content :global(table[data-kind='table']) {
 		border-collapse: collapse;

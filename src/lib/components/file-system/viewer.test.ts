@@ -1,5 +1,5 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { knownFileUrl, resolveFileUrl, viewerKindForFile } from './viewer.js';
 
 describe('viewerKindForFile', () => {
@@ -58,13 +58,26 @@ describe('resolveFileUrl', () => {
 		expect(cache.get('docs/a.pdf')).toBe('/signed.pdf');
 	});
 
-	it('returns null when nothing resolves or getFileUrl fails', async () => {
+	it('returns null when nothing resolves', async () => {
 		const cache = new Map<string, string>();
 		expect(knownFileUrl(file, cache)).toBeNull();
 		expect(await resolveFileUrl(file, undefined, cache)).toBeNull();
-		expect(
-			await resolveFileUrl(file, () => Promise.reject(new Error('denied')), cache)
-		).toBeNull();
 		expect(cache.size).toBe(0);
+	});
+
+	it('logs a failed getFileUrl with the path and rejects instead of returning null', async () => {
+		const cache = new Map<string, string>();
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const denied = new Error('denied');
+		await expect(resolveFileUrl(file, () => Promise.reject(denied), cache)).rejects.toBe(denied);
+		await expect(
+			resolveFileUrl(file, () => {
+				throw denied;
+			}, cache)
+		).rejects.toBe(denied);
+		expect(error).toHaveBeenCalledTimes(2);
+		expect(String(error.mock.calls[0][0])).toContain('docs/a.pdf');
+		expect(cache.size).toBe(0);
+		error.mockRestore();
 	});
 });

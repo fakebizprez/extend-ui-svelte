@@ -1,8 +1,8 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-editor. Upstream: extend-hq/ui (MIT).
 // Clipboard formats for the editor grid, following upstream react-xlsx: copy
 // writes tab-separated text (what spreadsheets paste), an HTML table, and a
-// JSON payload of its own that keeps formulas; paste reads the payload when
-// it is there and the text otherwise. parseClipboardText, quoteClipboardField
+// JSON payload of its own that keeps formulas and where they were copied
+// from; paste reads the payload when it is there and the text otherwise. parseClipboardText, quoteClipboardField
 // and coercePastedText follow upstream's cell-input.ts. Pure.
 
 /** Upstream uses application/x-react-xlsx-range+json for the same payload. */
@@ -24,6 +24,17 @@ export interface ClipboardPayload {
 	rows: number;
 	cols: number;
 	cells: ClipboardCell[];
+	/**
+	 * The copied range's top-left cell, zero-based. A pasted copy moves its
+	 * formulas' relative references by the distance from here, as Excel does.
+	 */
+	origin?: { row: number; col: number };
+}
+
+function isOrigin(value: unknown): value is { row: number; col: number } {
+	if (typeof value !== 'object' || value === null) return false;
+	const { row, col } = value as Record<string, unknown>;
+	return Number.isInteger(row) && Number.isInteger(col);
 }
 
 export {
@@ -121,8 +132,10 @@ export function parseClipboardPayload(json: string | null | undefined): Clipboar
 		return null;
 	}
 	if (typeof parsed !== 'object' || parsed === null) return null;
-	const { id, rows, cols, cells } = parsed as Record<string, unknown>;
+	const { id, rows, cols, cells, origin } = parsed as Record<string, unknown>;
 	if (typeof id !== 'string' || !Number.isInteger(rows) || !Number.isInteger(cols)) return null;
 	if (!Array.isArray(cells) || !cells.every(isClipboardCell)) return null;
-	return { id, rows: rows as number, cols: cols as number, cells };
+	const payload: ClipboardPayload = { id, rows: rows as number, cols: cols as number, cells };
+	if (isOrigin(origin)) payload.origin = { row: origin.row, col: origin.col };
+	return payload;
 }

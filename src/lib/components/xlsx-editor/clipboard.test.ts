@@ -86,4 +86,13 @@ describe('pasted values', () => {
 		expect(parseClipboardPayload('{"rows":1}')).toBeNull();
 		expect(parseClipboardPayload('{"id":"x","rows":1,"cols":1,"cells":[{"rowOffset":"0"}]}')).toBeNull();
 	});
+
+	it('keeps the copy origin, and drops a malformed one', () => {
+		const cells = [{ rowOffset: 0, colOffset: 0, value: 7, formula: 'SUM(C3:C5)' }];
+		const payload: ClipboardPayload = { id: 'x', rows: 1, cols: 1, cells, origin: { row: 5, col: 2 } };
+		expect(parseClipboardPayload(JSON.stringify(payload))).toEqual(payload);
+		expect(
+			parseClipboardPayload(JSON.stringify({ ...payload, origin: { row: '5', col: 2 } }))
+		).toEqual({ id: 'x', rows: 1, cols: 1, cells });
+	});
 });

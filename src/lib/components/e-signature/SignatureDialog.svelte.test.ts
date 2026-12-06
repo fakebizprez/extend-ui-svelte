@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import SignatureDialog from './SignatureDialog.svelte';
 
-const sigMock = vi.hoisted(() => ({ instances: [] as MockPad[] }));
+const sigMock = vi.hoisted(() => ({
+	instances: [] as MockPad[],
+	failCreate: false,
+	failLoad: false
+}));
 
 interface MockPad {
 	empty: boolean;
@@ -26,6 +30,7 @@ vi.mock('signature_pad', () => {
 			public canvas: HTMLCanvasElement,
 			options: Record<string, unknown> = {}
 		) {
+			if (sigMock.failCreate) throw new Error('signature_pad failed to load');
 			this.options = options;
 			sigMock.instances.push(this as unknown as MockPad);
 		}
@@ -40,6 +45,7 @@ vi.mock('signature_pad', () => {
 		}
 
 		async fromDataURL(dataUrl: string, options?: unknown): Promise<void> {
+			if (sigMock.failLoad) throw new Error('undecodable image');
 			this.loaded.push({ dataUrl, options });
 			this.empty = false;
 		}
@@ -92,6 +98,8 @@ async function openDialog(props: Record<string, unknown> = {}) {
 
 beforeEach(() => {
 	sigMock.instances.length = 0;
+	sigMock.failCreate = false;
+	sigMock.failLoad = false;
 	vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
 		{ setTransform() {}, scale() {} } as unknown as CanvasRenderingContext2D
 	);
@@ -182,6 +190,35 @@ describe('SignatureDialog', () => {
 
 		await waitFor(() => expect(lastPad().loaded.at(-1)?.dataUrl).toBe('data:image/png;base64,OLD'));
 		expect(screen.getByRole('button', { name: 'Confirm' })).toBeEnabled();
+	});
+
+	it('clears the pad and still gets ready when the saved signature cannot be loaded', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		sigMock.failLoad = true;
+		const { onConfirm } = await openDialog({ initialValue: 'data:image/png;base64,BROKEN' });
+
+		expect(screen.getByRole('alert')).toHaveTextContent('saved signature could not be loaded');
+		expect(lastPad().cleared).toBeGreaterThan(0);
+		expect(error).toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+
+		lastPad().empty = false;
+		lastPad().emit('endStroke');
+		const confirm = screen.getByRole('button', { name: 'Confirm' });
+		await waitFor(() => expect(confirm).toBeEnabled());
+		await fireEvent.click(confirm);
+		expect(onConfirm).toHaveBeenCalledWith('data:image/png;base64,SIGNED');
+	});
+
+	it('shows an error when the drawing pad cannot be loaded', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		sigMock.failCreate = true;
+		render(SignatureDialog, { open: true, fieldBbox: BBOX, onConfirm: vi.fn() });
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('drawing pad could not be loaded');
+		expect(error).toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
 	});
 
 	it('uses the given title and description, for initials', async () => {

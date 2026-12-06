@@ -20,16 +20,22 @@ const DATE_TEXT_HEIGHT_RATIO = 0.6;
 /** Smallest date text size in points before the text overflows instead. */
 const MIN_DATE_FONT_SIZE = 4;
 
-/** Text the standard font can encode: the value, else the ISO signing date. */
+/**
+ * The date text exactly as filled in. Helvetica (WinAnsi) cannot write every
+ * script, and substituting other text would change what was signed, so a
+ * date it cannot encode stops the export with an error naming the field.
+ */
 function encodableDate(font: PDFFont, field: SignatureField): string {
 	const text = (field.value ?? '').trim();
 	try {
 		font.encodeText(text);
-		return text;
 	} catch {
-		const iso = field.signedAt?.slice(0, 10) ?? '';
-		return iso || text.replace(/[^\x20-\x7e]/g, '?');
+		throw new RangeError(
+			`The date in "${field.label}" ("${text}") uses characters the PDF's standard font cannot write. ` +
+				'Fill it with Latin digits and letters (for example with formatDate) and export again.'
+		);
 	}
+	return text;
 }
 
 /** A page as the viewer shows it, and the way back to PDF user space. */
@@ -248,7 +254,8 @@ export async function embedSignaturePng(
  * each drawn signature or initials image fills its field box, scaled from
  * the 612x792 reference page to the page as the viewer shows it (CropBox,
  * turned by /Rotate) and drawn upright there, and each date is
- * written as Helvetica text in its box. Incomplete fields are skipped. The
+ * written as Helvetica text in its box; a date Helvetica cannot encode
+ * rejects with a RangeError naming the field. Incomplete fields are skipped. The
  * input is never mutated, so stamping again from the original bytes starts
  * clean.
  */

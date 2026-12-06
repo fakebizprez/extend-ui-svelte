@@ -1,6 +1,7 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-viewer. Upstream: extend-hq/ui (MIT).
 import { describe, expect, it } from 'vitest';
 import type { XlsxConditionalRule } from '../../engines/xlsx/formatting.js';
+import { XlsxCellError } from '../../engines/xlsx/xlsx.js';
 import { evaluateConditionalFormats } from './conditional-format.js';
 
 const range = (startRow: number, startCol: number, endRow = startRow, endCol = startCol) => ({
@@ -49,6 +50,28 @@ describe('evaluateConditionalFormats', () => {
 		expect(hits(evaluate([[1, 3], [5, 2]], [{ operator: 'greaterThan', formulas: ['$A1*2'] }]))).toEqual([
 			'0:1'
 		]);
+	});
+
+	it('never matches an error cell with cellIs or a text rule, as Excel does', () => {
+		const error = new XlsxCellError('#N/A');
+		const values = [[5, error]];
+		for (const [operator, formulas] of [
+			['greaterThan', ['1']],
+			['greaterThanOrEqual', ['1']],
+			['notEqual', ['1']],
+			['lessThan', ['"zzz"']],
+			['equal', ['"#N/A"']],
+			['between', ['1', '"zzz"']],
+			['notBetween', ['100', '200']]
+		] as const) {
+			expect(hits(evaluate(values, [{ operator, formulas: [...formulas] }])), operator).not.toContain('0:1');
+		}
+		// Excel's text rules run SEARCH/LEFT/RIGHT, which pass the error through.
+		expect(hits(evaluate(values, [{ type: 'containsText', text: 'n/a' }]))).toEqual([]);
+		expect(hits(evaluate(values, [{ type: 'beginsWith', text: '#' }]))).toEqual([]);
+		expect(hits(evaluate(values, [{ type: 'endsWith', text: 'a' }]))).toEqual([]);
+		// NOT(ISERROR(SEARCH(...))) inverted: an error cell does not contain the text.
+		expect(hits(evaluate(values, [{ type: 'notContainsText', text: 'n/a' }]))).toEqual(['0:0', '0:1']);
 	});
 
 	it('matches text rules case-insensitively, and blanks and errors', () => {

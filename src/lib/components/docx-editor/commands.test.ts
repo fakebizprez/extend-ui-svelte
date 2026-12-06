@@ -52,6 +52,7 @@ import {
 	W_NS,
 	type ImageData,
 	type ImageInline,
+	type OpaqueInline,
 	type ParagraphNode,
 	type TableNode,
 	type TextInline
@@ -152,6 +153,65 @@ describe('typing and deleting', () => {
 	});
 });
 
+describe('deleting fields and markers', () => {
+	const xml = document.implementation.createDocument(W_NS, 'w:document', null);
+	function marker(name: string, attrs: Record<string, string> = {}, level: 'run' | 'paragraph' = 'run'): OpaqueInline {
+		const element = xml.createElementNS(W_NS, `w:${name}`);
+		for (const [key, value] of Object.entries(attrs)) element.setAttributeNS(W_NS, `w:${key}`, value);
+		return { type: 'opaque', element, level, label: '', length: 0, style: {} };
+	}
+	const fld = (type: 'begin' | 'separate' | 'end') => marker('fldChar', { fldCharType: type });
+	const instr = () => marker('instrText');
+	const names = (paragraph: ParagraphNode) =>
+		paragraph.inlines.map((inline) =>
+			inline.type === 'opaque'
+				? `${inline.element.localName}${inline.element.getAttributeNS(W_NS, 'fldCharType') ? `:${inline.element.getAttributeNS(W_NS, 'fldCharType')}` : ''}`
+				: inline.type === 'text'
+					? inline.text
+					: inline.type
+		);
+
+	it('removes a field with its result when the whole result is deleted, keeping other markers', () => {
+		const a = createParagraph([
+			textRun('See page '),
+			fld('begin'),
+			instr(),
+			fld('separate'),
+			textRun('5'),
+			fld('end'),
+			marker('bookmarkStart', { id: '1' }, 'paragraph'),
+			textRun(' now')
+		]);
+		const state = deleteBackward({ ...doc(a), selection: rangeOf(a.id, 4, a.id, 10) });
+		expect(names(p(state, 0))).toEqual(['See ', 'bookmarkStart', ' now']);
+		// Deleting exactly the result also removes the field.
+		const exact = deleteBackward({ ...doc(a), selection: rangeOf(a.id, 9, a.id, 10) });
+		expect(names(p(exact, 0))).toEqual(['See page ', 'bookmarkStart', ' now']);
+		// A partly deleted result keeps the field.
+		const partial = deleteBackward({ ...doc(a), selection: rangeOf(a.id, 4, a.id, 9) });
+		expect(names(p(partial, 0))).toEqual(['See ', 'fldChar:begin', 'instrText', 'fldChar:separate', '5', 'fldChar:end', 'bookmarkStart', ' now']);
+	});
+
+	it('keeps comment and bookmark markers of removed paragraphs when joining across paragraphs', () => {
+		const a = createParagraph([textRun('Alpha'), fld('begin'), instr(), fld('separate'), textRun('Res'), fld('end'), textRun('Tail')]);
+		const b = createParagraph([marker('commentRangeStart', { id: '7' }, 'paragraph'), textRun('Mid'), marker('bookmarkStart', { id: '2' }, 'paragraph')]);
+		const c = createParagraph([textRun('Ga'), marker('commentRangeEnd', { id: '7' }, 'paragraph'), marker('commentReference', { id: '7' }), textRun('mma')]);
+		const state = deleteBackward({ ...doc(a, b, c), selection: rangeOf(a.id, 2, c.id, 2) });
+		expect(state.blocks).toHaveLength(1);
+		expect(names(p(state, 0))).toEqual(['Al', 'commentRangeStart', 'bookmarkStart', 'commentRangeEnd', 'commentReference', 'mma']);
+	});
+
+	it('never leaves a field begin without its end when joining across paragraphs', () => {
+		const a = createParagraph([textRun('Ab'), fld('begin'), instr(), fld('separate'), textRun('Res')]);
+		const c = createParagraph([textRun('More'), fld('end'), textRun('Z')]);
+		const state = deleteBackward({ ...doc(a, c), selection: rangeOf(a.id, 1, c.id, 2) });
+		expect(names(p(state, 0))).toEqual(['A', 'fldChar:begin', 'instrText', 'fldChar:separate', 're', 'fldChar:end', 'Z']);
+		// When the deletion takes the rest of the result, the field goes too.
+		const all = deleteBackward({ ...doc(a, c), selection: rangeOf(a.id, 1, c.id, 4) });
+		expect(names(p(all, 0))).toEqual(['AZ']);
+	});
+});
+
 describe('run formatting', () => {
 	it('toggles bold over a range, splitting runs at its ends', () => {
 		const a = createParagraph('Hello world');
@@ -238,9 +298,25 @@ describe('paragraph formatting', () => {
 		let state = toggleList({ ...doc(a), selection: caretAt(a.id, 0) }, 'bullet', numbering);
 		expect(p(state, 0).props.list).toEqual({ kind: 'bullet', numId: '7', ilvl: 0 });
 		state = toggleList(state, 'number', numbering);
-		expect(p(state, 0).props.list).toEqual({ kind: 'number', ilvl: 0 });
+		expect(p(state, 0).props.list).toMatchObject({ kind: 'number', ilvl: 0 });
+		expect(p(state, 0).props.list?.numId).toBeUndefined();
 		state = toggleList(state, 'number', numbering);
 		expect(p(state, 0).props.list).toBeUndefined();
+	});
+
+	it('starts each new numbered list on its own, continuing only the list right above', () => {
+		const a = createParagraph('One');
+		const b = createParagraph('Two');
+		const gap = createParagraph('Text');
+		const c = createParagraph('Three');
+		let state = toggleList({ ...doc(a, b, gap, c), selection: caretAt(a.id, 0) }, 'number');
+		state = toggleList({ ...state, selection: caretAt(b.id, 0) }, 'number');
+		state = toggleList({ ...state, selection: caretAt(c.id, 0) }, 'number');
+		const key = (index: number) => p(state, index).props.list?.listKey;
+		expect(key(0)).toBeTruthy();
+		expect(key(1)).toBe(key(0));
+		expect(key(3)).toBeTruthy();
+		expect(key(3)).not.toBe(key(0));
 	});
 
 	it('Enter on an empty list item ends the list', () => {
@@ -311,6 +387,49 @@ describe('tables', () => {
 		// "Total" spans columns 0-1, so inserting after column 0 widens it.
 		expect(t.rows[2].cells.map((cell) => cell.gridSpan)).toEqual([3, 1]);
 		expect(t.rows[1].cells).toHaveLength(4);
+	});
+
+	/** A 4x2 table whose first column merges rows `from`..`to` vertically. */
+	function mergedTable(from: number, to: number): EditorState {
+		const rows = Array.from({ length: 4 }, (_, r) => ({
+			id: `r${r}`,
+			cells: [0, 1].map((c) => ({
+				id: `c${r}${c}`,
+				gridSpan: 1,
+				...(c === 0 && r === from ? { vMerge: 'restart' as const } : {}),
+				...(c === 0 && r > from && r <= to ? { vMerge: 'continue' as const } : {}),
+				blocks: [createParagraph(`${r}${c}`)]
+			}))
+		}));
+		const t: TableNode = { type: 'table', id: 'tm', grid: [1000, 1000], rows };
+		return { blocks: [t], selection: null };
+	}
+	const inRow = (state: EditorState, r: number): EditorState => ({
+		...state,
+		selection: caretAt(table(state).rows[r].cells[1].blocks[0].id, 0)
+	});
+	const merges = (state: EditorState) => table(state).rows.map((row) => row.cells[0].vMerge);
+
+	it('deleting the row that starts a vertical merge hands the start to the next row', () => {
+		expect(merges(deleteTableRow(inRow(mergedTable(0, 2), 0)))).toEqual(['restart', 'continue', undefined]);
+		// A two-row merge that loses its first row is no merge at all.
+		expect(merges(deleteTableRow(inRow(mergedTable(0, 1), 0)))).toEqual([undefined, undefined, undefined]);
+		expect(merges(deleteTableRow(inRow(mergedTable(1, 2), 1)))).toEqual([undefined, undefined, undefined]);
+		// Deleting a continuing row keeps the merge (or ends it when one row is left).
+		expect(merges(deleteTableRow(inRow(mergedTable(0, 2), 1)))).toEqual(['restart', 'continue', undefined]);
+		expect(merges(deleteTableRow(inRow(mergedTable(0, 1), 1)))).toEqual([undefined, undefined, undefined]);
+	});
+
+	it('a row inserted inside a vertical merge continues it', () => {
+		const below0 = insertTableRow(inRow(mergedTable(0, 1), 0), 'below');
+		expect(merges(below0)).toEqual(['restart', 'continue', 'continue', undefined, undefined]);
+		const above1 = insertTableRow(inRow(mergedTable(0, 1), 1), 'above');
+		expect(merges(above1)).toEqual(['restart', 'continue', 'continue', undefined, undefined]);
+		// At the edges of the merge the new row stands alone.
+		const below1 = insertTableRow(inRow(mergedTable(0, 1), 1), 'below');
+		expect(merges(below1)).toEqual(['restart', 'continue', undefined, undefined, undefined]);
+		const above0 = insertTableRow(inRow(mergedTable(0, 1), 0), 'above');
+		expect(merges(above0)).toEqual([undefined, 'restart', 'continue', undefined, undefined]);
 	});
 
 	it('deletes the whole table and puts the caret after it', () => {
@@ -423,6 +542,59 @@ describe('tracked changes', () => {
 		);
 		expect(p(state, 0).inlines[0].change?.kind).toBe('insertion');
 		expect(listParagraphs(state.blocks)).toHaveLength(1);
+	});
+});
+
+describe('tracked paragraph marks', () => {
+	const texts = (state: EditorState) => state.blocks.map((block) => paragraphText(block as ParagraphNode));
+
+	it('records Enter as an inserted paragraph mark; reject joins the paragraphs again, accept keeps them', () => {
+		const a = createParagraph('Hello world');
+		const state = insertParagraphBreak({ ...doc(a), selection: caretAt(a.id, 5) }, { track: track() });
+		expect(texts(state)).toEqual(['Hello', ' world']);
+		expect(p(state, 0).mark).toMatchObject({ kind: 'insertion', author: 'Avery' });
+		expect(p(state, 1).mark).toBeUndefined();
+		expect(listChanges(state.blocks).map((change) => [change.kind, change.text])).toEqual([['insertion', '¶']]);
+		const rejected = rejectAllChanges(state);
+		expect(texts(rejected)).toEqual(['Hello world']);
+		expect(p(rejected, 0).mark).toBeUndefined();
+		const accepted = acceptChange(state, p(state, 0).mark!.id);
+		expect(texts(accepted)).toEqual(['Hello', ' world']);
+		expect(listChanges(accepted.blocks)).toEqual([]);
+	});
+
+	it('pasting lines while tracking marks every new paragraph mark', () => {
+		const a = createParagraph('');
+		const state = pasteText({ ...doc(a), selection: caretAt(a.id, 0) }, 'x\ny\nz', { track: track() });
+		expect(texts(state)).toEqual(['x', 'y', 'z']);
+		expect(state.blocks.map((block) => (block as ParagraphNode).mark?.kind)).toEqual(['insertion', 'insertion', undefined]);
+		expect(texts(rejectAllChanges(state))).toEqual(['']);
+	});
+
+	it('Backspace right after a tracked Enter removes the inserted mark', () => {
+		const a = createParagraph('Hello world');
+		const options = { track: track() };
+		let state = insertParagraphBreak({ ...doc(a), selection: caretAt(a.id, 5) }, options);
+		state = deleteBackward(state, options);
+		expect(texts(state)).toEqual(['Hello world']);
+		expect(listChanges(state.blocks)).toEqual([]);
+		expect(state.selection).toEqual(caretAt(a.id, 5));
+	});
+
+	it('a tracked deletion across paragraphs deletes their marks, so accepting it joins them', () => {
+		const a = createParagraph('One');
+		const b = createParagraph('Two');
+		const c = createParagraph('Three');
+		// Deleting the whole of "Two" with its paragraph mark.
+		const state = deleteBackward({ ...doc(a, b, c), selection: rangeOf(b.id, 0, c.id, 0) }, { track: track() });
+		expect(texts(state)).toEqual(['One', 'Two', 'Three']);
+		expect(state.blocks.map((block) => (block as ParagraphNode).mark?.kind)).toEqual([undefined, 'deletion', undefined]);
+		expect(texts(acceptAllChanges(state))).toEqual(['One', 'Three']);
+		expect(texts(rejectAllChanges(state))).toEqual(['One', 'Two', 'Three']);
+		// Backspace at the start of a paragraph deletes the mark before it.
+		const back = deleteBackward({ ...doc(a, b), selection: caretAt(b.id, 0) }, { track: track() });
+		expect(p(back, 0).mark?.kind).toBe('deletion');
+		expect(texts(acceptAllChanges(back))).toEqual(['OneTwo']);
 	});
 });
 

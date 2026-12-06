@@ -505,7 +505,10 @@ describe('forms', () => {
 			expect((screen.getByRole('textbox', { name: 'fullName' }) as HTMLInputElement).value).toBe('Grace')
 		);
 		expect(screen.getByRole('checkbox', { name: 'agree' })).toBeChecked();
-		expect(screen.getByText('Form values imported.')).toHaveAttribute('role', 'status');
+		// Names that are not fields are reported, not silently dropped.
+		expect(
+			screen.getByText('Form values imported, except "unknown": no such field or not a valid value.')
+		).toHaveAttribute('role', 'alert');
 
 		let exported: Blob | undefined;
 		Object.defineProperty(URL, 'createObjectURL', {

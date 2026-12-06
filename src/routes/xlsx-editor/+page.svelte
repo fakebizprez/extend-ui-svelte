@@ -165,7 +165,7 @@
 		header of each column outside a table has the same menu, which sorts every row under the
 		frozen rows (or under the first row) across the sheet. Rows move with their formulas
 		(relative references follow the row) and formats, as one undo step. It does not sort over
-		merged cells.
+		merged cells, and a column outside a table does not sort rows that cross a table.
 	</li>
 	<li>
 		Range selection follows upstream: drag across cells, Shift+click, click or drag the row and
@@ -186,10 +186,12 @@
 		Copy and paste follow upstream: Ctrl/Cmd+C writes tab-separated text of the shown values,
 		an HTML table, and the editor's own payload, which keeps formulas. Ctrl/Cmd+V pastes that
 		payload, or rows copied from Excel, Google Sheets or a text editor, at the active cell and
-		selects the pasted range. Formulas paste as written (references do not shift) and styles are
-		not copied, as upstream. Cut differs: upstream's context-menu Cut clears the cells at once
+		selects the pasted range. Styles are not copied, as upstream. Formulas differ: upstream
+		pastes them as written; here a pasted copy moves their relative references by the distance
+		it moved, as Excel does. Cut differs too: upstream's context-menu Cut clears the cells at once
 		and Ctrl/Cmd+X does nothing; here Ctrl/Cmd+X follows Excel, marking the cells with a dashed
-		outline and moving them when pasted (Escape or another edit cancels the cut).
+		outline and moving them, references unchanged, when pasted (Escape or another edit cancels
+		the cut).
 	</li>
 </ul>
 

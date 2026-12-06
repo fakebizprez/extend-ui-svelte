@@ -155,6 +155,11 @@ export class DocumentRenderer {
 		for (const side of PARAGRAPH_BORDER_SIDES) {
 			if (props.borders?.[side]) p.style.setProperty(`border-${side}`, BORDER_LINE);
 		}
+		// A tracked paragraph mark shows as a pilcrow (drawn by the editor's CSS).
+		if (paragraph.mark && this.#options.showChanges) {
+			p.dataset.markChange = paragraph.mark.kind;
+			p.title = `Paragraph mark. ${changeTitle(paragraph.mark.kind, paragraph.mark.author, paragraph.mark.date)}`;
+		}
 		if (props.list) {
 			p.dataset.list = props.list.kind;
 			p.style.paddingLeft = `${1.75 * (props.list.ilvl + 1)}em`;
@@ -261,11 +266,15 @@ export class DocumentRenderer {
 		table.rows.forEach((row, rowIndex) => {
 			const tr = doc.createElement('tr');
 			row.cells.forEach((cell, cellIndex) => {
-				if (cell.vMerge === 'continue' && rowIndex > 0) return;
+				// A "continue" is covered by the cell above only when that cell is part of a merge.
+				if (cell.vMerge === 'continue' && rowIndex > 0) {
+					const index = starts[rowIndex - 1].indexOf(starts[rowIndex][cellIndex]);
+					if (index >= 0 && table.rows[rowIndex - 1].cells[index].vMerge) return;
+				}
 				const td = doc.createElement('td');
 				td.dataset.cellId = cell.id;
 				if (cell.gridSpan > 1) td.colSpan = cell.gridSpan;
-				if (cell.vMerge === 'restart') {
+				if (cell.vMerge) {
 					let span = 1;
 					for (let below = rowIndex + 1; below < table.rows.length; below += 1) {
 						const index = starts[below].indexOf(starts[rowIndex][cellIndex]);
@@ -311,7 +320,7 @@ export class DocumentRenderer {
 				if (element.dataset.marker !== undefined) delete element.dataset.marker;
 				continue;
 			}
-			const key = list.numId ?? `new-${list.kind}`;
+			const key = list.numId ?? list.listKey ?? `new-${list.kind}`;
 			const levels = counters.get(key) ?? [];
 			levels[list.ilvl] = (levels[list.ilvl] ?? 0) + 1;
 			levels.length = list.ilvl + 1;

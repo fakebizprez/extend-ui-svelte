@@ -135,6 +135,11 @@ export interface ListProps {
 	kind: 'bullet' | 'number';
 	/** w:numId; undefined until the exporter allocates a definition. */
 	numId?: string;
+	/**
+	 * Groups the paragraphs of a list made in the editor that has no w:numId yet:
+	 * each key gets its own numbering definition on export, so it counts from 1.
+	 */
+	listKey?: string;
 	ilvl: number;
 }
 
@@ -166,6 +171,8 @@ export interface ParagraphNode {
 	baseProps?: ParagraphProps;
 	/** The original w:pPr; unknown properties survive edits. */
 	pPr?: Element;
+	/** A tracked insertion or deletion of the paragraph mark (w:pPr/w:rPr/w:ins or w:del). */
+	mark?: ChangeMark;
 	inlines: Inline[];
 	/** The w:p it was read from (attributes such as w14:paraId survive edits). */
 	source?: Element;
@@ -595,11 +602,16 @@ export function parseParagraph(p: Element, context: ParseContext): ParagraphNode
 	const props = parseParagraphProps(pPr, context);
 	const inlines: Inline[] = [];
 	parseInlines(p, {}, context, inlines);
+	const markRPr = firstChild(pPr, 'rPr');
+	const inserted = firstChild(markRPr, 'ins');
+	const deleted = firstChild(markRPr, 'del');
+	const mark = inserted ? parseChangeMark(inserted, 'insertion') : deleted ? parseChangeMark(deleted, 'deletion') : undefined;
 	return markPristine<ParagraphNode>({
 		type: 'paragraph',
 		id: createId('p'),
 		props,
 		...(pPr ? { pPr, baseProps: props } : {}),
+		...(mark ? { mark } : {}),
 		inlines,
 		source: p
 	});
@@ -692,6 +704,19 @@ export function parseBlocks(container: Element, context: ParseContext): BlockNod
 		else blocks.push(opaqueBlock(child));
 	}
 	return blocks;
+}
+
+// Paragraph-level content that w:ins and w:del cannot hold (they take run content only).
+const OUTSIDE_REVISIONS = new Set(['fldSimple', 'subDoc', 'hyperlink']);
+
+/** False for paragraph-level opaque content (w:fldSimple, w:subDoc) that cannot carry a tracked change. */
+export function canTrackChange(inline: Inline): boolean {
+	return !(
+		inline.type === 'opaque' &&
+		inline.level === 'paragraph' &&
+		inline.element.namespaceURI === W_NS &&
+		OUTSIDE_REVISIONS.has(inline.element.localName)
+	);
 }
 
 // ---------------------------------------------------------------------------

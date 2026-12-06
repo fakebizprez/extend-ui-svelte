@@ -720,41 +720,84 @@ async function readSheetTables(zip: JSZip, sheetPath: string): Promise<XlsxTable
 	return tables;
 }
 
+/** Runs one part's reader; a part that fails is logged and read as `fallback`. */
+async function readOrWarn<T>(part: string, read: () => Promise<T> | T, fallback: T): Promise<T> {
+	try {
+		return await read();
+	} catch (failure) {
+		console.warn(`Could not read ${part} formatting; it is left out.`, failure);
+		return fallback;
+	}
+}
+
 /**
  * Reads cell formatting, column widths, merges and frozen panes from .xlsx
  * bytes. Never rejects: files without SpreadsheetML parts (.xls, .ods, CSV)
- * or with unreadable parts come back as EMPTY_XLSX_FORMATTING.
+ * come back as EMPTY_XLSX_FORMATTING. Each part is read on its own, so one
+ * unreadable part does not blank the rest: an unreadable styles, theme or
+ * shared-strings part reads as empty, and a sheet that fails is left out of
+ * `sheets` (its formats, merges included, are unknown). Failures are logged.
  */
 export async function readWorkbookFormatting(
 	data: ArrayBuffer | Uint8Array
 ): Promise<XlsxWorkbookFormatting> {
+	let zip: JSZip;
+	let parts: Awaited<ReturnType<typeof readWorkbookParts>>;
+	let SSF: typeof import('xlsx').SSF;
 	try {
-		const [{ default: JSZip }, { SSF }] = await Promise.all([import('jszip'), import('xlsx')]);
-		const zip = await JSZip.loadAsync(data);
-		const parts = await readWorkbookParts(zip);
-		if (!parts) return EMPTY_XLSX_FORMATTING;
-		// The styles part and theme are parsed once and shared by every reader below.
-		const stylesSheet = styleSheet(await readPart(zip, parts.relOfType('/styles')));
-		const colors = colorContext(stylesSheet, await readPart(zip, parts.relOfType('/theme')));
-		const styles = stylesSheet
-			? cellFormats(stylesSheet, colors, SSF.get_table() as Record<number, string>)
-			: [];
-		const context = {
-			dxfs: stylesSheet ? differentialStyles(stylesSheet, colors) : [],
-			richStrings: sharedStringRuns(
-				await readPart(zip, parts.relOfType('/sharedStrings')),
-				() => colors
-			),
-			colors
-		};
-		const sheets: Record<string, XlsxSheetFormatting> = {};
-		for (const sheet of parts.sheets) {
-			const formatting = parseSheetFormatting(await readPart(zip, sheet.path), context);
-			formatting.tables = await readSheetTables(zip, sheet.path);
-			sheets[sheet.name] = formatting;
-		}
-		return { styles, sheets };
+		const [{ default: JSZipClass }, xlsx] = await Promise.all([import('jszip'), import('xlsx')]);
+		SSF = xlsx.SSF;
+		zip = await JSZipClass.loadAsync(data);
+		parts = await readWorkbookParts(zip);
 	} catch {
+		// Not a zip package (.xls, .ods, CSV) or no readable workbook part.
 		return EMPTY_XLSX_FORMATTING;
 	}
+	if (!parts) return EMPTY_XLSX_FORMATTING;
+	const workbook = parts;
+	// The styles part and theme are parsed once and shared by every reader below.
+	const stylesSheet = await readOrWarn(
+		'styles',
+		async () => styleSheet(await readPart(zip, workbook.relOfType('/styles'))),
+		null
+	);
+	const colors = await readOrWarn(
+		'theme',
+		async () => colorContext(stylesSheet, await readPart(zip, workbook.relOfType('/theme'))),
+		colorContext(stylesSheet, null)
+	);
+	const styles = await readOrWarn(
+		'cell styles',
+		() =>
+			stylesSheet ? cellFormats(stylesSheet, colors, SSF.get_table() as Record<number, string>) : [],
+		[]
+	);
+	const context = {
+		dxfs: await readOrWarn(
+			'differential styles',
+			() => (stylesSheet ? differentialStyles(stylesSheet, colors) : []),
+			[]
+		),
+		richStrings: await readOrWarn(
+			'shared strings',
+			async () =>
+				sharedStringRuns(await readPart(zip, workbook.relOfType('/sharedStrings')), () => colors),
+			[]
+		),
+		colors
+	};
+	const sheets: Record<string, XlsxSheetFormatting> = {};
+	for (const sheet of workbook.sheets) {
+		const formatting = await readOrWarn(
+			`sheet "${sheet.name}"`,
+			async () => {
+				const result = parseSheetFormatting(await readPart(zip, sheet.path), context);
+				result.tables = await readSheetTables(zip, sheet.path);
+				return result;
+			},
+			null
+		);
+		if (formatting) sheets[sheet.name] = formatting;
+	}
+	return { styles, sheets };
 }

@@ -213,6 +213,24 @@ describe('DocxEditor', () => {
 			expect(screen.getByRole('button', { name: 'Undo' })).toBeEnabled();
 		});
 
+		it('applies a spellcheck replacement to its target range, not at the caret', async () => {
+			await renderRich();
+			const closing = paragraphWith('Closing remarks');
+			place(closing, 0, 7);
+			const target = document.getSelection()!.getRangeAt(0).cloneRange();
+			place(closing, 3);
+			const event = new InputEvent('beforeinput', {
+				inputType: 'insertReplacementText',
+				data: 'Ending',
+				bubbles: true,
+				cancelable: true
+			});
+			Object.defineProperty(event, 'getTargetRanges', { value: () => [target] });
+			content().dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(true);
+			expect(paragraphWith('Ending').textContent).toBe('Ending remarks2');
+		});
+
 		it('splits paragraphs, deletes, pastes and commits IME composition', async () => {
 			await renderRich();
 			const count = paragraphs().length;
@@ -317,8 +335,8 @@ describe('DocxEditor', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Bulleted list' }));
 			expect(paragraphWith('Closing').dataset.marker).toBe('•');
 			await fireEvent.click(screen.getByRole('button', { name: 'Numbered list' }));
-			// The file's numbered list (numId 2) already has "First step": numbering continues, like Word.
-			expect(paragraphWith('Closing').dataset.marker).toBe('2.');
+			// A new numbered list starts at 1: it does not continue the file's list (numId 2, "First step").
+			expect(paragraphWith('Closing').dataset.marker).toBe('1.');
 		});
 	});
 
@@ -516,6 +534,18 @@ describe('DocxEditor', () => {
 					await original.zip.file(part)!.async('string')
 				);
 			}
+		});
+
+		it('reports an error when the browser cannot save the file and no onExport handles it', async () => {
+			const original = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+			Object.defineProperty(URL, 'createObjectURL', { value: undefined, configurable: true, writable: true });
+			onTestFinished(() => {
+				if (original) Object.defineProperty(URL, 'createObjectURL', original);
+				else delete (URL as { createObjectURL?: unknown }).createObjectURL;
+			});
+			await renderRich();
+			await fireEvent.click(screen.getByRole('button', { name: 'Download DOCX' }));
+			await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/Download failed/));
 		});
 
 		it('keeps Import, Download and zoom available in read-only mode', async () => {

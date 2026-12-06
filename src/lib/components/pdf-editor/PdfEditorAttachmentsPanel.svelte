@@ -11,6 +11,8 @@
 	interface Props {
 		/** null while loading. */
 		items: readonly PdfEditorAttachmentItem[] | null;
+		/** The embedded files could not be read; shown instead of "No attachments". */
+		error?: string;
 		/** Attach file and Remove are allowed. */
 		canModify?: boolean;
 		onDownload?: (item: PdfEditorAttachmentItem) => void;
@@ -18,7 +20,7 @@
 		onRemove?: (item: PdfEditorAttachmentItem) => void;
 	}
 
-	let { items, canModify = true, onDownload, onAttach, onRemove }: Props = $props();
+	let { items, error = '', canModify = true, onDownload, onAttach, onRemove }: Props = $props();
 
 	let fileInput: HTMLInputElement | null = $state(null);
 </script>
@@ -48,6 +50,8 @@
 	</div>
 	{#if items === null}
 		<p class="pdf-editor-attachments-empty" role="status">Loading attachments…</p>
+	{:else if error && items.length === 0}
+		<p class="pdf-editor-attachments-empty" role="alert">{error}</p>
 	{:else if items.length === 0}
 		<div class="pdf-editor-attachments-empty">
 			<p class="pdf-editor-attachments-title">No attachments</p>

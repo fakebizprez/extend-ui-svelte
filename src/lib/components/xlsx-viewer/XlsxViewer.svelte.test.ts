@@ -1213,6 +1213,39 @@ describe('XlsxViewer hidden rows, conditional formats, rich text, spill and sele
 		);
 	});
 
+	it('steps over a merged cell in one key press and copies it from any covered cell', async () => {
+		const workbook = utils.book_new();
+		const sheet = utils.aoa_to_sheet([
+			['Left', 'Merged', null, null, 'Right'],
+			['a', 'b', 'c', 'd', 'e']
+		]);
+		sheet['!merges'] = [{ s: { r: 0, c: 1 }, e: { r: 0, c: 3 } }];
+		utils.book_append_sheet(workbook, sheet, 'Merges');
+		const data = new Uint8Array(write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
+		const { container } = render(XlsxViewer, { ...DARK, data });
+		await screen.findByRole('gridcell', { name: 'Merged' });
+		const active = () => container.querySelector<HTMLElement>('.xlsx-cell.selected')?.dataset.cell;
+
+		await fireEvent.click(cell(container, 'A1')!);
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight' });
+		expect(active()).toBe('B1');
+		// One press leaves the 3-wide merge, as in Excel.
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight' });
+		expect(active()).toBe('E1');
+		// Arrowing back lands on a covered cell (D1); the merge shows as active.
+		await fireEvent.keyDown(grid(), { key: 'ArrowLeft' });
+		expect(active()).toBe('B1');
+		const setData = vi.fn();
+		await fireEvent.copy(grid(), { clipboardData: { setData } });
+		expect(setData).toHaveBeenCalledWith('text/plain', 'Merged');
+		await fireEvent.keyDown(grid(), { key: 'ArrowLeft' });
+		expect(active()).toBe('A1');
+		// Down from the merge starts from its column.
+		await fireEvent.keyDown(grid(), { key: 'ArrowRight' });
+		await fireEvent.keyDown(grid(), { key: 'ArrowDown' });
+		expect(active()).toBe('B2');
+	});
+
 	it('sorts an Excel table from its header menu, in view only', async () => {
 		const { container } = await renderFeatures();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Orders' }));
@@ -1240,6 +1273,31 @@ describe('XlsxViewer hidden rows, conditional formats, rich text, spill and sele
 		);
 		await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Sort ascending' }));
 		expect(cell(container, 'A2')).toHaveTextContent('SO-3');
+	});
+
+	it('keeps ties in the previous sort order when sorting again, as Excel does', async () => {
+		// SO-3's amount becomes 320, tying SO-1.
+		const zip = await JSZip.loadAsync(features());
+		const path = 'xl/worksheets/sheet2.xml';
+		const xml = await zip.file(path)!.async('string');
+		zip.file(path, xml.replace('<c r="C4"><v>75</v></c>', '<c r="C4"><v>320</v></c>'));
+		const data = await zip.generateAsync({ type: 'uint8array' });
+		const { container } = render(XlsxViewer, { ...DARK, data });
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Orders' }));
+		await screen.findByRole('gridcell', { name: /Cobalt/ });
+		const sortBy = async (ref: string, name: string) => {
+			await fireEvent.click(within(cell(container, ref)!).getByRole('button', { name: 'Column menu' }));
+			await fireEvent.click(screen.getByRole('menuitemradio', { name }));
+		};
+		const orders = () => ['A2', 'A3', 'A4', 'A5'].map((ref) => cell(container, ref)?.textContent);
+
+		await sortBy('B1', 'Sort ascending');
+		expect(orders()).toEqual(['SO-2', 'SO-3', 'SO-1', 'SO-4']);
+		// SO-3 and SO-1 tie on 320 and keep the customer order.
+		await sortBy('C1', 'Sort ascending');
+		expect(orders()).toEqual(['SO-3', 'SO-1', 'SO-4', 'SO-2']);
+		await fireEvent.click(within(cell(container, 'C1')!).getByRole('button', { name: 'Column menu' }));
+		expect(screen.getByRole('menuitemradio', { name: 'Sort ascending' })).toHaveAttribute('aria-checked', 'true');
 	});
 
 	it('renders the grid inside a renderScroller snippet', async () => {

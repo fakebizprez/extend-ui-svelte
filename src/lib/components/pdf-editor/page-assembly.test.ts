@@ -41,6 +41,17 @@ describe('page assembly', () => {
 		await expect(appendPdfPages(await pdfOf([100]), locked)).rejects.toThrow('Cannot append a password-protected PDF.');
 	});
 
+	it('keeps the reason when the other PDF cannot be read or its encryption is not supported', async () => {
+		await expect(appendPdfPages(await pdfOf([100]), new TextEncoder().encode('not a pdf'))).rejects.not.toThrow(
+			'password-protected'
+		);
+		const unsupported = await PDFDocument.load(await pdfOf([250]));
+		unsupported.context.trailerInfo.Encrypt = unsupported.context.obj({ Filter: 'Adobe.PubSec', V: 4, R: 4 });
+		await expect(appendPdfPages(await pdfOf([100]), await unsupported.save())).rejects.toThrow(
+			'This encryption is not supported.'
+		);
+	});
+
 	it('extracts the chosen pages in order', async () => {
 		expect(await widths(await extractPdfPages(await pdfOf([100, 200, 300]), [0, 2]))).toEqual([100, 300]);
 	});

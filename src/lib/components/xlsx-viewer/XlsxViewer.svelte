@@ -306,9 +306,11 @@
 	let dragSelecting = false;
 	// Formula display mode (Excel's Show Formulas): cells show formulas, not results.
 	let showFormulas = $state(false);
-	// Table sorts in view, per sheet name and table name.
+	// Table sorts in view, per sheet name and table name, oldest first. Each
+	// sort runs on the order the ones before it left, so ties keep that order,
+	// as in Excel; the last is the table's current sort.
 	let tableSorts = $state.raw<
-		Record<string, Record<string, { col: number; direction: TableSortDirection }>>
+		Record<string, Record<string, { col: number; direction: TableSortDirection }[]>>
 	>({});
 
 	/** A sheet's grid and formatting as shown: with its table sorts applied. */
@@ -318,9 +320,13 @@
 	): { grid: XlsxSheetGrid; format: XlsxSheetFormatting } {
 		const format = workbookCache?.formatting.sheets[sheetName] ?? EMPTY_SHEET;
 		let view = { grid, format };
-		for (const [name, sort] of Object.entries(tableSorts[sheetName] ?? {})) {
+		for (const [name, sorts] of Object.entries(tableSorts[sheetName] ?? {})) {
 			const table = format.tables.find((candidate) => candidate.name === name);
-			if (table) view = applyRowOrder(view.grid, view.format, tableRowOrder(view.grid.values, table, sort.col, sort.direction), table.range);
+			if (!table) continue;
+			for (const sort of sorts) {
+				const order = tableRowOrder(view.grid.values, table, sort.col, sort.direction);
+				view = applyRowOrder(view.grid, view.format, order, table.range);
+			}
 		}
 		return view;
 	}
@@ -983,8 +989,9 @@
 	/** Copies the selected cells as they are shown: tab-separated text and an HTML table. */
 	function handleCopy(event: ClipboardEvent): void {
 		const grid = shown?.grid;
-		if (!grid || !selected || !event.clipboardData) return;
-		const range = selectedRange ?? normalizeRange(selected, selected);
+		if (!grid || !selectedAnchor || !event.clipboardData) return;
+		// A single cell copies from its merge's anchor, where the value lives.
+		const range = selectedRange ?? normalizeRange(selectedAnchor, selectedAnchor);
 		const table: string[][] = [];
 		for (let row = range.start.row; row <= range.end.row; row += 1) {
 			const line: string[] = [];
@@ -1004,7 +1011,14 @@
 	function sortTable(tableName: string, col: number, direction: TableSortDirection): void {
 		const sheet = loadedSheet?.name;
 		if (sheet === undefined) return;
-		tableSorts = { ...tableSorts, [sheet]: { ...tableSorts[sheet], [tableName]: { col, direction } } };
+		const sorts = tableSorts[sheet]?.[tableName] ?? [];
+		const last = sorts.at(-1);
+		// Repeating the current sort changes nothing.
+		if (last?.col === col && last.direction === direction) return;
+		tableSorts = {
+			...tableSorts,
+			[sheet]: { ...tableSorts[sheet], [tableName]: [...sorts, { col, direction }] }
+		};
 		thumbnailCache = new Map();
 	}
 
@@ -1034,6 +1048,33 @@
 		}
 	}
 
+	/**
+	 * Where a move starts from: inside a merge, its far edge in the direction
+	 * of the key, so one press leaves the merge as in Excel.
+	 */
+	function mergeEdge(event: KeyboardEvent, position: GridPosition): GridPosition {
+		const key = `${position.row}:${position.col}`;
+		const merge = merges.covered.get(key) ?? merges.anchors.get(key);
+		if (!merge) return position;
+		const back = event.shiftKey;
+		switch (event.key) {
+			case 'ArrowRight':
+				return { ...position, col: merge.endCol };
+			case 'ArrowLeft':
+				return { ...position, col: merge.startCol };
+			case 'ArrowDown':
+				return { ...position, row: merge.endRow };
+			case 'ArrowUp':
+				return { ...position, row: merge.startRow };
+			case 'Tab':
+				return { ...position, col: back ? merge.startCol : merge.endCol };
+			case 'Enter':
+				return { ...position, row: back ? merge.startRow : merge.endRow };
+			default:
+				return position;
+		}
+	}
+
 	function handleGridKeydown(event: KeyboardEvent): void {
 		if (event.target !== gridEl || rows.length === 0 || colCount === 0) return;
 		const command = event.ctrlKey || event.metaKey;
@@ -1052,7 +1093,7 @@
 		const averageWidth = (totalWidth - rowHeaderW) / Math.max(1, colCount);
 		const averageHeight = bodyHeight / Math.max(1, bodyCount) || 1;
 		// With no active cell, keys act from A1, as upstream does.
-		const next = navigateGrid(event, selected ?? { row: 0, col: 0 }, {
+		const next = navigateGrid(event, mergeEdge(event, selected ?? { row: 0, col: 0 }), {
 			rowCount: rows.length,
 			colCount,
 			pageRows: Math.max(1, Math.floor((viewportHeight - stickyHeight) / averageHeight)),
@@ -1590,7 +1631,7 @@
 								>{/each}{:else}{cell.text}{/if}</span
 					>{#if cell.header}
 						{@const header = cell.header}
-						{@const sort = tableSorts[activeSheetName]?.[header.table.name]}
+						{@const sort = tableSorts[activeSheetName]?.[header.table.name]?.at(-1)}
 						{@render (renderTableHeaderMenu ?? defaultTableHeaderMenu)({
 							cell: { row: index, col: cell.col },
 							column: { name: header.table.columns[header.index] ?? cell.text, index: header.index },

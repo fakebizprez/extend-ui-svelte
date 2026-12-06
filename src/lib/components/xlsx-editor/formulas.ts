@@ -247,11 +247,14 @@ class Parser {
     return left;
   }
 
+  /** `^` chains left to right, as Excel's does: 2^3^2 is (2^3)^2. */
   private parsePower(): CellValue {
-    const base = this.parseUnary();
-    if (!this.isOp("^")) return base;
-    this.next();
-    return Math.pow(toOperand(base), toOperand(this.parseUnary()));
+    let left = this.parseUnary();
+    while (this.isOp("^")) {
+      this.next();
+      left = Math.pow(toOperand(left), toOperand(this.parseUnary()));
+    }
+    return left;
   }
 
   private parseUnary(): CellValue {
@@ -397,8 +400,9 @@ function evaluateFormula(
     const parser = new Parser(tokenize(formula), resolve);
     const value = parser.parseExpression();
     parser.expectEnd();
+    // Division by zero raised #DIV/0! already; NaN ((-8)^0.5) and overflow are #NUM!.
     if (typeof value === "number" && !Number.isFinite(value))
-      return new XlsxCellError("#DIV/0!");
+      return new XlsxCellError("#NUM!");
     // A formula pointing at a blank cell shows 0, as in Excel.
     return value ?? 0;
   } catch (failure) {

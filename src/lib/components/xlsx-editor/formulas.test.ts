@@ -139,6 +139,20 @@ describe("evaluateCell", () => {
     expect(String(evaluateCell("=NOSUCHCELL", get))).toBe("#NAME?");
   });
 
+  it("chains ^ left to right, as Excel does", () => {
+    const get = getterFromGrid(GRID);
+    expect(evaluateCell("=2^3^2", get)).toBe(64);
+    expect(evaluateCell("=-2^2", get)).toBe(4);
+    expect(evaluateCell("=2*3^2", get)).toBe(18);
+  });
+
+  it("returns #NUM! for results that are not numbers, keeping #DIV/0! for division by zero", () => {
+    const get = getterFromGrid(GRID);
+    expect(evaluateCell("=(-8)^0.5", get)).toEqual(new XlsxCellError("#NUM!"));
+    expect(evaluateCell("=10^400", get)).toEqual(new XlsxCellError("#NUM!"));
+    expect(evaluateCell("=5/(2-2)", get)).toEqual(new XlsxCellError("#DIV/0!"));
+  });
+
   it("returns zero for references outside the grid", () => {
     const get = getterFromGrid(GRID);
     expect(evaluateCell("=ZZZ999", get)).toBe(0);

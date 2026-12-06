@@ -580,14 +580,18 @@ async function writeAnnotation(ctx: WriteContext, item: PdfEditorAnnotation): Pr
 /* Forms                                                                                          */
 /* ---------------------------------------------------------------------------------------------- */
 
-/** The document's form, or null without one. An unreadable form throws when values must be written. */
-function getForm(pdf: PDFDocument, lib: PdfLib, mustWrite = false): PDFForm | null {
+/**
+ * The document's form, or null without one. An unreadable form throws with `mustRead`'s
+ * reason: when values must be written, or when redaction must remove fields (kept, they
+ * would leave their values reachable from /AcroForm).
+ */
+function getForm(pdf: PDFDocument, lib: PdfLib, mustRead: string | null = null): PDFForm | null {
 	// getForm() would add an empty AcroForm to documents without one.
 	if (!pdf.catalog.get(lib.PDFName.of('AcroForm'))) return null;
 	try {
 		return pdf.getForm();
 	} catch (failure) {
-		if (mustWrite) throw new Error('The PDF form could not be read, so the form values cannot be saved.', { cause: failure });
+		if (mustRead) throw new Error(`The PDF form could not be read, so ${mustRead}`, { cause: failure });
 		console.warn('pdf-editor: the PDF form could not be read; its fields are saved as they are.', failure);
 		return null;
 	}
@@ -622,14 +626,19 @@ function fillForm(form: PDFForm, lib: PdfLib, values: PdfEditorFormValues): void
 					if (!field.isChecked()) throw new Error('The checkbox has no checked state.');
 				} else field.uncheck();
 			} else if (field instanceof lib.PDFRadioGroup) {
-				if (field.getOptions().includes(value)) field.select(value);
-				else field.clear();
+				if (value === '' || value === 'Off') field.clear();
+				else if (field.getOptions().includes(value)) field.select(value);
+				else throw new Error(`"${value}" is not one of the field's options.`);
 			} else if (field instanceof lib.PDFDropdown) {
-				if (value) field.select(value);
-				else field.clear();
+				// pdf-lib would make a non-editable dropdown editable to take an unknown value.
+				if (!value) field.clear();
+				else if (field.isEditable() || field.getOptions().includes(value)) field.select(value);
+				else throw new Error(`"${value}" is not one of the field's options.`);
 			} else if (field instanceof lib.PDFOptionList) {
 				const options = field.getOptions();
-				const chosen = value.split('\n').filter((option) => options.includes(option));
+				const chosen = value ? value.split('\n') : [];
+				const unknown = chosen.find((option) => !options.includes(option));
+				if (unknown !== undefined) throw new Error(`"${unknown}" is not one of the field's options.`);
 				if (chosen.length) field.select(chosen);
 				else field.clear();
 			}
@@ -1229,7 +1238,16 @@ export async function exportEditorPdf(
 
 	// Form design, values, then fields that would leave with deleted pages or sit under a mark.
 	if (doc.fields) applyFieldDesign(pdf, lib, doc.fields, sourcePages, matrices, keptSources);
-	const form = getForm(pdf, lib, Object.keys(doc.formValues).length > 0);
+	const REDACT_FORM = 'the redacted form fields cannot be removed.';
+	const form = getForm(
+		pdf,
+		lib,
+		Object.keys(doc.formValues).length > 0
+			? 'the form values cannot be saved.'
+			: doc.appliedRedactions.length > 0
+				? REDACT_FORM
+				: null
+	);
 	if (form) {
 		fillForm(form, lib, doc.formValues);
 		const owners = widgetPageIndex(sourcePages, lib);
@@ -1318,7 +1336,7 @@ export async function exportEditorPdf(
 	const redacted = kept.map((edit, index) => (marksByPage.has(edit.sourcePage) ? index : -1)).filter((index) => index >= 0);
 	const second = await lib.PDFDocument.load(firstPass, { ignoreEncryption: true, updateMetadata: false });
 	const secondPages = second.getPages();
-	const secondForm = getForm(second, lib);
+	const secondForm = getForm(second, lib, REDACT_FORM);
 	const images: Array<{ index: number; image: PDFImage }> = [];
 	for (const index of redacted) {
 		const page = secondPages[index]!;

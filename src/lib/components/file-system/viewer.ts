@@ -47,7 +47,9 @@ export function knownFileUrl(
 
 /**
  * The file's URL, asking `getFileUrl` only when none is known; a resolved
- * URL is cached by path so revisits skip the presign. Failures yield `null`.
+ * URL is cached by path so revisits skip the presign. `null` means no URL
+ * exists. A `getFileUrl` failure is logged with the path and rethrown, so
+ * callers can show it rather than mistake it for a missing URL.
  */
 export async function resolveFileUrl(
 	file: FileSystemFileItem,
@@ -60,7 +62,8 @@ export async function resolveFileUrl(
 		const url = await getFileUrl(file);
 		if (url) cache.set(file.path, url);
 		return url || null;
-	} catch {
-		return null;
+	} catch (error) {
+		console.error(`[FileSystem] getFileUrl failed for "${file.path}"`, error);
+		throw error;
 	}
 }

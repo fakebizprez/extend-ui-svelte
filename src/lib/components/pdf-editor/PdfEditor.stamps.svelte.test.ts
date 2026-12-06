@@ -25,12 +25,17 @@ vi.mock('../../engines/pdf/index.js', () => ({
 	}
 }));
 
-const rendered = vi.hoisted(() => ({ calls: [] as { pageNumber: number; scale: number }[] }));
+const rendered = vi.hoisted(() => ({
+	calls: [] as { pageNumber: number; scale: number }[],
+	/** Held open: rasterize waits for it. */
+	gate: null as Promise<void> | null
+}));
 
 vi.mock('./rasterize.js', () => ({
 	createPageRasterizer: () => ({
 		rasterize: async (_bytes: Uint8Array, pageNumber: number, { scale }: { scale: number }) => {
 			rendered.calls.push({ pageNumber, scale });
+			if (rendered.gate) await rendered.gate;
 			return new Uint8Array([137, 80, 78, 71]);
 		},
 		dispose: async () => {}
@@ -49,6 +54,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(async () => {
 	rendered.calls = [];
+	rendered.gate = null;
 	const library = await pdfOf([150, 120]);
 	fetchMock = vi.fn(async (url: string) => {
 		// Upstream's default library is on a CDN; offline it fails and is skipped.
@@ -158,6 +164,38 @@ describe('Stamps panel', () => {
 		await fireEvent.click(within(panel).getAllByRole('button', { name: 'Remove stamp' })[0]!);
 		await waitFor(() => expect(within(panel).queryByRole('button', { name: 'Reviewed' })).toBeNull());
 		expect(within(panel).getByRole('button', { name: 'Custom stamp 2' })).toBeInTheDocument();
+	});
+
+	it('reports a stamp that could not be removed', async () => {
+		const { panel, onToast } = await openStamps();
+		await fireEvent.input(within(panel).getByRole('textbox', { name: 'Stamp text' }), { target: { value: 'Reviewed' } });
+		await fireEvent.click(within(panel).getByRole('button', { name: 'Add text stamp' }));
+		await within(panel).findByRole('button', { name: 'Reviewed' });
+		vi.spyOn(PDFDocument, 'load').mockRejectedValueOnce(new Error('broken library'));
+		await fireEvent.click(within(panel).getByRole('button', { name: 'Remove stamp' }));
+		await waitFor(() => expect(onToast).toHaveBeenCalledWith({ message: 'The stamp could not be removed.', tone: 'error' }));
+		expect(within(panel).getByRole('button', { name: 'Reviewed' })).toBeInTheDocument();
+	});
+
+	it('does not place a stamp on a document that replaced the one it was clicked on', async () => {
+		stubLayerBox();
+		const onAnnotationEvent = vi.fn();
+		const props = { defaultMode: 'annotate' as const, defaultZoom: 1, stampManifests: [FIXTURE], onAnnotationEvent };
+		const { rerender } = render(PdfEditor, { src: new Uint8Array(await pdfOf([612, 612, 612])), ...props });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		await fireEvent.click(screen.getByRole('button', { name: 'Rubber stamps' }));
+		const panel = screen.getByRole('region', { name: 'Stamps' });
+		const paid = await within(panel).findByRole('button', { name: 'Paid' });
+		await waitFor(() => expect(panel.querySelectorAll('img')).toHaveLength(2));
+		let release!: () => void;
+		rendered.gate = new Promise<void>((done) => (release = done));
+		await fireEvent.click(paid);
+		await click(screen.getByTestId('pdf-editor-draw-surface'), 300, 300);
+		await rerender({ src: new Uint8Array(await pdfOf([500, 500, 500])), ...props });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		release();
+		await new Promise((done) => setTimeout(done, 50));
+		expect(onAnnotationEvent).not.toHaveBeenCalled();
 	});
 
 	it('imports stamps from a PDF and exports a library as a PDF', async () => {

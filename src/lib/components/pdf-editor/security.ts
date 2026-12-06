@@ -318,6 +318,14 @@ export class UnsupportedEncryptionError extends Error {
 	}
 }
 
+/** Thrown when neither the owner nor the user password opens the file. */
+export class IncorrectPasswordError extends Error {
+	constructor() {
+		super('The password is incorrect.');
+		this.name = 'IncorrectPasswordError';
+	}
+}
+
 /** Read the standard handler and its crypt filters from an Encrypt dictionary. */
 function readHandler(lib: PdfLib, context: PDFContext, encrypt: PDFDict): { handler: StandardHandler; strings: CryptMethod; streams: CryptMethod } {
 	const { PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFString } = lib;
@@ -412,7 +420,7 @@ export async function unlockPdf(bytes: Uint8Array, password: string): Promise<{ 
 	const { handler, strings, streams } = readHandler(lib, context, encrypt);
 	const ownerKey = await fileKeyFor(handler, password, 'owner');
 	const key = ownerKey ?? (await fileKeyFor(handler, password, 'user'));
-	if (!key) throw new Error('The password is incorrect.');
+	if (!key) throw new IncorrectPasswordError();
 	const cipher: PdfCipher = { key, strings, streams, encryptMetadata: handler.encryptMetadata };
 
 	await transformContext(lib, context, cipher, false, encryptEntry instanceof lib.PDFRef ? encryptEntry : undefined);

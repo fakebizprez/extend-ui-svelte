@@ -141,6 +141,8 @@ function cellIsMatcher(
 	if (operands.length < (between ? 2 : 1)) return null;
 	const versus = (value: CellValue, operand: Operand) => compareValues(comparable(value, operand), operand);
 	return (value, row, col) => {
+		// An error cell matches no cellIs rule in Excel.
+		if (isError(value)) return false;
 		const [first, second] = operands.map((operand) => operand(row, col)) as Operand[];
 		if (!between) return (test as (order: number) => boolean)(versus(value, first as Operand));
 		const [low, high] =
@@ -735,16 +737,18 @@ export function evaluateConditionalFormats(
 					break;
 				}
 				case 'containsText':
-					matches = (value) => textOf(value).toLowerCase().includes(needle);
+					// Excel's text rules run SEARCH, LEFT or RIGHT on the cell, so an
+					// error cell contains, begins and ends with nothing.
+					matches = (value) => !isError(value) && textOf(value).toLowerCase().includes(needle);
 					break;
 				case 'notContainsText':
-					matches = (value) => !textOf(value).toLowerCase().includes(needle);
+					matches = (value) => isError(value) || !textOf(value).toLowerCase().includes(needle);
 					break;
 				case 'beginsWith':
-					matches = (value) => textOf(value).toLowerCase().startsWith(needle);
+					matches = (value) => !isError(value) && textOf(value).toLowerCase().startsWith(needle);
 					break;
 				case 'endsWith':
-					matches = (value) => textOf(value).toLowerCase().endsWith(needle);
+					matches = (value) => !isError(value) && textOf(value).toLowerCase().endsWith(needle);
 					break;
 				case 'containsBlanks':
 					matches = isBlank;

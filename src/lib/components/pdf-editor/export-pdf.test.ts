@@ -246,6 +246,13 @@ describe('exportEditorPdf: form values', () => {
 		}
 	});
 
+	it('fails the save, naming the field, when a choice value is not one of its options', async () => {
+		for (const values of [{ plan: 'enterprise' }, { country: 'Germany' }, { colors: 'Red\nPurple' }] as Record<string, string>[]) {
+			const doc = setFormValues(createDocumentState(3), values);
+			await expect(exportEditorPdf(await sourcePdf(), doc)).rejects.toThrow(`"${Object.keys(values)[0]}"`);
+		}
+	});
+
 	it('asks viewers to draw appearances when the default font cannot be loaded', async () => {
 		const source = await sourcePdf();
 		const spy = vi.spyOn(PDFForm.prototype, 'getDefaultFont').mockImplementation(() => {
@@ -538,6 +545,22 @@ describe('exportEditorPdf: redactions', () => {
 		const text = new TextDecoder('latin1').decode(bytes);
 		expect(text).not.toContain('REDACTED-IMAGE');
 		expect(text).toContain('KEPT-IMAGE');
+	});
+
+	it('fails a redacted export when the form cannot be read, rather than keep its fields and values', async () => {
+		const source = await sourcePdf();
+		const spy = vi.spyOn(PDFDocument.prototype, 'getForm').mockImplementation(() => {
+			throw new Error('broken AcroForm');
+		});
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			await expect(
+				exportEditorPdf(source, redacted(createDocumentState(3)), { rasterize: async () => PIXEL_PNG })
+			).rejects.toThrow(/form could not be read/i);
+		} finally {
+			spy.mockRestore();
+			warn.mockRestore();
+		}
 	});
 
 	it('refuses to export applied redactions without a rasterizer', async () => {

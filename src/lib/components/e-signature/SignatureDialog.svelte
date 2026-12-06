@@ -77,6 +77,8 @@
 	let pad: Pad | null = null;
 	let ready = $state(false);
 	let hasSignature = $state(false);
+	// Why the pad cannot be used, or why the saved signature is gone; shown in the dialog.
+	let loadError = $state<string | null>(null);
 
 	const aspectRatio = $derived(getSignatureAspectRatio(fieldBbox));
 	const canInitialize = $derived(
@@ -157,16 +159,42 @@
 			hasSignature = false;
 		};
 
-		(async () => {
-			const { default: SignaturePad } = await import('signature_pad');
+		// A redraw that fails leaves an empty pad to draw on again, never a stuck dialog.
+		const clearAfterFailedLoad = (target: Pad, error: unknown, message: string) => {
 			if (cancelled) return;
-			const created = new SignaturePad(node, options) as unknown as Pad;
+			console.error('[SignatureDialog] could not load the signature image', error);
+			target.clear();
+			hasSignature = false;
+			loadError = message;
+		};
+
+		(async () => {
+			let created: Pad;
+			try {
+				const { default: SignaturePad } = await import('signature_pad');
+				if (cancelled) return;
+				created = new SignaturePad(node, options) as unknown as Pad;
+			} catch (error) {
+				if (cancelled) return;
+				console.error('[SignatureDialog] could not load signature_pad', error);
+				loadError = 'The drawing pad could not be loaded. Close the dialog and try again.';
+				return;
+			}
 			instance = created;
 			pad = created;
-			await load(created, initial);
+			try {
+				await load(created, initial);
+			} catch (error) {
+				clearAfterFailedLoad(
+					created,
+					error,
+					'The saved signature could not be loaded. Draw a new one.'
+				);
+			}
 			if (cancelled) return;
 			created.addEventListener('endStroke', () => {
 				hasSignature = !created.isEmpty();
+				if (hasSignature) loadError = null;
 			});
 			if (typeof ResizeObserver !== 'undefined') {
 				let size = `${node.offsetWidth}x${node.offsetHeight}`;
@@ -175,7 +203,14 @@
 					if (next === size) return;
 					size = next;
 					// Resizing wipes the canvas: redraw what was there at the new size.
-					void load(created, created.isEmpty() ? undefined : created.toDataURL('image/png'));
+					const drawing = created.isEmpty() ? undefined : created.toDataURL('image/png');
+					load(created, drawing).catch((error: unknown) =>
+						clearAfterFailedLoad(
+							created,
+							error,
+							'The drawing could not be redrawn at the new size. Draw it again.'
+						)
+					);
 				});
 				observer.observe(node);
 			}
@@ -188,6 +223,7 @@
 			instance?.off();
 			pad = null;
 			ready = false;
+			loadError = null;
 		};
 	});
 
@@ -282,6 +318,9 @@
 						</div>
 					</div>
 				</div>
+				{#if loadError}
+					<p class="es-dialog-error" role="alert">{loadError}</p>
+				{/if}
 			</div>
 			<div class="es-dialog-footer">
 				<button type="button" class="es-dialog-button" disabled={!ready} onclick={clearPad}>
@@ -318,6 +357,7 @@
 		--es-dialog-border: #e5e5e5;
 		--es-dialog-accent: #171717;
 		--es-dialog-accent-fg: #ffffff;
+		--es-dialog-error: #b91c1c;
 		position: fixed;
 		inset: 0;
 		z-index: 50;
@@ -341,6 +381,7 @@
 		--es-dialog-border: rgb(255 255 255 / 0.1);
 		--es-dialog-accent: #fafafa;
 		--es-dialog-accent-fg: #171717;
+		--es-dialog-error: #f87171;
 	}
 
 	.es-dialog {
@@ -384,6 +425,12 @@
 
 	.es-dialog-panel {
 		padding: 0.25rem 1.5rem 0.25rem;
+	}
+
+	.es-dialog-error {
+		margin: 0.5rem 0 0;
+		font-size: 0.875rem;
+		color: var(--es-dialog-error);
 	}
 
 	/* Upstream keeps the drawing area white in both themes. */

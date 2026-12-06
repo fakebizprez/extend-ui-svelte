@@ -28,7 +28,8 @@
 	  shows the file's own formats (fonts, fills, borders, alignment, number
 	  formats, merges) with the edits on top; export writes edits as new cell
 	  formats cloned from each cell's own, and merges as the sheet's
-	  mergeCells. Pickers and menus are native selects and color inputs,
+	  mergeCells (merging is off on a sheet whose formats could not be read,
+	  so the file's merges are never overwritten unseen). Pickers and menus are native selects and color inputs,
 	  upstream's ellipsis "More alignment" menu (Do not wrap, Shrink to fit,
 	  Do not shrink) included; shrink to fit is written to the file, and the
 	  grid does not draw that text smaller. Merging keeps only each merge's
@@ -46,13 +47,14 @@
 	  from 50% to 400%; and files over 5 MB open read-only with a notice
 	  (zoom and column resize still work, as upstream). Upload is a toolbar button next to Export .xlsx instead of a
 	  workbook actions menu; the uploaded file replaces the source until
-	  `data` or `src` changes.
+	  `data` or `src` changes, and does not come back with an earlier source.
 	- Keyboard follows upstream react-xlsx: the grid is one Tab stop; arrows,
 	  Ctrl/Cmd+arrows, Home/End, PageUp/PageDown, Tab/Shift+Tab, and
 	  Enter/Shift+Enter move the active cell; Shift with the arrows, Home/End
 	  and PageUp/PageDown extends the selection; typing or F2 edits; Delete or
-	  Backspace clears the selection. In the cell editor Enter commits and
-	  stays, Escape cancels, and arrows commit and move. The header's column
+	  Backspace clears the selection. A merge is one cell to the keys: moves
+	  land on its top-left cell and one press leaves it. In the cell editor
+	  Enter commits and stays, Escape cancels, and arrows commit and move. The header's column
 	  menus and resize handles stay out of the Tab order; Alt+ArrowDown opens
 	  the active column's menu and Alt+Shift+ArrowLeft/Right resize it (port
 	  additions).
@@ -63,16 +65,17 @@
 	  letter header of each column outside a table has the same menu, which
 	  sorts every row under the frozen rows (or under the first row) across
 	  the sheet. Rows move with their formulas (relative references follow
-	  the row) and formats, as one undo step; not over merged cells.
+	  the row) and formats, as one undo step; not over merged cells, nor
+	  (for a column outside a table) over rows that cross a table.
 	- Range selection follows upstream react-xlsx (selection.ts): dragging,
 	  Shift+click, row and column header clicks or drags, and the corner select
 	  one rectangle; the active cell follows the moving corner; formatting
 	  applies to the whole range. Ctrl/Cmd+click or drag adds more
 	  ranges; formatting and Delete reach them all (merging needs one range).
 	  Dragging near an edge scrolls the grid. The fill handle at the
-	  selection's corner repeats it down, up or across (values, formulas as
-	  written, and formats), as one undo step. Ctrl/Cmd+A selects the sheet
-	  (a port addition).
+	  selection's corner repeats it down, up or across (values, formulas with
+	  relative references moved as in Excel, and formats), as one undo step.
+	  Ctrl/Cmd+A selects the sheet (a port addition).
 	- Undo and Redo follow upstream react-xlsx (history.ts): toolbar buttons,
 	  Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y; each step holds the cells
 	  one edit changed (typing, clearing, styling) with the selection before
@@ -82,11 +85,13 @@
 	  writes tab-separated text of the shown values, an HTML table, and a
 	  payload of the editor's own that keeps formulas; Ctrl/Cmd+V pastes that
 	  payload, or tab-separated text from other spreadsheet apps, at the
-	  active cell and selects the pasted range. Formulas paste as written
-	  (references do not shift) and styles are not copied, as upstream. Cut
-	  differs: upstream's context-menu Cut clears the cells at once and
-	  Ctrl/Cmd+X does nothing; here Ctrl/Cmd+X follows Excel, marking the
-	  cells and moving them on paste (Escape or another edit cancels).
+	  active cell and selects the pasted range. Styles are not copied, as
+	  upstream. Formulas differ: upstream pastes them as written; here a
+	  pasted copy moves their relative references by the distance it moved,
+	  as Excel does. Cut differs too: upstream's context-menu Cut clears the
+	  cells at once and Ctrl/Cmd+X does nothing; here Ctrl/Cmd+X follows
+	  Excel, marking the cells and moving them on paste with their references
+	  unchanged (Escape or another edit cancels).
 	- Exports: XlsxEditorSurface is the nearest equivalent of upstream's
 	  react-xlsx context surface (see its header): it takes XlsxEditor's props
 	  with upstream's surface props. Sheet tabs reuse xlsx-viewer's
@@ -119,7 +124,7 @@
 	};
 </script>
 <script lang="ts">
-	import { VirtualList } from '../../virtual-list/index.js';
+	import { computeWindow, VirtualList } from '../../virtual-list/index.js';
 	import WorkbookSheetTabs from '../xlsx-viewer/WorkbookSheetTabs.svelte';
 	import {
 		isPrintableKey,
@@ -298,7 +303,8 @@
 	let loadId = $state(0);
 	let exporting = $state(false);
 	let exportError = $state('');
-	// A workbook opened with Upload replaces the source until `data` or `src` changes.
+	// A workbook opened with Upload replaces the source until `data` or `src`
+	// changes; then it is dropped, so it does not come back with an old source.
 	let uploaded = $state.raw<{ bytes: Uint8Array; name: string; from: unknown } | null>(null);
 	let uploadInput: HTMLInputElement | null = $state(null);
 	// Column widths resized in the editor: px at 100% zoom, by sheet then column.
@@ -850,7 +856,8 @@
 			id: `${uid}-${copyCount}`,
 			rows: rows.length,
 			cols: range.end.col - range.start.col + 1,
-			cells
+			cells,
+			origin: { row: range.start.row, col: range.start.col }
 		};
 		const text = toClipboardText(rows);
 		event.clipboardData.setData('text/plain', text);
@@ -863,8 +870,10 @@
 	/**
 	 * Paste at the active cell, as upstream's pasteFromClipboard: the editor's
 	 * own payload keeps formulas; other text (from Excel, Sheets, or a text
-	 * editor) is read as tab-separated rows. The pasted range is selected, and
-	 * a pasted cut clears its cells outside the destination. One undo step.
+	 * editor) is read as tab-separated rows. As in Excel, a pasted copy moves
+	 * its formulas' relative references by the distance from where it was
+	 * copied, and a pasted cut keeps them and clears its cells outside the
+	 * destination. The pasted range is selected. One undo step.
 	 */
 	function handlePaste(event: ClipboardEvent): void {
 		if (editing || status !== 'ready' || !event.clipboardData) return;
@@ -892,16 +901,23 @@
 		event.preventDefault();
 		const sheet = activeSheetName;
 		const target = selected ?? { row: 0, col: 0 };
+		const cut = cutSource;
+		const moving = cut !== null && payload !== null && cut.id === payload.id;
+		// A copy's references follow it, as Excel's; a cut keeps them.
+		const shift = !moving && payload?.origin ? payload.origin : null;
 		const writes: CellWrite[] = [];
 		const covered = new Set<string>();
 		for (const { rowOffset, colOffset, value, formula } of contents) {
 			const row = target.row + rowOffset;
 			const col = target.col + colOffset;
 			covered.add(styleKey(row, col));
-			writes.push({ row, col, state: { ...readCell(sheet, row, col), value, formula, edited: true } });
+			const moved =
+				formula !== undefined && shift
+					? shiftFormula(formula, target.row - shift.row, target.col - shift.col)
+					: formula;
+			writes.push({ row, col, state: { ...readCell(sheet, row, col), value, formula: moved, edited: true } });
 		}
-		const cut = cutSource;
-		if (cut && payload && cut.id === payload.id) {
+		if (moving && cut) {
 			for (const { row, col } of rangeCells(cut.range)) {
 				if (cut.sheet === sheet && covered.has(styleKey(row, col))) continue;
 				const before = readCell(cut.sheet, row, col);
@@ -1170,7 +1186,8 @@
 	 * an Excel table's data rows within its columns, as upstream, or (a port
 	 * addition, for columns outside tables) every row under the header (the
 	 * frozen rows, or the first row) across the sheet. One undo step; not
-	 * done over merged cells, as Excel refuses.
+	 * done over merged cells, as Excel refuses, nor (for a sheet sort) over
+	 * an Excel table's cells, whose header and totals rows would move.
 	 */
 	function sortColumn(col: number, direction: SortDirection, table?: XlsxTable): void {
 		if (readOnly || status !== 'ready') return;
@@ -1185,6 +1202,7 @@
 		const crosses = (merge: XlsxMergeRange) =>
 			merge.endRow >= first && merge.startRow <= last && merge.endCol >= startCol && merge.startCol <= endCol;
 		if ((merges[sheet] ?? []).some(crosses)) return;
+		if (!table && activeTables.some((other) => crosses(other.range))) return;
 		const rows = Array.from({ length: last - first + 1 }, (_, offset) => first + offset);
 		const evaluate = activeEvaluator;
 		const order = sortedRows(rows, (row) => evaluate(row, col) ?? null, direction);
@@ -1205,6 +1223,10 @@
 	/** Edits the active cell; `initial` replaces its text (typing to edit). */
 	function startEdit(initial?: string): void {
 		if (!selected || status !== 'ready' || readOnly) return;
+		// A cell under a merge is not shown: edit the merge's top-left cell.
+		const shown = snapToMerge(selected);
+		if (shown !== selected) selection = cellSelection(shown);
+		if (!selected) return;
 		draftInitial = cellText(selected.row, selected.col);
 		draft = initial ?? draftInitial;
 		editing = true;
@@ -1249,11 +1271,49 @@
 
 	// The scrolling rows' viewport: the frozen rows take their share of `height`.
 	const bodyHeight = $derived(Math.max(rowPx, height - frozenRows * rowPx));
+	// The scrolling rows' scroll, mirrored from VirtualList's viewport (a new
+	// sheet starts at the top), so the first rendered row is known: a merge
+	// whose first row is above it is drawn from that row instead.
+	let bodyScroll = $state({ sheet: '', top: 0 });
+	const firstBodyRow = $derived(
+		frozenRows +
+			computeWindow({
+				itemCount: bodyRows.length,
+				itemHeight: rowPx,
+				viewportHeight: bodyHeight,
+				scrollTop: bodyScroll.sheet === activeSheetName ? bodyScroll.top : 0,
+				overscan
+			}).start
+	);
+
+	/** A cell under a merge becomes the merge's top-left cell, the one shown; others stay. */
+	function snapToMerge(cell: GridPosition): GridPosition {
+		const merge = activeMerges.covered.get(styleKey(cell.row, cell.col));
+		return merge ? { row: merge.startRow, col: merge.startCol } : cell;
+	}
+
+	/**
+	 * Where a key's move starts: from a merge, its far edge in the direction
+	 * of travel, so one press leaves the merge, as in Excel.
+	 */
+	function moveStart(cell: GridPosition, event: Pick<KeyboardEvent, 'key' | 'shiftKey'>): GridPosition {
+		const key = styleKey(cell.row, cell.col);
+		const merge = activeMerges.anchors.get(key) ?? activeMerges.covered.get(key);
+		if (!merge) return cell;
+		const back = event.shiftKey;
+		if (event.key === 'ArrowDown' || (event.key === 'Enter' && !back)) return { ...cell, row: merge.endRow };
+		if (event.key === 'ArrowUp' || (event.key === 'Enter' && back)) return { ...cell, row: merge.startRow };
+		if (event.key === 'ArrowRight' || (event.key === 'Tab' && !back)) return { ...cell, col: merge.endCol };
+		if (event.key === 'ArrowLeft' || (event.key === 'Tab' && back)) return { ...cell, col: merge.startCol };
+		return cell;
+	}
 
 	function moveTo(next: GridPosition, extend = false): void {
 		if (!extend) extraRanges = [];
-		selection = extend && selection ? extendSelection(selection, next) : cellSelection(next);
-		scrollToCell(next);
+		// The active cell is always one that is shown, never one under a merge.
+		const target = extend ? next : snapToMerge(next);
+		selection = extend && selection ? extendSelection(selection, target) : cellSelection(target);
+		scrollToCell(target);
 	}
 
 	function gridBounds() {
@@ -1351,7 +1411,11 @@
 			return;
 		}
 		const extend = event.shiftKey && EXTENDING_KEYS.has(event.key) && selection !== null;
-		const next = navigateGrid(event, extend && selection ? selection.focus : current, gridBounds());
+		const next = navigateGrid(
+			event,
+			extend && selection ? selection.focus : moveStart(current, event),
+			gridBounds()
+		);
 		if (!next) return;
 		event.preventDefault();
 		moveTo(next, extend);
@@ -1370,7 +1434,7 @@
 			const from = selected;
 			commitEdit();
 			const plain = { key: event.key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false };
-			const next = from && navigateGrid(plain, from, gridBounds());
+			const next = from && navigateGrid(plain, moveStart(from, plain), gridBounds());
 			if (next) moveTo(next);
 		} else {
 			return;
@@ -1496,7 +1560,16 @@
 				)
 			: []
 	);
-	const canMerge = $derived(multiCell && extraRanges.length === 0 && selectionMerges.length === 0);
+	// A sheet of an .xlsx package whose formats could not be read has unknown
+	// merges: writing a merge would replace them all, so merging is off there.
+	const mergesUnknown = $derived(
+		workbookCache?.workbook.bookType === 'xlsx' &&
+			activeSheetName in baseline.grids &&
+			!formatting.sheets[activeSheetName]
+	);
+	const canMerge = $derived(
+		!mergesUnknown && multiCell && extraRanges.length === 0 && selectionMerges.length === 0
+	);
 	const canMergeAcross = $derived(
 		canMerge && selectedRange !== null && selectedRange.start.col !== selectedRange.end.col
 	);
@@ -1533,7 +1606,7 @@
 	}
 
 	function unmergeSelection(): void {
-		if (selectionMerges.length === 0) return;
+		if (mergesUnknown || selectionMerges.length === 0) return;
 		const sheet = activeSheetName;
 		const kept = (merges[sheet] ?? []).filter((merge) => !selectionMerges.includes(merge));
 		applyWrites(sheet, [], { workbook: { ...workbookState(), merges: { ...merges, [sheet]: kept } } });
@@ -1764,8 +1837,10 @@
 		try {
 			const bytes = await exportBytes();
 			const name = exportFileName(await isMacroEnabledWorkbook(bytes));
-			downloadXlsxBytes(bytes, name);
+			const downloaded = downloadXlsxBytes(bytes, name);
 			onExport?.(bytes, name);
+			// Without onExport the download is the only result: say when it could not start.
+			if (!downloaded && !onExport) exportError = 'Could not download the workbook in this browser.';
 		} catch (failure) {
 			exportError = failure instanceof Error ? failure.message : 'Could not export workbook.';
 		} finally {
@@ -1777,6 +1852,10 @@
 	// (with SheetJS inside it) is loaded through a dynamic import.
 	$effect(() => {
 		const sourceKey: unknown = activeUpload?.bytes ?? data ?? src ?? null;
+		// Once its source changes the upload is gone for good, as XlsxViewer's.
+		untrack(() => {
+			if (uploaded !== null && activeUpload === null) uploaded = null;
+		});
 		// A new source is a new workbook: drop every per-workbook edit, style,
 		// and selection, as upstream does by remounting with key={src}.
 		sheetNames = [];
@@ -1796,6 +1875,7 @@
 		cutSource = null;
 		selection = null;
 		editing = false;
+		bodyScroll = { sheet: '', top: 0 };
 		errorMessage = '';
 		if (sourceKey === null || sourceKey === undefined) {
 			workbookCache = null;
@@ -2152,6 +2232,7 @@
 						type="button"
 						aria-pressed={selectionMerges.length > 0}
 						disabled={!canMerge}
+						title={mergesUnknown ? "This sheet's merges could not be read from the file" : undefined}
 						onclick={() => mergeSelection('center')}
 					>
 						Merge & Center
@@ -2170,7 +2251,9 @@
 						<option value="center" disabled={!canMerge}>Merge & Center</option>
 						<option value="across" disabled={!canMergeAcross}>Merge Across</option>
 						<option value="merge" disabled={!canMerge}>Merge Cells</option>
-						<option value="unmerge" disabled={selectionMerges.length === 0}>Unmerge Cells</option>
+						<option value="unmerge" disabled={mergesUnknown || selectionMerges.length === 0}>
+							Unmerge Cells
+						</option>
 					</select>
 				</div>
 				<div class="xlsx-styles" role="group" aria-label="Sheets">
@@ -2260,6 +2343,54 @@
 			<p class="xlsx-state-title">This sheet is empty.</p>
 		</div>
 	{:else}
+		<!-- One cell; `lift` rows above its slot when a merge is drawn from a lower row. -->
+		{#snippet gridCell(row: number, col: number, lift: number)}
+			{@const isSelected = selected !== null && selected.row === row && selected.col === col}
+			{@const inRange = allRanges.some((range) => rangeContains(range, row, col))}
+			{@const isEditing = isSelected && editing}
+			{@const header = tableHeaders.get(styleKey(row, col))}
+			<!-- Keyboard use goes through the grid, the single Tab stop, which
+				points at the active cell with aria-activedescendant. -->
+			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+			<div
+				role="gridcell"
+				id={cellId(row, col)}
+				class="xlsx-cell"
+				class:frozen-col={col < frozenCols}
+				class:selected={isSelected}
+				class:in-range={inRange && (multiCell || extraRanges.length > 0) && !isSelected}
+				class:merged={activeMerges.anchors.has(styleKey(row, col))}
+				data-testid="editor-cell"
+				data-row={row}
+				data-col={col}
+				aria-selected={inRange}
+				style={cellCss(row, col) + (lift ? `; margin-top: ${-lift * rowPx}px` : '')}
+				onpointerdown={(event) => handleCellPointerDown(event, row, col)}
+				onpointerenter={(event) => handleCellPointerEnter(event, row, col)}
+				onclick={(event) => {
+					// Ignore events bubbling up from the edit input, and Ctrl/Cmd+clicks,
+					// whose pointerdown already added the range.
+					if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey) return;
+					if (event.shiftKey && selection) extendToCell(row, col);
+					else selectCell(row, col);
+					focusGrid();
+				}}
+				ondblclick={(event) => {
+					if (event.target !== event.currentTarget) return;
+					selectCell(row, col);
+					startEdit();
+				}}
+			>
+				{#if !isEditing}
+					{displayAt(row, col)}
+					{#if header && renderTableHeaderMenu}
+						{@render renderTableHeaderMenu(headerMenuProps(col, header))}
+					{:else if header}
+						<WorkbookTableHeaderMenu {...headerMenuProps(col, header)} />
+					{/if}
+				{/if}
+			</div>
+		{/snippet}
 		<!-- One grid row; the frozen rows and the scrolling rows both render it. -->
 		{#snippet gridRow(index: number)}
 			<div
@@ -2285,58 +2416,19 @@
 					{#if cover}
 						<!-- Under a merge from a row above: a blank slot the merge draws over. -->
 						{#if cover.startRow < index && col === cover.startCol}
-							<div
-								class="xlsx-covered"
-								aria-hidden="true"
-								style={`grid-column: span ${cover.endCol - cover.startCol + 1}`}
-							></div>
+							{#if index === firstBodyRow && cover.startRow >= frozenRows}
+								<!-- The merge's first row is out of the window: draw it from here, lifted up to its row. -->
+								{@render gridCell(cover.startRow, cover.startCol, index - cover.startRow)}
+							{:else}
+								<div
+									class="xlsx-covered"
+									aria-hidden="true"
+									style={`grid-column: span ${cover.endCol - cover.startCol + 1}`}
+								></div>
+							{/if}
 						{/if}
 					{:else}
-						{@const isSelected = selected !== null && selected.row === index && selected.col === col}
-						{@const inRange = allRanges.some((range) => rangeContains(range, index, col))}
-						{@const isEditing = isSelected && editing}
-						{@const header = tableHeaders.get(styleKey(index, col))}
-						<!-- Keyboard use goes through the grid, the single Tab stop, which
-							points at the active cell with aria-activedescendant. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
-						<div
-							role="gridcell"
-							id={cellId(index, col)}
-							class="xlsx-cell"
-							class:frozen-col={col < frozenCols}
-							class:selected={isSelected}
-							class:in-range={inRange && (multiCell || extraRanges.length > 0) && !isSelected}
-							class:merged={activeMerges.anchors.has(styleKey(index, col))}
-							data-testid="editor-cell"
-							data-row={index}
-							data-col={col}
-							aria-selected={inRange}
-							style={cellCss(index, col)}
-							onpointerdown={(event) => handleCellPointerDown(event, index, col)}
-							onpointerenter={(event) => handleCellPointerEnter(event, index, col)}
-							onclick={(event) => {
-								// Ignore events bubbling up from the edit input, and Ctrl/Cmd+clicks,
-								// whose pointerdown already added the range.
-								if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey) return;
-								if (event.shiftKey && selection) extendToCell(index, col);
-								else selectCell(index, col);
-								focusGrid();
-							}}
-							ondblclick={(event) => {
-								if (event.target !== event.currentTarget) return;
-								selectCell(index, col);
-								startEdit();
-							}}
-						>
-							{#if !isEditing}
-								{displayAt(index, col)}
-								{#if header && renderTableHeaderMenu}
-									{@render renderTableHeaderMenu(headerMenuProps(col, header))}
-								{:else if header}
-									<WorkbookTableHeaderMenu {...headerMenuProps(col, header)} />
-								{/if}
-							{/if}
-						</div>
+						{@render gridCell(index, col, 0)}
 					{/if}
 				{/each}
 			</div>
@@ -2360,6 +2452,12 @@
 				oncopy={(event) => handleCopy(event, false)}
 				oncut={(event) => handleCopy(event, true)}
 				onpaste={handlePaste}
+				onscrollcapture={(event) => {
+					const target = event.target;
+					if (target instanceof HTMLElement && target.dataset.testid === 'virtual-viewport') {
+						bodyScroll = { sheet: activeSheetName, top: target.scrollTop };
+					}
+				}}
 			>
 				<!-- Header pointer selection mirrors the keyboard: Ctrl/Cmd+A and Shift+arrows. -->
 				<div role="row" class="xlsx-header-row" style={`grid-template-columns: ${gridTemplate};`}>

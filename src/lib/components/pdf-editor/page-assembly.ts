@@ -4,7 +4,7 @@
 // the source PDF, so every existing source page keeps its number and the
 // annotations, marks and fields stored against it stay valid; the editor then
 // places the new pages in its page order. pdf-lib loads lazily (client only).
-import { PDF_EDITOR_PERMISSIONS, unlockPdf } from './security.js';
+import { IncorrectPasswordError, PDF_EDITOR_PERMISSIONS, unlockPdf } from './security.js';
 
 export interface GrownSource {
 	bytes: Uint8Array;
@@ -30,8 +30,10 @@ export async function appendBlankPage(source: Uint8Array, size: { width: number;
  */
 export async function appendPdfPages(source: Uint8Array, other: Uint8Array): Promise<GrownSource> {
 	const { PDFDocument } = await import('pdf-lib');
-	const plain = await unlockPdf(other, '').catch(() => {
-		throw new Error('Cannot append a password-protected PDF.');
+	// Only a password failure means protected; unreadable files and unsupported encryption keep their reason.
+	const plain = await unlockPdf(other, '').catch((failure: unknown) => {
+		if (failure instanceof IncorrectPasswordError) throw new Error('Cannot append a password-protected PDF.', { cause: failure });
+		throw failure;
 	});
 	if (plain.security && !(plain.security.permissions & PDF_EDITOR_PERMISSIONS.copyContents)) {
 		throw new Error('Cannot append a PDF that does not allow copying its pages.');

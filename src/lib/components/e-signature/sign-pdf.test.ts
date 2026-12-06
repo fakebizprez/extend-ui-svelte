@@ -479,19 +479,18 @@ describe('stampSignedFields with initials and dates', () => {
 		expect(run.size).toBeGreaterThan(3);
 	});
 
-	it('falls back to the ISO signing date when the standard font cannot encode the text', async () => {
-		const doc = await PDFDocument.load(
-			await stampSignedFields(await blankPdfBytes(1), [
-				signatureField({
-					type: 'date',
-					imageDataUrl: undefined,
-					value: '٣/١٢/٢٠٢٦',
-					signedAt: '2026-12-03T10:00:00.000Z',
-					bbox: { x: 100, y: 400, width: 120, height: 20 }
-				})
-			])
-		);
-		expect(drawnText(pageContent(doc, 0)).map((run) => run.text)).toEqual(['2026-12-03']);
+	it('refuses to export a date the standard font cannot encode, naming the field', async () => {
+		const stamping = stampSignedFields(await blankPdfBytes(1), [
+			signatureField({
+				type: 'date',
+				label: 'Closing date',
+				imageDataUrl: undefined,
+				value: '٣/١٢/٢٠٢٦',
+				signedAt: '2026-12-03T10:00:00.000Z',
+				bbox: { x: 100, y: 400, width: 120, height: 20 }
+			})
+		]);
+		await expect(stamping).rejects.toThrow(/"Closing date".*٣\/١٢\/٢٠٢٦/);
 	});
 
 	it('skips an empty date field', async () => {

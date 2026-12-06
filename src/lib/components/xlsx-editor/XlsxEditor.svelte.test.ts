@@ -11,6 +11,12 @@ import XlsxEditor from "./XlsxEditor.svelte";
 import { patchWorkbookBytes } from "./workbook-patch.js";
 import { XlsxEditorPreview, type XlsxEditorProps } from "./index.js";
 
+// Pass-through, so one test can make the formatting reader come back empty.
+vi.mock("../../engines/xlsx/formatting.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../engines/xlsx/formatting.js")>();
+  return { ...actual, readWorkbookFormatting: vi.fn(actual.readWorkbookFormatting) };
+});
+
 // Pass-through, so one test can make the .xlsx patch writer fail.
 vi.mock("./workbook-patch.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./workbook-patch.js")>();
@@ -704,6 +710,35 @@ function columnTexts(col: number, rows: number): string[] {
   );
 }
 
+/** Scores: table A1:B5 (Name, Score) with a totals row; column D (Note) lies outside it. */
+async function scoresTableBytes(): Promise<Uint8Array> {
+  // Table A1:B5 with a totals row; column D lies outside it.
+  const workbook = utils.book_new();
+  utils.book_append_sheet(
+    workbook,
+    utils.aoa_to_sheet([
+      ["Name", "Score", null, "Note"],
+      ["Cobalt", 30, null, "n1"],
+      ["Acme", 10, null, "n2"],
+      ["Birch", 20, null, "n3"],
+      ["Total", 60, null, "n4"],
+    ]),
+    "Scores",
+  );
+  const zip = await JSZip.loadAsync(
+    write(workbook, { type: "array", bookType: "xlsx" }),
+  );
+  zip.file(
+    "xl/worksheets/_rels/sheet1.xml.rels",
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`,
+  );
+  zip.file(
+    "xl/tables/table1.xml",
+    `<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Scores" displayName="Scores" ref="A1:B5" totalsRowCount="1"><tableColumns count="2"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Score"/></tableColumns></table>`,
+  );
+  return zip.generateAsync({ type: "uint8array" });
+}
+
 describe("XlsxEditor interaction", () => {
   it("sorts the rows under the header from the column menu, as one undo step", async () => {
     render(XlsxEditor, { ...DARK, data: inventoryBytes() });
@@ -742,31 +777,7 @@ describe("XlsxEditor interaction", () => {
   });
 
   it("sorts an Excel table's data rows from its header cell menus, as upstream", async () => {
-    // Table A1:B5 with a totals row; column D lies outside it.
-    const workbook = utils.book_new();
-    utils.book_append_sheet(
-      workbook,
-      utils.aoa_to_sheet([
-        ["Name", "Score", null, "Note"],
-        ["Cobalt", 30, null, "n1"],
-        ["Acme", 10, null, "n2"],
-        ["Birch", 20, null, "n3"],
-        ["Total", 60, null, "n4"],
-      ]),
-      "Scores",
-    );
-    const zip = await JSZip.loadAsync(
-      write(workbook, { type: "array", bookType: "xlsx" }),
-    );
-    zip.file(
-      "xl/worksheets/_rels/sheet1.xml.rels",
-      `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`,
-    );
-    zip.file(
-      "xl/tables/table1.xml",
-      `<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Scores" displayName="Scores" ref="A1:B5" totalsRowCount="1"><tableColumns count="2"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Score"/></tableColumns></table>`,
-    );
-    const data = await zip.generateAsync({ type: "uint8array" });
+    const data = await scoresTableBytes();
     render(XlsxEditor, { ...DARK, data });
     await screen.findByRole("gridcell", { name: "Cobalt" });
 
@@ -789,6 +800,22 @@ describe("XlsxEditor interaction", () => {
     await fireEvent.keyDown(screen.getByRole("grid"), { key: "ArrowDown", altKey: true });
     await fireEvent.click(screen.getByRole("menuitemradio", { name: "Sort descending" }));
     expect(columnTexts(0, 5)).toEqual(["Name", "Cobalt", "Birch", "Acme", "Total"]);
+  });
+
+  it("does not sort a column outside a table when the rows cross the table, as with merges", async () => {
+    render(XlsxEditor, { ...DARK, data: await scoresTableBytes() });
+    await screen.findByRole("gridcell", { name: "Cobalt" });
+    const noteMenu = within(
+      screen.getByRole("columnheader", { name: "D" }),
+    ).getByRole("button", { name: "Column menu" });
+    await fireEvent.click(noteMenu);
+    await fireEvent.click(
+      screen.getByRole("menuitemradio", { name: "Sort descending" }),
+    );
+    // Sorting rows 2-5 across the sheet would move the table's totals row.
+    expect(columnTexts(0, 5)).toEqual(["Name", "Cobalt", "Acme", "Birch", "Total"]);
+    expect(columnTexts(3, 5)).toEqual(["Note", "n1", "n2", "n3", "n4"]);
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
   });
 
   it("closes the column menu with Escape and keeps header clicks off the selection", async () => {
@@ -2117,30 +2144,47 @@ describe("XlsxEditor copy and paste", () => {
     ]);
   });
 
-  it("keeps formulas when pasting its own copy, with or without the payload", async () => {
+  it("moves a copied formula's relative references by the paste offset, as Excel, with or without the payload", async () => {
     render(XlsxEditor, { ...DARK, data: lanesBytes() });
     expect(
       await screen.findByRole("gridcell", { name: "Reno-Austin" }),
     ).toBeVisible();
     const grid = screen.getByRole("grid");
+    // C6 holds =SUM(C3:C5).
     await fireEvent.click(cellAt(5, 2));
     const copied = clipboardData();
     await dispatchClipboard(grid, "copy", copied);
     expect(copied.data.get("text/plain")).toBe("7");
 
-    await fireEvent.click(cellAt(1, 0));
+    // One row up and one column right: D5.
+    await fireEvent.click(cellAt(4, 3));
     await dispatchClipboard(grid, "paste", copied);
-    expect(screen.getByTestId("formula-bar")).toHaveValue("=SUM(C3:C5)");
-    expect(cellAt(1, 0)).toHaveTextContent("7");
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=SUM(D2:D4)");
+    expect(cellAt(4, 3)).toHaveTextContent("1650");
 
     // Some browsers drop custom types: the text alone still matches the copy.
-    await fireEvent.click(cellAt(0, 0));
+    await fireEvent.click(cellAt(4, 2));
     await dispatchClipboard(
       grid,
       "paste",
       clipboardData({ "text/plain": "7" }),
     );
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=SUM(C2:C4)");
+    expect(cellAt(4, 2)).toHaveTextContent("4");
+  });
+
+  it("keeps a cut formula's references when it is moved, as Excel", async () => {
+    render(XlsxEditor, { ...DARK, data: lanesBytes() });
+    await screen.findByRole("gridcell", { name: "Reno-Austin" });
+    const grid = screen.getByRole("grid");
+    await fireEvent.click(cellAt(5, 2));
+    const cut = clipboardData();
+    await dispatchClipboard(grid, "cut", cut);
+    await fireEvent.click(cellAt(4, 3));
+    await dispatchClipboard(grid, "paste", cut);
     expect(screen.getByTestId("formula-bar")).toHaveValue("=SUM(C3:C5)");
+    expect(cellAt(4, 3)).toHaveTextContent("7");
+    expect(cellAt(5, 2)).toHaveTextContent("");
   });
 
   it("moves cut cells when they are pasted, and Escape cancels the cut", async () => {
@@ -2215,5 +2259,111 @@ describe("XlsxEditor copy and paste", () => {
 
     expect(event.defaultPrevented).toBe(false);
     expect(rowTexts(document.body, 1)[2]).toBe("120");
+  });
+});
+
+/** Merged: A1:B2 merged ("M"), C1:C3 and A3:B3 filled; plus a tall merge A5:A44 ("Tall") over 60 rows. */
+function mergedBytes(): Uint8Array {
+  const rows: (string | null)[][] = [
+    ["M", null, "c1"],
+    [null, null, "c2"],
+    ["a3", "b3", "c3"],
+    [null, null, null],
+    ["Tall", "r5", null],
+  ];
+  for (let row = 5; row < 60; row += 1) rows.push([null, `r${row + 1}`, null]);
+  const sheet = utils.aoa_to_sheet(rows);
+  sheet["!merges"] = [
+    { s: { r: 0, c: 0 }, e: { r: 1, c: 1 } },
+    { s: { r: 4, c: 0 }, e: { r: 43, c: 0 } },
+  ];
+  const workbook = utils.book_new();
+  utils.book_append_sheet(workbook, sheet, "Merged");
+  return new Uint8Array(
+    write(workbook, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+  );
+}
+
+describe("XlsxEditor merges", () => {
+  it("keeps a tall merge drawn after its first row scrolls out of the window", async () => {
+    render(XlsxEditor, { ...DARK, data: mergedBytes() });
+    await screen.findByRole("gridcell", { name: "Tall" });
+    const viewport = document.querySelector(
+      '[data-testid="virtual-viewport"]',
+    ) as HTMLElement;
+    // Row 31 at the top: rows 5 to 25 are out of the window, the merge reaches row 44.
+    viewport.scrollTop = 30 * 34;
+    viewport.dispatchEvent(new Event("scroll"));
+    await tick();
+    // Row 5, the merge's own row, is out of the window; the merge is still drawn, once.
+    expect(document.querySelector('[data-row-index="4"]')).toBeNull();
+    expect(screen.getAllByRole("gridcell", { name: "Tall" })).toHaveLength(1);
+    expect(cellAt(4, 0)).toHaveTextContent("Tall");
+    // Scrolled back up, it is drawn from its own row again.
+    viewport.scrollTop = 0;
+    viewport.dispatchEvent(new Event("scroll"));
+    await tick();
+    expect(screen.getAllByRole("gridcell", { name: "Tall" })).toHaveLength(1);
+    expect(cellAt(4, 0).closest("[data-row-index]")).toHaveAttribute("data-row-index", "4");
+  });
+
+  it("moves the active cell onto a merge's top-left cell and off the merge in one press", async () => {
+    render(XlsxEditor, { ...DARK, data: mergedBytes() });
+    await screen.findByRole("gridcell", { name: "M" });
+    const grid = screen.getByRole("grid");
+    const active = () => {
+      const id = grid.getAttribute("aria-activedescendant");
+      const cell = id ? document.getElementById(id) : null;
+      return cell ? `${cell.dataset.row}:${cell.dataset.col}` : null;
+    };
+    await fireEvent.click(cellAt(1, 2));
+    // B2 is under the merge: the move lands on A1.
+    await fireEvent.keyDown(grid, { key: "ArrowLeft" });
+    expect(active()).toBe("0:0");
+    // From the merge, one press leaves it: down to A3, right to C1.
+    await fireEvent.keyDown(grid, { key: "ArrowDown" });
+    expect(active()).toBe("2:0");
+    await fireEvent.keyDown(grid, { key: "ArrowUp" });
+    expect(active()).toBe("0:0");
+    await fireEvent.keyDown(grid, { key: "ArrowRight" });
+    expect(active()).toBe("0:2");
+    // Typing edits the shown cell, never a hidden one.
+    await fireEvent.keyDown(grid, { key: "ArrowLeft" });
+    await fireEvent.keyDown(grid, { key: "x" });
+    expect(screen.getByTestId("cell-input")).toHaveAccessibleName("Edit A1");
+  });
+});
+
+describe("XlsxEditor sources and export", () => {
+  it("reports an export that could not download when there is no onExport", async () => {
+    render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+    await gridLoaded();
+    await fireEvent.click(screen.getByTestId("export-button"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/download/i);
+  });
+
+  it("drops an upload once the source changes, even if the old source comes back", async () => {
+    const first = inventoryBytes();
+    const view = render(XlsxEditor, { ...DARK, data: first, fileName: "first.xlsx" });
+    await gridLoaded();
+    const file = new File([lanesBytes() as Uint8Array<ArrayBuffer>], "lanes.xlsx");
+    await fireEvent.change(screen.getByLabelText("Upload workbook file"), {
+      target: { files: [file] },
+    });
+    await screen.findByRole("gridcell", { name: "Reno-Austin" });
+    await view.rerender({ ...DARK, data: formattedBytes(), fileName: "first.xlsx" });
+    await screen.findByRole("gridcell", { name: "North" });
+    await view.rerender({ ...DARK, data: first, fileName: "first.xlsx" });
+    await gridLoaded();
+    expect(screen.getByTestId("workbook-name")).toHaveTextContent("first.xlsx");
+  });
+
+  it("does not merge or unmerge when the file's merges could not be read", async () => {
+    vi.mocked(readWorkbookFormatting).mockResolvedValueOnce({ styles: [], sheets: {} });
+    render(XlsxEditor, { ...DARK, data: inventoryBytes() });
+    await gridLoaded();
+    await fireEvent.click(cellAt(1, 1));
+    await fireEvent.keyDown(screen.getByRole("grid"), { key: "ArrowRight", shiftKey: true });
+    expect(screen.getByRole("button", { name: "Merge & Center" })).toBeDisabled();
   });
 });

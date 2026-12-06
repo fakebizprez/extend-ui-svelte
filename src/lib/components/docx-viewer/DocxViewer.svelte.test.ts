@@ -636,6 +636,29 @@ describe('DocxViewer', () => {
 		expect(screen.queryByText('Loading document…')).not.toBeInTheDocument();
 	});
 
+	it('downloads an uploaded file under its own name, even a legacy .doc', async () => {
+		vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:doc'), revokeObjectURL: vi.fn() }));
+		const clicked: string[] = [];
+		const click = vi
+			.spyOn(HTMLAnchorElement.prototype, 'click')
+			.mockImplementation(function (this: HTMLAnchorElement) {
+				clicked.push(this.download);
+			});
+		try {
+			render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
+			await screen.findByText(FIXTURE_TEXT);
+			mockSinglePage('UPLOADED DOC');
+			const file = new File(['fake'], 'memo.doc');
+			await fireEvent.change(screen.getByTestId('docx-file-input'), { target: { files: [file] } });
+			await screen.findByText('UPLOADED DOC');
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			expect(clicked).toEqual(['memo.doc']);
+		} finally {
+			click.mockRestore();
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('accepts Word documents in the upload input', async () => {
 		render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
 
