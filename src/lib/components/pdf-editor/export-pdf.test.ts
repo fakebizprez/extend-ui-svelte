@@ -522,7 +522,7 @@ describe('exportEditorPdf: redactions', () => {
 			const content =
 				name === 'Im1'
 					? '/Im1 Do'
-					: '% /Im1 Do BI\n(/Im1 Do, see BI report) Tj BI/W 1 /H 1 /CS /G /BPC 8 ID ( EI q 100 0 0 100 0 0 cm /Im2 % note\n Do Q BI /W 1 ID x EI';
+					: '% /Im1 Do BI\n(/Im1 Do, see BI report) Tj BI/W 1 /H 1 /CS /G /BPC 8 ID ( EI q 100 0 0 100 0 0 cm /Im2 % note\n Do Q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI';
 			page.node.set(PDFName.of('Contents'), context.register(context.stream(content)));
 		}
 		const doc = applyRedactions(
@@ -553,7 +553,7 @@ describe('drawnNames inline images', () => {
 	const after = ' EI /Im2 Do';
 
 	it('ends unfiltered data at its computed size', () => {
-		expect(drawnNames(`BI /W 5 /H 1 /CS /G /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
 		expect(drawnNames(`BI /W 1 /H 2 /CS /RGB /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
 	});
 
@@ -563,15 +563,16 @@ describe('drawnNames inline images', () => {
 
 	it("ends ASCII85 and JPEG data at their own end markers", () => {
 		expect(drawnNames(`BI /W 9 /H 9 /F /A85 ID a EI (b~>${after}`)).toEqual(['/Im2']);
-		expect(drawnNames(`BI /W 9 /H 9 /F [/DCT] ID \xff\xd8 EI (\xff\xd9${after}`)).toEqual(['/Im2']);
-	});
-
-	it('otherwise skips an EI followed by binary data', () => {
-		expect(drawnNames(`BI /W 9 /H 9 /F /Fl ID x EI /Im1 Do \x9c\x00${after}`)).toEqual(['/Im2']);
+		// The JPEG's APP0 segment and stuffed entropy bytes hold FF D9-like bytes that are not its end.
+		const jpeg = '\xff\xd8\xff\xe0\x00\x09\xff\xd9 EI (\xff\xda\x00\x02x\xff\x00 EI (\xff\xd9';
+		expect(drawnNames(`BI /W 9 /H 9 /F [/DCT] ID ${jpeg}${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI% note\n/W 1 /H 1 /CS /G /BPC 8 ID (${after}`)).toEqual(['/Im2']);
 	});
 
 	it('fails rather than guess when the end cannot be found', () => {
-		expect(() => drawnNames('BI /W 9 /H 9 /F /Fl ID x EI \x9c\x00 /Im2 Do')).toThrow(/inline image/);
+		// Compressed data without /L has no stated end, even when an EI looks plausible.
+		expect(() => drawnNames(`BI /W 9 /H 9 /F /Fl ID x EI /Im1 Do${after}`)).toThrow(/inline image/);
+		expect(() => drawnNames(`BI /W 9 /H 9 /F /DCT ID \xff\xd8 EI (${after}`)).toThrow(/inline image/);
 		expect(() => drawnNames('BI /W 1 /H 1 /CS /G /BPC 8')).toThrow(/inline image/);
 	});
 });

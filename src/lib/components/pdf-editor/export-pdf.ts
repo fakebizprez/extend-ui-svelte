@@ -944,9 +944,31 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
 }
 
-/** Whether the bytes after an inline image read as content-stream operators rather than binary data. */
-function looksLikeOperators(content: string, from: number): boolean {
-	return /^[\0\t\n\f\r\x20-\x7e]*$/.test(content.slice(from, from + 64));
+/**
+ * The index just past a JPEG's end-of-image marker, walking its segments by
+ * their declared lengths (as PDF.js does) so bytes inside metadata or
+ * stuffed entropy data are never taken for the end; -1 if it is malformed.
+ */
+function jpegEnd(content: string, start: number): number {
+	const byte = (at: number) => content.charCodeAt(at);
+	if (byte(start) !== 0xff || byte(start + 1) !== 0xd8) return -1;
+	let at = start + 2;
+	while (at + 1 < content.length) {
+		if (byte(at) !== 0xff) return -1;
+		while (byte(at + 1) === 0xff) at += 1;
+		const marker = byte(at + 1);
+		at += 2;
+		if (marker === 0xd9) return at;
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+		if (at + 1 >= content.length) return -1;
+		at += (byte(at) << 8) | byte(at + 1);
+		if (marker !== 0xda) continue;
+		// Entropy-coded data runs to the next marker: FF not followed by a stuffed 00 or a restart.
+		while (at + 1 < content.length && !(byte(at) === 0xff && byte(at + 1) !== 0 && (byte(at + 1) < 0xd0 || byte(at + 1) > 0xd7))) {
+			at += 1;
+		}
+	}
+	return -1;
 }
 
 /** The index just past an `EI` that starts, after optional whitespace, at `from`; -1 if there is none. */
@@ -965,10 +987,10 @@ function inlineComponents(dict: string): number | undefined {
 
 /**
  * Where an inline image's data ends: the index just past its EI. The data has
- * no delimiter, so, as PDF readers do, this tries in order its /L length, its
- * first filter's own end marker, the size of unfiltered data, and last an EI
- * followed by operators rather than binary data. It throws when none of these
- * finds the end, so a redacted export never guesses.
+ * no delimiter, so this uses only what states its end: the /L length, the
+ * first filter's own end marker (ASCIIHex, ASCII85, a JPEG's segments) or the
+ * size of unfiltered data, each followed by EI. Anything else (compressed
+ * data without /L) throws, so a redacted export never depends on a guess.
  */
 function inlineImageEnd(content: string, begin: number): number {
 	const id = /\sID[\0\t\n\f\r ]/g;
@@ -990,9 +1012,8 @@ function inlineImageEnd(content: string, begin: number): number {
 		const close = content.indexOf('~>', start);
 		if (close >= 0) candidate = endMarkerAt(content, close + 2);
 	} else if (filter === 'DCT' || filter === 'DCTDecode') {
-		for (let at = content.indexOf('\xff\xd9', start); at >= 0 && candidate < 0; at = content.indexOf('\xff\xd9', at + 2)) {
-			candidate = endMarkerAt(content, at + 2);
-		}
+		const end = jpegEnd(content, start);
+		if (end >= 0) candidate = endMarkerAt(content, end);
 	} else if (filter === undefined) {
 		const width = number(/\/(?:Width|W)\b\s*(\d+)/);
 		const height = number(/\/(?:Height|H)\b\s*(\d+)/);
@@ -1003,13 +1024,6 @@ function inlineImageEnd(content: string, begin: number): number {
 		}
 	}
 	if (candidate >= 0) return candidate;
-
-	const marker = /[\0\t\n\f\r ]EI(?=[\0\t\n\f\r ]|$)/g;
-	marker.lastIndex = start - 1;
-	for (let match = marker.exec(content); match; match = marker.exec(content)) {
-		const after = match.index + match[0].length;
-		if (looksLikeOperators(content, after)) return after;
-	}
 	throw new Error('Cannot redact: the end of an inline image on a kept page cannot be found.');
 }
 
@@ -1028,7 +1042,7 @@ function withoutCommentsAndStrings(content: string): string {
 		else if (
 			char === 'B' &&
 			content[index + 1] === 'I' &&
-			/^[\s/<[]?$/.test(content[index + 2] ?? '') &&
+			/^[\s/<[%]?$/.test(content[index + 2] ?? '') &&
 			/^[\s)\]>]?$/.test(content[index - 1] ?? '')
 		) {
 			index = inlineImageEnd(content, index + 2) - 1;
