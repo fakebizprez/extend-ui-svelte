@@ -274,14 +274,24 @@ function unshareFormula(sheet: SheetCells, cell: Element, formulas: Record<strin
 	}
 }
 
-function widenDimension(root: Element, extent: { row: number; col: number }): void {
+interface Extent {
+	minRow: number;
+	minCol: number;
+	maxRow: number;
+	maxCol: number;
+}
+
+/** Grows the dimension to cover the edited cells, at both ends. */
+function widenDimension(root: Element, extent: Extent): void {
+	if (extent.maxRow < 0) return;
 	const dimension = child(root, 'dimension');
 	const [start, end] = (dimension?.getAttribute('ref') ?? '').split(':');
 	const from = start ? decodeCellRef(start) : null;
 	const to = (end ? decodeCellRef(end) : from) ?? from;
 	if (!dimension || !from || !to) return;
-	const last = { row: Math.max(to.row, extent.row), col: Math.max(to.col, extent.col) };
-	dimension.setAttribute('ref', `${encodeCellRef(from.row, from.col)}:${encodeCellRef(last.row, last.col)}`);
+	const first = { row: Math.min(from.row, extent.minRow), col: Math.min(from.col, extent.minCol) };
+	const last = { row: Math.max(to.row, extent.maxRow), col: Math.max(to.col, extent.maxCol) };
+	dimension.setAttribute('ref', `${encodeCellRef(first.row, first.col)}:${encodeCellRef(last.row, last.col)}`);
 }
 
 /** `#rrggbb` as a SpreadsheetML ARGB color. */
@@ -551,6 +561,47 @@ function requestRecalculation(workbook: Document): void {
 const RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const WORKSHEET_TYPE = `${RELATIONSHIPS_NS}/worksheet`;
 const WORKSHEET_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
+const STYLES_TYPE = `${RELATIONSHIPS_NS}/styles`;
+const STYLES_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml';
+/** The minimal stylesheet Excel writes, for a package that has none. */
+const DEFAULT_STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="${SPREADSHEET_NS}"><fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+
+/**
+ * Writes a stylesheet created for a package that had none at `path`, with its
+ * workbook relationship (unless one already points there) and content type.
+ */
+async function addStylesPart(
+	zip: JSZip,
+	workbookPath: string,
+	path: string,
+	hasRelationship: boolean
+): Promise<void> {
+	if (!hasRelationship) {
+		const relsPart = relsPath(workbookPath);
+		const rels = await readDoc(zip, relsPart);
+		const relRoot = rels.doc.documentElement;
+		const ids = new Set(children(relRoot, 'Relationship').map((rel) => rel.getAttribute('Id')));
+		let r = 1;
+		while (ids.has(`rId${r}`)) r += 1;
+		const rel = createLike(relRoot, 'Relationship');
+		rel.setAttribute('Id', `rId${r}`);
+		rel.setAttribute('Type', STYLES_TYPE);
+		const folder = workbookPath.slice(0, workbookPath.lastIndexOf('/') + 1);
+		rel.setAttribute('Target', path.startsWith(folder) ? path.slice(folder.length) : `/${path}`);
+		relRoot.append(rel);
+		zip.file(relsPart, serialize(rels.doc, rels.xml));
+	}
+	const types = await readDoc(zip, '[Content_Types].xml');
+	const overrides = descendants(types.doc, 'Override');
+	if (!overrides.some((override) => override.getAttribute('PartName') === `/${path}`)) {
+		const override = createLike(types.doc.documentElement, 'Override');
+		override.setAttribute('PartName', `/${path}`);
+		override.setAttribute('ContentType', STYLES_CONTENT_TYPE);
+		types.doc.documentElement.append(override);
+		zip.file('[Content_Types].xml', serialize(types.doc, types.xml));
+	}
+}
 
 /** Whether a package is a macro-enabled workbook (.xlsm), by its workbook content type. */
 export async function isMacroEnabledWorkbook(bytes: Uint8Array): Promise<boolean> {
@@ -732,9 +783,14 @@ export async function patchWorkbookBytes(
 		parts = (await readWorkbookParts(zip)) as WorkbookParts;
 	}
 
-	const stylesPath = parts.relOfType('/styles');
-	const stylesXml = await readPart(zip, stylesPath);
-	const styles = new StyleSheet(stylesXml && stylesPath ? parseStrict(stylesXml, stylesPath) : null);
+	const stylesRel = parts.relOfType('/styles');
+	let stylesXml = await readPart(zip, stylesRel);
+	// A package without a stylesheet gets Excel's default one when a style edit needs it.
+	const createStyles = !stylesXml && edits.some((edit) => edit.cells.some((cell) => cell.style));
+	if (createStyles) stylesXml = DEFAULT_STYLES;
+	const stylesPath =
+		stylesRel ?? `${parts.workbookPath.slice(0, parts.workbookPath.lastIndexOf('/') + 1)}styles.xml`;
+	const styles = new StyleSheet(stylesXml ? parseStrict(stylesXml, stylesPath) : null);
 	let contentChanged = false;
 
 	for (const edit of edits) {
@@ -747,7 +803,7 @@ export async function patchWorkbookBytes(
 		const sheetData = child(root, 'sheetData');
 		if (!sheetData) throw new Error(`Cannot export: ${part.path} has no sheetData.`);
 		const sheet = new SheetCells(root, sheetData);
-		const extent = { row: 0, col: 0 };
+		const extent: Extent = { minRow: Infinity, minCol: Infinity, maxRow: -1, maxCol: -1 };
 
 		for (const patch of edit.cells) {
 			const existing = sheet.has(patch.row, patch.col) ? sheet.cell(patch.row, patch.col) : null;
@@ -774,8 +830,10 @@ export async function patchWorkbookBytes(
 				if (style) cell.setAttribute('s', String(style));
 				else cell.removeAttribute('s');
 			}
-			extent.row = Math.max(extent.row, patch.row);
-			extent.col = Math.max(extent.col, patch.col);
+			extent.minRow = Math.min(extent.minRow, patch.row);
+			extent.minCol = Math.min(extent.minCol, patch.col);
+			extent.maxRow = Math.max(extent.maxRow, patch.row);
+			extent.maxCol = Math.max(extent.maxCol, patch.col);
 		}
 		widenDimension(root, extent);
 		if (edit.merges) writeMerges(root, edit.merges);
@@ -783,8 +841,9 @@ export async function patchWorkbookBytes(
 		zip.file(part.path, serialize(doc, xml));
 	}
 
-	if (styles.changed && styles.doc && stylesPath && stylesXml) {
+	if (styles.changed && styles.doc && stylesXml) {
 		zip.file(stylesPath, serialize(styles.doc, stylesXml));
+		if (createStyles) await addStylesPart(zip, parts.workbookPath, stylesPath, stylesRel !== undefined);
 	}
 	if (contentChanged || sheetRemoved) {
 		await dropCalcChain(zip, parts.workbookPath, parts.relOfType('/calcChain'));

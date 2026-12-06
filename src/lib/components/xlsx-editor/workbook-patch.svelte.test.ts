@@ -191,6 +191,33 @@ describe('patchWorkbookBytes', () => {
 		expect(revenue?.['!ref']).toBe('A1:M40');
 	});
 
+	it('widens the dimension toward cells edited above or left of it', async () => {
+		const zip = await JSZip.loadAsync(await minimalPackage('<row r="3"><c r="C3"><v>1</v></c></row>'));
+		const sheetXml = (await zip.file('xl/worksheets/sheet1.xml')?.async('string')) ?? '';
+		zip.file('xl/worksheets/sheet1.xml', sheetXml.replace('A1:B3', 'C3:D4'));
+		const out = await patchWorkbookBytes(await zip.generateAsync({ type: 'uint8array' }), [
+			{ name: 'Data', cells: [{ row: 0, col: 0, content: { value: 2, formula: '1+1' } }] }
+		]);
+		expect((await parts(out))['xl/worksheets/sheet1.xml']).toContain('<dimension ref="A1:D4"/>');
+		expect(read(out, { type: 'array', cellFormula: true }).Sheets.Data?.A1).toMatchObject({ v: 2, f: '1+1' });
+	});
+
+	it('creates a stylesheet for style edits to a workbook that has none', async () => {
+		const out = await patchWorkbookBytes(await minimalPackage('<row r="1"><c r="A1"><v>1</v></c></row>'), [
+			{ name: 'Data', cells: [{ row: 0, col: 0, style: { bold: true, fill: '#ff0000' } }] }
+		]);
+		const after = await parts(out);
+		expect(after['xl/styles.xml']).toContain('<b/>');
+		expect(after['xl/styles.xml']).toContain('rgb="FFFF0000"');
+		expect(after['xl/_rels/workbook.xml.rels']).toMatch(/Type="[^"]*\/styles" Target="styles.xml"/);
+		expect(after['[Content_Types].xml']).toContain(
+			'<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+		);
+		expect(cellXml(after['xl/worksheets/sheet1.xml'] ?? '', 'A1')).toBe('<c r="A1" s="1"><v>1</v></c>');
+		const formatting = await readWorkbookFormatting(out);
+		expect(JSON.stringify(formatting)).toMatch(/bold/i);
+	});
+
 	it('clears a cell but keeps its format, and drops unformatted blanks', async () => {
 		const out = await patchWorkbookBytes(fixture(), [
 			{
