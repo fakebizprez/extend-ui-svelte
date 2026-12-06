@@ -23,7 +23,7 @@ import {
 	withPages,
 	type PdfEditorDocumentState
 } from './document-model.js';
-import { drawnNames, exportEditorPdf } from './export-pdf.js';
+import { bytesToText, drawnNames, exportEditorPdf } from './export-pdf.js';
 import { readFormFields } from './form-fields.js';
 import {
 	addField,
@@ -567,6 +567,19 @@ describe('drawnNames inline images', () => {
 		const jpeg = '\xff\xd8\xff\xe0\x00\x09\xff\xd9 EI (\xff\xda\x00\x02x\xff\x00 EI (\xff\xd9';
 		expect(drawnNames(`BI /W 9 /H 9 /F [/DCT] ID ${jpeg}${after}`)).toEqual(['/Im2']);
 		expect(drawnNames(`BI% note\n/W 1 /H 1 /CS /G /BPC 8 ID (${after}`)).toEqual(['/Im2']);
+	});
+
+	it('reads only real top-level header entries and the real ID', () => {
+		// An /L in a comment, an ID inside an indexed colour table string, and an /L in DecodeParms do not count.
+		expect(drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 % /L 0\n ID  EI (\xff${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI /W 6 /H 1 /CS [/I /G 1 ( ID x)] /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 /DP << /L 0 >> ID  EI (\xff${after}`)).toEqual(['/Im2']);
+	});
+
+	it('reads stream bytes 0x80-0x9F as themselves, not as Windows-1252', () => {
+		expect(Array.from(bytesToText(new Uint8Array([0x80, 0x9c, 0xff, 0x41])), (char) => char.charCodeAt(0))).toEqual([
+			0x80, 0x9c, 0xff, 0x41
+		]);
 	});
 
 	it('fails rather than guess when the end cannot be found', () => {

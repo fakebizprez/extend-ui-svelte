@@ -941,7 +941,20 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	const object = contents instanceof lib.PDFRef ? pdf.context.lookup(contents) : contents;
 	if (object instanceof lib.PDFArray) return object.asArray().map((item) => contentText(item, pdf, lib)).join('\n');
 	if (!(object instanceof lib.PDFRawStream)) return '';
-	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
+	return bytesToText(lib.decodePDFRawStream(object).decode());
+}
+
+/**
+ * Bytes as a string of one character per byte, with each code equal to its
+ * byte. TextDecoder('latin1') is Windows-1252, which remaps 0x80-0x9F.
+ * Exported for tests.
+ */
+export function bytesToText(bytes: Uint8Array): string {
+	let text = '';
+	for (let at = 0; at < bytes.length; at += 0x8000) {
+		text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+	}
+	return text;
 }
 
 /**
@@ -977,12 +990,88 @@ function endMarkerAt(content: string, from: number): number {
 	return match ? from + match[0].length : -1;
 }
 
+const WHITESPACE = '\0\t\n\f\r ';
+const DELIMITERS = '()<>[]{}/%';
+
+/**
+ * Reads an inline image's dictionary as tokens, from just after BI to its ID
+ * operator: comments, strings (an indexed colour table can be one) and nested
+ * dictionaries are skipped, so only top-level entries count. Returns them by
+ * full key name, and where the image data starts (after ID and one space).
+ */
+function inlineImageHeader(content: string, begin: number): { entries: Map<string, string[]>; start: number } {
+	const FULL: Record<string, string> = {
+		BPC: 'BitsPerComponent', CS: 'ColorSpace', D: 'Decode', DP: 'DecodeParms', F: 'Filter',
+		H: 'Height', IM: 'ImageMask', I: 'Interpolate', L: 'Length', W: 'Width'
+	};
+	const entries = new Map<string, string[]>();
+	let key: string | undefined;
+	let values: string[] = [];
+	let depth = 0;
+	const push = (token: string) => {
+		if (depth === 0 && key === undefined) {
+			if (token.startsWith('/')) key = token.slice(1);
+			return;
+		}
+		values.push(token);
+		if (depth === 0 && key !== undefined) {
+			entries.set(FULL[key] ?? key, values);
+			key = undefined;
+			values = [];
+		}
+	};
+	let at = begin;
+	while (at < content.length) {
+		const char = content[at]!;
+		if (WHITESPACE.includes(char)) at += 1;
+		else if (char === '%') {
+			while (at < content.length && content[at] !== '\n' && content[at] !== '\r') at += 1;
+		} else if (char === '(') {
+			let nesting = 0;
+			const from = at;
+			for (; at < content.length; at += 1) {
+				if (content[at] === '\\') at += 1;
+				else if (content[at] === '(') nesting += 1;
+				else if (content[at] === ')' && --nesting === 0) break;
+			}
+			at += 1;
+			push(content.slice(from, at));
+		} else if (content.startsWith('<<', at) || char === '[') {
+			if (key !== undefined && depth === 0) values = [];
+			depth += 1;
+			at += char === '[' ? 1 : 2;
+		} else if (content.startsWith('>>', at) || char === ']') {
+			depth -= 1;
+			at += char === ']' ? 1 : 2;
+			if (depth === 0 && key !== undefined) {
+				entries.set(FULL[key] ?? key, values);
+				key = undefined;
+				values = [];
+			}
+		} else if (char === '<') {
+			const close = content.indexOf('>', at);
+			if (close < 0) break;
+			push(content.slice(at, close + 1));
+			at = close + 1;
+		} else {
+			const from = at;
+			at += 1;
+			while (at < content.length && !WHITESPACE.includes(content[at]!) && !DELIMITERS.includes(content[at]!)) at += 1;
+			const token = content.slice(from, at);
+			if (token === 'ID' && depth === 0 && WHITESPACE.includes(content[at] ?? '')) return { entries, start: at + 1 };
+			push(token);
+		}
+	}
+	throw new Error('Cannot redact: an inline image on a kept page has no data.');
+}
+
 /** Components per pixel of an inline image's colour space, when it is a device or indexed one. */
-function inlineComponents(dict: string): number | undefined {
-	if (/\/(?:ImageMask|IM)\b\s*true/.test(dict)) return 1;
-	if (/\/(?:ColorSpace|CS)\b\s*\[\s*\/(?:Indexed|I)\b/.test(dict)) return 1;
-	const space = /\/(?:ColorSpace|CS)\b\s*\/(\w+)/.exec(dict)?.[1];
-	return { G: 1, DeviceGray: 1, I: 1, Indexed: 1, RGB: 3, DeviceRGB: 3, CMYK: 4, DeviceCMYK: 4 }[space ?? ''];
+function inlineComponents(entries: Map<string, string[]>): number | undefined {
+	if (entries.get('ImageMask')?.[0] === 'true') return 1;
+	const space = entries.get('ColorSpace')?.[0] ?? '';
+	return { '/G': 1, '/DeviceGray': 1, '/I': 1, '/Indexed': 1, '/RGB': 3, '/DeviceRGB': 3, '/CMYK': 4, '/DeviceCMYK': 4 }[
+		space
+	];
 }
 
 /**
@@ -993,16 +1082,13 @@ function inlineComponents(dict: string): number | undefined {
  * data without /L) throws, so a redacted export never depends on a guess.
  */
 function inlineImageEnd(content: string, begin: number): number {
-	const id = /\sID[\0\t\n\f\r ]/g;
-	id.lastIndex = begin;
-	const found = id.exec(content);
-	if (!found) throw new Error('Cannot redact: an inline image on a kept page has no data.');
-	const dict = content.slice(begin, found.index);
-	const start = found.index + found[0].length;
-	const number = (pattern: RegExp) => Number(pattern.exec(dict)?.[1] ?? NaN);
-
-	const length = number(/\/(?:Length|L)\b\s*(\d+)/);
-	const filter = /\/(?:Filter|F)\b\s*\[?\s*\/(\w+)/.exec(dict)?.[1];
+	const { entries, start } = inlineImageHeader(content, begin);
+	const number = (name: string) => {
+		const value = entries.get(name);
+		return value?.length === 1 && /^\d+$/.test(value[0]!) ? Number(value[0]) : NaN;
+	};
+	const length = number('Length');
+	const filter = entries.get('Filter')?.[0]?.slice(1);
 	let candidate = -1;
 	if (Number.isInteger(length)) candidate = endMarkerAt(content, start + length);
 	else if (filter === 'AHx' || filter === 'ASCIIHexDecode') {
@@ -1015,10 +1101,10 @@ function inlineImageEnd(content: string, begin: number): number {
 		const end = jpegEnd(content, start);
 		if (end >= 0) candidate = endMarkerAt(content, end);
 	} else if (filter === undefined) {
-		const width = number(/\/(?:Width|W)\b\s*(\d+)/);
-		const height = number(/\/(?:Height|H)\b\s*(\d+)/);
-		const bits = /\/(?:ImageMask|IM)\b\s*true/.test(dict) ? 1 : number(/\/(?:BitsPerComponent|BPC)\b\s*(\d+)/);
-		const components = inlineComponents(dict);
+		const width = number('Width');
+		const height = number('Height');
+		const bits = entries.get('ImageMask')?.[0] === 'true' ? 1 : number('BitsPerComponent');
+		const components = inlineComponents(entries);
 		if (components && width >= 0 && height >= 0 && bits > 0) {
 			candidate = endMarkerAt(content, start + Math.ceil((width * components * bits) / 8) * height);
 		}
