@@ -54,11 +54,15 @@ export function createPageRasterizer({
 	}
 
 	return {
-		async rasterize(bytes, pageNumber, { rotation, scale }) {
+		async rasterize(bytes, pageNumber, { rotation, scale, annotations }) {
 			const current = await ready(bytes);
 			const canvas = createCanvas();
 			try {
-				await current.renderPage(pageNumber, canvas as HTMLCanvasElement, { rotation, scale });
+				await current.renderPage(pageNumber, canvas as HTMLCanvasElement, {
+					rotation,
+					scale,
+					...(annotations === false ? { annotations } : {})
+				});
 				return await canvasToPng(canvas);
 			} finally {
 				// Free the bitmap right away: a page at 144 dpi is several megabytes.

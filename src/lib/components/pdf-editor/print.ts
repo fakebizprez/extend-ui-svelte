@@ -84,17 +84,21 @@ export async function printImages(images: Blob[], { onFrame }: PrintImagesOption
 	}
 }
 
-/** Render every page of `bytes` with a separate PDF.js engine and print them. */
+/**
+ * Render every page of `bytes` with a separate PDF.js engine and print them.
+ * `annotations: false` leaves out the file's own annotations and form fields.
+ */
 export async function printPdf(
 	bytes: Uint8Array,
 	pageCount: number,
-	createEngine: () => Promise<PdfEngine>
+	createEngine: () => Promise<PdfEngine>,
+	{ annotations = true }: { annotations?: boolean } = {}
 ): Promise<void> {
 	const rasterizer = createPageRasterizer({ createEngine });
 	const images: Blob[] = [];
 	try {
 		for (let page = 1; page <= pageCount; page += 1) {
-			const png = await rasterizer.rasterize(bytes, page, { rotation: 0, scale: PRINT_SCALE });
+			const png = await rasterizer.rasterize(bytes, page, { rotation: 0, scale: PRINT_SCALE, annotations });
 			images.push(new Blob([png as BlobPart], { type: 'image/png' }));
 		}
 	} finally {

@@ -173,6 +173,25 @@ describe('FileSystem filters', () => {
 		expect(pill).toHaveTextContent(/in range\s*1\/1\/2020 – 12\/31\/2020/);
 	});
 
+	it('applies a typed date range given in either order', async () => {
+		render(FileSystem, { items: ITEMS });
+		await openFilterSubmenu('Date modified');
+		await fireEvent.click(
+			within(screen.getByRole('menu', { name: 'Date modified' })).getByRole('menuitem', {
+				name: 'Custom date range…'
+			})
+		);
+		const dialog = screen.getByRole('dialog', { name: 'Custom date range' });
+		await fireEvent.input(within(dialog).getByRole('textbox', { name: 'From date' }), {
+			target: { value: '2020-12-31' }
+		});
+		await fireEvent.input(within(dialog).getByRole('textbox', { name: 'To date' }), {
+			target: { value: '2020-01-01' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply' }));
+		expect(optionNames()).toEqual(['notes.txt']);
+	});
+
 	it('closes the date range dialog with Cancel or Escape without filtering', async () => {
 		render(FileSystem, { items: ITEMS });
 		await openFilterSubmenu('Date created');

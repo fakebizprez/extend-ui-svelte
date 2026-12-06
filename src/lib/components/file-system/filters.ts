@@ -410,8 +410,10 @@ export function parseDateInputValue(value: string): Date | undefined {
 	if (!trimmed) return undefined;
 	const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
 	if (isoMatch) {
-		const date = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
-		return Number.isNaN(date.getTime()) ? undefined : date;
+		const [year, month, day] = [Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])];
+		const date = new Date(year, month, day);
+		// An impossible day (2024-02-31) rolls into the next month: reject it.
+		return date.getFullYear() === year && date.getMonth() === month && date.getDate() === day ? date : undefined;
 	}
 	const parsed = Date.parse(trimmed);
 	return Number.isNaN(parsed) ? undefined : new Date(parsed);

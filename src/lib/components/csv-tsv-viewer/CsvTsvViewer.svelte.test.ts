@@ -832,6 +832,23 @@ describe("CsvTsvViewer cell selection", () => {
     );
   });
 
+  it("keeps the user's selection when zooming with a search result active", async () => {
+    const { container } = await renderSample();
+    await search("approved", "1 / 2");
+    expect(screen.getByTestId("csv-selection")).toHaveTextContent(
+      "C1 selected",
+    );
+    await fireEvent.pointerDown(cellAt(container, 1, 0), { button: 0 });
+    expect(screen.getByTestId("csv-selection")).toHaveTextContent(
+      "A2 selected",
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByTestId("csv-selection")).toHaveTextContent(
+      "A2 selected",
+    );
+  });
+
   it("selects whole rows from row numbers and whole columns from headers", async () => {
     const { container } = await renderSample();
     await fireEvent.pointerDown(screen.getByRole("rowheader", { name: "2" }), {

@@ -196,6 +196,7 @@ describe('custom date range dialog helpers', () => {
 		expect(parseDateInputValue('2026-1-5')?.getTime()).toBe(new Date(2026, 0, 5).getTime());
 		expect(parseDateInputValue('  ')).toBeUndefined();
 		expect(parseDateInputValue('garbage')).toBeUndefined();
+		expect(parseDateInputValue('2024-02-31')).toBeUndefined();
 	});
 
 	it('has the upstream dialog presets spanning whole days', () => {

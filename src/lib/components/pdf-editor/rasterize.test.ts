@@ -53,6 +53,13 @@ describe('createPageRasterizer', () => {
 		expect(engine.destroy).toHaveBeenCalledTimes(1);
 	});
 
+	it('renders without annotations when asked', async () => {
+		const engine = fakeEngine();
+		const rasterizer = createPageRasterizer({ createEngine: async () => engine as unknown as PdfEngine, createCanvas: () => fakeCanvas() });
+		await rasterizer.rasterize(new Uint8Array([1]), 1, { rotation: 0, scale: 2, annotations: false });
+		expect(engine.renderPage.mock.calls[0][2]).toEqual({ rotation: 0, scale: 2, annotations: false });
+	});
+
 	it('loads new bytes when they change', async () => {
 		const engine = fakeEngine();
 		const rasterizer = createPageRasterizer({ createEngine: async () => engine as unknown as PdfEngine, createCanvas: () => fakeCanvas() });

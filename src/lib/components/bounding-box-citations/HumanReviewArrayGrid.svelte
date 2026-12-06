@@ -309,8 +309,10 @@
 					const flag = text.toLowerCase();
 					if (flag === 'true' || flag === 'false') edits.push([item, flag === 'true']);
 				} else if (cellSchema.type === 'number' || cellSchema.type === 'integer') {
-					const number = Number.parseFloat(text);
-					if (!Number.isNaN(number)) edits.push([item, number]);
+					// Only whole numeric text; integer cells take integers only.
+					const number = text.trim() ? Number(text.trim()) : Number.NaN;
+					if (Number.isFinite(number) && (cellSchema.type === 'number' || Number.isInteger(number)))
+						edits.push([item, number]);
 				} else edits.push([item, text]);
 			})
 		);

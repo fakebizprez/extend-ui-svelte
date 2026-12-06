@@ -2457,7 +2457,8 @@
 		document.body.appendChild(anchor);
 		anchor.click();
 		anchor.remove();
-		URL.revokeObjectURL(url);
+		// Revoke after the browser has started reading the blob.
+		setTimeout(() => URL.revokeObjectURL(url), 0);
 	}
 
 	const createExportEngine = async () => (await import('../../engines/pdf/index.js')).createPdfEngine();
@@ -2495,7 +2496,10 @@
 			options.includeAnnotations === false
 				? { ...state, pages, annotations: [], formValues: {} }
 				: { ...state, pages };
-		await printPdf(await exportState(source, printed), pages.length, createExportEngine);
+		// The file's own annotations and field values are left out at render time.
+		await printPdf(await exportState(source, printed), pages.length, createExportEngine, {
+			annotations: options.includeAnnotations !== false
+		});
 	}
 
 	/** Upstream's unlockOwnerPermissions: the owner password lifts the file's permission limits. */

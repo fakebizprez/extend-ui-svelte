@@ -59,6 +59,8 @@ export interface PdfEditorRasterizeOptions {
 	rotation: number;
 	/** Render scale; 1 is 72 dpi. */
 	scale: number;
+	/** False leaves out the page's annotations and form fields (print without annotations). */
+	annotations?: boolean;
 }
 
 export interface PdfEditorExportOptions {

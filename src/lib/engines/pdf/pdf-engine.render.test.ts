@@ -7,7 +7,7 @@ type FakeTask = { promise: Promise<void>; cancel: ReturnType<typeof vi.fn>; fini
 const tasks: FakeTask[] = [];
 
 const viewportCalls: Array<{ page: number; scale: number; rotation: number }> = [];
-const renderParams: Array<{ transform?: number[] }> = [];
+const renderParams: Array<{ transform?: number[]; annotationMode?: number }> = [];
 
 vi.mock('pdfjs-dist', () => {
 	// Page 1 portrait, page 2 landscape, page 3 portrait stored with /Rotate 90.
@@ -149,6 +149,19 @@ describe('pdf engine tile rendering', () => {
 		expect(canvas.width).toBe(768);
 		expect(canvas.height).toBe(400);
 		expect(renderParams.at(-1)?.transform).toEqual([1, 0, 0, 1, -768, -1536]);
+	});
+
+	it('turns PDF.js annotation drawing off only when annotations is false', async () => {
+		tasks.length = 0;
+		renderParams.length = 0;
+		const engine = createPdfEngine();
+		await engine.load('fixture.pdf');
+		const plain = engine.renderPage(1, fakeCanvas());
+		const bare = engine.renderPage(2, fakeCanvas(), { annotations: false });
+		await flush();
+		tasks.forEach((task) => task.finish());
+		await Promise.all([plain, bare]);
+		expect(renderParams.map((params) => params.annotationMode)).toEqual([undefined, 0]);
 	});
 
 	it('cancels a render when its abort signal fires', async () => {

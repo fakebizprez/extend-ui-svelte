@@ -42,12 +42,14 @@ vi.mock('../../engines/pdf/index.js', () => ({
 	}
 }));
 
-const printed = vi.hoisted(() => ({ calls: [] as { bytes: Uint8Array; pageCount: number }[] }));
+const printed = vi.hoisted(() => ({
+	calls: [] as { bytes: Uint8Array; pageCount: number; options?: { annotations?: boolean } }[]
+}));
 
 vi.mock('./print.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('./print.js')>()),
-	printPdf: async (bytes: Uint8Array, pageCount: number) => {
-		printed.calls.push({ bytes, pageCount });
+	printPdf: async (bytes: Uint8Array, pageCount: number, _engine: unknown, options?: { annotations?: boolean }) => {
+		printed.calls.push({ bytes, pageCount, options });
 	}
 }));
 
@@ -529,6 +531,14 @@ describe('imperative handle (PDFEditorHandle)', () => {
 		const handle = await mount();
 		await handle.print({ pageRange: '3' });
 		expect(await printedWidths()).toEqual([620]);
+		expect(printed.calls[0].options).toEqual({ annotations: true });
+	});
+
+	it("leaves the file's own annotations out when printing without annotations", async () => {
+		const handle = await mount();
+		await handle.print({ includeAnnotations: false });
+		await waitFor(() => expect(printed.calls).toHaveLength(1), { timeout: 5000 });
+		expect(printed.calls[0].options).toEqual({ annotations: false });
 	});
 
 	it('exports and imports annotations as one undo step', async () => {

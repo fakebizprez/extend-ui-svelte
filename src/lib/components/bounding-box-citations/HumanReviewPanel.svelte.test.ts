@@ -344,14 +344,14 @@ describe('HumanReviewPanel', () => {
 
 		const expected = grid('transactions', 'Expected');
 		await fireEvent.click(cell(expected, 0, 'description'));
-		const getData = vi.fn(() => 'Payroll\t1500\nRent\tnope');
+		const getData = vi.fn(() => 'Payroll\t1500\nRent\t12 units');
 		await fireEvent.paste(expected, { clipboardData: { getData } });
 
 		expect(getData).toHaveBeenCalledWith('text/plain');
 		expect(cell(expected, 0, 'description')).toHaveTextContent('Payroll');
 		expect(cell(expected, 0, 'amount')).toHaveTextContent('1500');
 		expect(cell(expected, 1, 'description')).toHaveTextContent('Rent');
-		// Not a number: the cell keeps its value, like glide's number cell.
+		// Not a whole number ('12 units'): the cell keeps its value, like glide's number cell.
 		expect(cell(expected, 1, 'amount')).toHaveTextContent('-68.42');
 	});
 

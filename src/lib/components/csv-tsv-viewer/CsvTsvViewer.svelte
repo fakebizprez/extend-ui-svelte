@@ -301,17 +301,22 @@
 		const result = activeResult;
 		const element = viewport;
 		if (!result) return;
-		// Like upstream, the active result's cell is selected.
-		selectionAnchor = null;
-		selectionFocus = { row: result.row, col: result.col };
-		if (!element) return;
-		const target = Math.max(0, result.row * rowPx - (effectiveViewportHeight - rowPx) / 2);
-		element.scrollTop = target;
-		scrollTop = target;
-		void tick().then(() => {
-			element
-				.querySelector('td[data-search-active]')
-				?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+		// Only a new result or viewport re-runs this: zoom and resize must not
+		// pull the selection and scroll back to the match.
+		untrack(() => {
+			// Like upstream, the active result's cell is selected.
+			selectionAnchor = null;
+			pickedRows = [];
+			selectionFocus = { row: result.row, col: result.col };
+			if (!element) return;
+			const target = Math.max(0, result.row * rowPx - (effectiveViewportHeight - rowPx) / 2);
+			element.scrollTop = target;
+			scrollTop = target;
+			void tick().then(() => {
+				element
+					.querySelector('td[data-search-active]')
+					?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+			});
 		});
 	});
 

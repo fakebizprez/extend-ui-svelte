@@ -43,6 +43,8 @@ export interface PdfRenderOptions {
 	region?: { x: number; y: number; width: number; height: number };
 	/** renderPage only: aborting cancels the render. */
 	signal?: AbortSignal;
+	/** False leaves out the page's annotations and form fields. Defaults to true. */
+	annotations?: boolean;
 }
 
 /** One PDF.js text item in page space at scale 1 (CSS px, y down), with the page's own rotation applied. */
@@ -395,6 +397,8 @@ export function createPdfEngine(): PdfEngine {
 			const task = page.render({
 				canvasContext: context,
 				viewport,
+				// PDF.js AnnotationMode.DISABLE.
+				...(options.annotations === false ? { annotationMode: 0 } : {}),
 				// Applied before the viewport transform, so it shifts in output pixels.
 				...(region ? { transform: [1, 0, 0, 1, -region.x, -region.y] } : {})
 			} as RenderParameters);

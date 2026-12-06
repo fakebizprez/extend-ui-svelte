@@ -64,8 +64,10 @@
 
 	function apply(): void {
 		if (!range.from || !range.to) return;
-		const from = new Date(range.from);
-		const to = new Date(range.to);
+		// Typed dates may come in either order, as the calendar's do.
+		const [first, last] = range.from <= range.to ? [range.from, range.to] : [range.to, range.from];
+		const from = new Date(first);
+		const to = new Date(last);
 		from.setHours(0, 0, 0, 0);
 		to.setHours(23, 59, 59, 999);
 		onApply(from, to);
