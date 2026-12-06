@@ -944,13 +944,77 @@ function contentText(contents: PDFObject | undefined, pdf: PDFDocument, lib: Pdf
 	return new TextDecoder('latin1').decode(lib.decodePDFRawStream(object).decode());
 }
 
+/** Whether the bytes after an inline image read as content-stream operators rather than binary data. */
+function looksLikeOperators(content: string, from: number): boolean {
+	return /^[\0\t\n\f\r\x20-\x7e]*$/.test(content.slice(from, from + 64));
+}
+
+/** The index just past an `EI` that starts, after optional whitespace, at `from`; -1 if there is none. */
+function endMarkerAt(content: string, from: number): number {
+	const match = /^[\0\t\n\f\r ]*EI(?=[\0\t\n\f\r ]|$)/.exec(content.slice(from, from + 64));
+	return match ? from + match[0].length : -1;
+}
+
+/** Components per pixel of an inline image's colour space, when it is a device or indexed one. */
+function inlineComponents(dict: string): number | undefined {
+	if (/\/(?:ImageMask|IM)\b\s*true/.test(dict)) return 1;
+	if (/\/(?:ColorSpace|CS)\b\s*\[\s*\/(?:Indexed|I)\b/.test(dict)) return 1;
+	const space = /\/(?:ColorSpace|CS)\b\s*\/(\w+)/.exec(dict)?.[1];
+	return { G: 1, DeviceGray: 1, I: 1, Indexed: 1, RGB: 3, DeviceRGB: 3, CMYK: 4, DeviceCMYK: 4 }[space ?? ''];
+}
+
 /**
- * A content stream with its inline images, comments and literal strings
- * blanked out, so only operators and operands remain. An inline image's data
- * runs from ID to the first EI between whitespace, as PDF.js reads it.
+ * Where an inline image's data ends: the index just past its EI. The data has
+ * no delimiter, so, as PDF readers do, this tries in order its /L length, its
+ * first filter's own end marker, the size of unfiltered data, and last an EI
+ * followed by operators rather than binary data. It throws when none of these
+ * finds the end, so a redacted export never guesses.
  */
+function inlineImageEnd(content: string, begin: number): number {
+	const id = /\sID[\0\t\n\f\r ]/g;
+	id.lastIndex = begin;
+	const found = id.exec(content);
+	if (!found) throw new Error('Cannot redact: an inline image on a kept page has no data.');
+	const dict = content.slice(begin, found.index);
+	const start = found.index + found[0].length;
+	const number = (pattern: RegExp) => Number(pattern.exec(dict)?.[1] ?? NaN);
+
+	const length = number(/\/(?:Length|L)\b\s*(\d+)/);
+	const filter = /\/(?:Filter|F)\b\s*\[?\s*\/(\w+)/.exec(dict)?.[1];
+	let candidate = -1;
+	if (Number.isInteger(length)) candidate = endMarkerAt(content, start + length);
+	else if (filter === 'AHx' || filter === 'ASCIIHexDecode') {
+		const close = content.indexOf('>', start);
+		if (close >= 0) candidate = endMarkerAt(content, close + 1);
+	} else if (filter === 'A85' || filter === 'ASCII85Decode') {
+		const close = content.indexOf('~>', start);
+		if (close >= 0) candidate = endMarkerAt(content, close + 2);
+	} else if (filter === 'DCT' || filter === 'DCTDecode') {
+		for (let at = content.indexOf('\xff\xd9', start); at >= 0 && candidate < 0; at = content.indexOf('\xff\xd9', at + 2)) {
+			candidate = endMarkerAt(content, at + 2);
+		}
+	} else if (filter === undefined) {
+		const width = number(/\/(?:Width|W)\b\s*(\d+)/);
+		const height = number(/\/(?:Height|H)\b\s*(\d+)/);
+		const bits = /\/(?:ImageMask|IM)\b\s*true/.test(dict) ? 1 : number(/\/(?:BitsPerComponent|BPC)\b\s*(\d+)/);
+		const components = inlineComponents(dict);
+		if (components && width >= 0 && height >= 0 && bits > 0) {
+			candidate = endMarkerAt(content, start + Math.ceil((width * components * bits) / 8) * height);
+		}
+	}
+	if (candidate >= 0) return candidate;
+
+	const marker = /[\0\t\n\f\r ]EI(?=[\0\t\n\f\r ]|$)/g;
+	marker.lastIndex = start - 1;
+	for (let match = marker.exec(content); match; match = marker.exec(content)) {
+		const after = match.index + match[0].length;
+		if (looksLikeOperators(content, after)) return after;
+	}
+	throw new Error('Cannot redact: the end of an inline image on a kept page cannot be found.');
+}
+
+/** A content stream with its inline images, comments and literal strings blanked out, so only operators and operands remain. */
 function withoutCommentsAndStrings(content: string): string {
-	const imageEnd = /\sID\s[\s\S]*?\sEI(?=\s|$)/g;
 	let out = '';
 	let depth = 0;
 	for (let index = 0; index < content.length; index += 1) {
@@ -967,10 +1031,7 @@ function withoutCommentsAndStrings(content: string): string {
 			/^[\s/<[]?$/.test(content[index + 2] ?? '') &&
 			/^[\s)\]>]?$/.test(content[index - 1] ?? '')
 		) {
-			imageEnd.lastIndex = index + 2;
-			const end = imageEnd.exec(content);
-			if (!end) throw new Error('Cannot redact: an inline image on a kept page has no end.');
-			index = end.index + end[0].length - 1;
+			index = inlineImageEnd(content, index + 2) - 1;
 			out += ' ';
 		} else if (char === '%') {
 			while (index < content.length && content[index] !== '\n' && content[index] !== '\r') index += 1;
@@ -980,8 +1041,8 @@ function withoutCommentsAndStrings(content: string): string {
 	return out;
 }
 
-/** Names a content stream draws with the Do operator. */
-function drawnNames(content: string): string[] {
+/** Names a content stream draws with the Do operator. Exported for tests. */
+export function drawnNames(content: string): string[] {
 	return Array.from(withoutCommentsAndStrings(content).matchAll(/\/([^\s/[\]()<>{}%]+)\s+Do\b/g), (match) => `/${match[1]}`);
 }
 

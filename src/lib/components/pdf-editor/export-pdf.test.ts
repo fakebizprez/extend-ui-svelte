@@ -23,7 +23,7 @@ import {
 	withPages,
 	type PdfEditorDocumentState
 } from './document-model.js';
-import { exportEditorPdf } from './export-pdf.js';
+import { drawnNames, exportEditorPdf } from './export-pdf.js';
 import { readFormFields } from './form-fields.js';
 import {
 	addField,
@@ -544,5 +544,34 @@ describe('exportEditorPdf: redactions', () => {
 		await expect(exportEditorPdf(await sourcePdf(), redacted(createDocumentState(3)), {})).rejects.toThrow(
 			/rasteri/i
 		);
+	});
+});
+
+describe('drawnNames inline images', () => {
+	// Each image's data holds " EI (" or " EI /Im1 Do": a first-EI reader would stop
+	// there and then either swallow the real /Im2 Do in a string or count /Im1 as drawn.
+	const after = ' EI /Im2 Do';
+
+	it('ends unfiltered data at its computed size', () => {
+		expect(drawnNames(`BI /W 5 /H 1 /CS /G /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI /W 1 /H 2 /CS /RGB /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
+	});
+
+	it('ends data at its /L length', () => {
+		expect(drawnNames(`BI /W 9 /H 9 /F /Fl /L 5 ID  EI (${after}`)).toEqual(['/Im2']);
+	});
+
+	it("ends ASCII85 and JPEG data at their own end markers", () => {
+		expect(drawnNames(`BI /W 9 /H 9 /F /A85 ID a EI (b~>${after}`)).toEqual(['/Im2']);
+		expect(drawnNames(`BI /W 9 /H 9 /F [/DCT] ID \xff\xd8 EI (\xff\xd9${after}`)).toEqual(['/Im2']);
+	});
+
+	it('otherwise skips an EI followed by binary data', () => {
+		expect(drawnNames(`BI /W 9 /H 9 /F /Fl ID x EI /Im1 Do \x9c\x00${after}`)).toEqual(['/Im2']);
+	});
+
+	it('fails rather than guess when the end cannot be found', () => {
+		expect(() => drawnNames('BI /W 9 /H 9 /F /Fl ID x EI \x9c\x00 /Im2 Do')).toThrow(/inline image/);
+		expect(() => drawnNames('BI /W 1 /H 1 /CS /G /BPC 8')).toThrow(/inline image/);
 	});
 });
