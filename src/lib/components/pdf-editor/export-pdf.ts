@@ -17,7 +17,8 @@
 //   the marks are painted black, and the page is then replaced by one image
 //   of itself (rendered by `rasterize`). The saved page holds no text, fonts,
 //   vector content, annotations or form fields any more; what was left of
-//   them is flattened into the image. Objects nothing references any more
+//   them is flattened into the image (a field with widgets on other pages
+//   keeps those widgets and its value). Objects nothing references any more
 //   (old content streams, removed fields and their appearances, deleted
 //   pages) are dropped before saving. Not covered: text outside the page
 //   content, such as document metadata, outline titles or structure-tree alt
@@ -72,6 +73,12 @@ export interface PdfEditorExportOptions {
 	rasterize?: (bytes: Uint8Array, pageNumber: number, options: PdfEditorRasterizeOptions) => Promise<Uint8Array>;
 	/** Render scale for redacted pages. Defaults to 2 (144 dpi). */
 	rasterScale?: number;
+	/**
+	 * False renders redacted pages without the file's annotations and form fields
+	 * (print without annotations): the image would otherwise keep them as pixels.
+	 * Defaults to true.
+	 */
+	annotations?: boolean;
 }
 
 /** Default resolution of redacted pages: 144 dpi. */
@@ -827,6 +834,22 @@ function widgetPageIndex(pages: PDFPage[], lib: PdfLib): Map<unknown, number> {
 	return map;
 }
 
+/**
+ * Drop the widgets flagged in `drop` from a field's /Kids, keeping the field and
+ * its other widgets. A button's /Opt lists one export value per widget, in /Kids
+ * order, so the matching entries go too. The dropped widgets stay in their page's
+ * /Annots for the caller to clear; nothing else references them.
+ */
+function detachWidgets(field: PDFField, drop: boolean[], lib: PdfLib): void {
+	const opt = field.acroField.dict.lookup(lib.PDFName.of('Opt'));
+	const options = opt instanceof lib.PDFArray && opt.size() === drop.length ? opt : null;
+	for (let index = drop.length - 1; index >= 0; index -= 1) {
+		if (!drop[index]) continue;
+		field.acroField.removeWidget(index);
+		options?.remove(index);
+	}
+}
+
 function removeField(form: PDFForm, field: PDFField): void {
 	try {
 		form.removeField(field);
@@ -1340,17 +1363,23 @@ export async function exportEditorPdf(
 	const images: Array<{ index: number; image: PDFImage }> = [];
 	for (const index of redacted) {
 		const page = secondPages[index]!;
-		const png = await rasterize(firstPass, index + 1, { rotation: -page.getRotation().angle, scale });
+		const png = await rasterize(firstPass, index + 1, {
+			rotation: -page.getRotation().angle,
+			scale,
+			annotations: options.annotations !== false
+		});
 		images.push({ index, image: await second.embedPng(png) });
 	}
 	const owners = widgetPageIndex(secondPages, lib);
 	const flattened = new Set(redacted);
 	if (secondForm) {
 		for (const field of secondForm.getFields()) {
-			const onRedactedPage = field.acroField
-				.getWidgets()
-				.some((widget) => flattened.has(owners.get(widget.dict) ?? -1));
-			if (onRedactedPage) removeField(secondForm, field);
+			const widgets = field.acroField.getWidgets();
+			const onFlattened = widgets.map((widget) => flattened.has(owners.get(widget.dict) ?? -1));
+			if (!onFlattened.includes(true)) continue;
+			// Only on flattened pages: the field goes. Otherwise it keeps its widgets on the other pages.
+			if (!onFlattened.includes(false)) removeField(secondForm, field);
+			else detachWidgets(field, onFlattened, lib);
 		}
 	}
 	// Images and forms the redacted pages drew; pages that keep their content may share them.

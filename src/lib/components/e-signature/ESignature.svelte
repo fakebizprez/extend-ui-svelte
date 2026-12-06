@@ -36,6 +36,10 @@
 	  panel shows the badge, required-field progress and a hint under a
 	  disabled Export; the root carries data-document-status, and
 	  `onStatusChange` reports changes.
+	- Port addition: signatures belong to their document. Changing `file`/`src`
+	  clears the values of fields the parent did not replace along with it
+	  (the change callbacks fire), closes a pending dialog and clears an export
+	  error; a new `fields` list passed with the new source is kept as given.
 	- Port addition: `editable` (default false, so the block keeps upstream's
 	  fixed fields) brings in upstream's docs-block editing: drag a field to
 	  move it (a press under 3px still signs), and a toolbar Draw toggle to
@@ -61,7 +65,7 @@
 	  other on* event callbacks.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import PdfViewer from '../pdf-viewer/PdfViewer.svelte';
 	import type { PdfViewerZoomLevel } from '../pdf-viewer/zoom.js';
 	import {
@@ -212,6 +216,44 @@
 		if (before !== after) onSignatureChange?.(after);
 		const statusAfter = getDocumentStatus(next);
 		if (statusAfter !== statusBefore) onStatusChange?.(statusAfter);
+	}
+
+	// Signatures belong to the document they were captured on. When the source
+	// changes, fields the parent did not replace along with it are cleared, and a
+	// pending dialog or export error from the old document is dropped. A new list
+	// passed with the new source is kept as given. An effect rather than a
+	// $derived: the reset writes the bindable `fields` back to the parent and
+	// fires the change callbacks, and `dialogOpen` is bound to the dialog. It runs
+	// before the DOM updates, so Download never shows enabled for the new source.
+	// Non-reactive bookkeeping: the source and fields list (by identity) last seen.
+	let syncedUrl = untrack(() => pdfUrl);
+	let syncedFields = untrack(() => fields);
+
+	$effect.pre(() => {
+		const url = pdfUrl;
+		const current = fields;
+		if (url === syncedUrl) {
+			syncedFields = current;
+			return;
+		}
+		const replaced = current !== syncedFields;
+		syncedUrl = url;
+		syncedFields = current;
+		untrack(() => resetForNewDocument(replaced));
+	});
+
+	function resetForNewDocument(fieldsReplaced: boolean): void {
+		dialogOpen = false;
+		dialogFieldId = null;
+		exportError = '';
+		dragBox = null;
+		press = null;
+		stopDrawing();
+		const filled = fields.filter(
+			(field) => field.imageDataUrl !== undefined || field.value !== undefined || field.signedAt !== undefined
+		);
+		if (fieldsReplaced || filled.length === 0) return;
+		commit(filled.reduce((next, field) => clearFieldValue(next, field.id), fields));
 	}
 
 	function setActiveSigner(signerId: string | undefined): void {

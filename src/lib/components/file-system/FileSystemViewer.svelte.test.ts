@@ -182,7 +182,7 @@ describe('FileSystem built-in viewer', () => {
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 	});
 
-	it('resolves URLs with getFileUrl once and caches them', async () => {
+	it('reuses the URL of a preview still mounted in the pool instead of presigning again', async () => {
 		const getFileUrl = vi.fn(async () => '/signed/signed.pdf');
 		render(FileSystem, { items: ITEMS, getFileUrl });
 
@@ -196,6 +196,95 @@ describe('FileSystem built-in viewer', () => {
 		await fireEvent.dblClick(tile('signed.pdf'));
 		await screen.findByRole('dialog', { name: 'signed.pdf' });
 		expect(getFileUrl).toHaveBeenCalledTimes(1);
+	});
+
+	// Port divergence: upstream caches presigned URLs for the component's lifetime.
+	// Here a fresh open (no mounted preview, or onFileOpen) presigns again.
+	function countingGetFileUrl() {
+		const counts = new Map<string, number>();
+		return vi.fn(async (file: { path: string }) => {
+			const count = (counts.get(file.path) ?? 0) + 1;
+			counts.set(file.path, count);
+			return `/signed/${file.path}?v=${count}`;
+		});
+	}
+
+	function callsFor(getFileUrl: ReturnType<typeof countingGetFileUrl>, path: string): number {
+		return getFileUrl.mock.calls.filter(([file]) => file.path === path).length;
+	}
+
+	it('presigns again on every open handled by onFileOpen', async () => {
+		const getFileUrl = countingGetFileUrl();
+		const onFileOpen = vi.fn();
+		render(FileSystem, { items: ITEMS, getFileUrl, onFileOpen });
+
+		await fireEvent.dblClick(tile('signed.pdf'));
+		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(1));
+		await fireEvent.dblClick(tile('signed.pdf'));
+		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(2));
+		expect(onFileOpen.mock.calls.map(([, url]) => url)).toEqual([
+			'/signed/signed.pdf?v=1',
+			'/signed/signed.pdf?v=2'
+		]);
+	});
+
+	it('presigns again when an image, which mounts no pooled preview, is reopened', async () => {
+		const getFileUrl = countingGetFileUrl();
+		render(FileSystem, { items: [{ kind: 'file', path: 'scan.png' }], getFileUrl });
+
+		await fireEvent.dblClick(tile('scan.png'));
+		let dialog = await screen.findByRole('dialog', { name: 'scan.png' });
+		expect(within(dialog).getByRole('img')).toHaveAttribute('src', '/signed/scan.png?v=1');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+
+		await fireEvent.dblClick(tile('scan.png'));
+		dialog = await screen.findByRole('dialog', { name: 'scan.png' });
+		await vi.waitFor(() =>
+			expect(within(dialog).getByRole('img')).toHaveAttribute('src', '/signed/scan.png?v=2')
+		);
+		expect(callsFor(getFileUrl, 'scan.png')).toBe(2);
+	});
+
+	it('presigns again when a preview evicted from the pool is reopened', async () => {
+		const getFileUrl = countingGetFileUrl();
+		const names = ['a.pdf', 'b.pdf', 'c.pdf', 'd.pdf', 'e.pdf'];
+		render(FileSystem, {
+			items: names.map((path) => ({ kind: 'file' as const, path })),
+			getFileUrl
+		});
+
+		// Five opens: the pool keeps four, so a.pdf's preview is unmounted.
+		for (const name of names) {
+			await fireEvent.dblClick(tile(name));
+			const dialog = await screen.findByRole('dialog', { name });
+			await within(dialog).findByTestId('viewer-stub');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Close preview' }));
+		}
+		expect(callsFor(getFileUrl, 'a.pdf')).toBe(1);
+
+		await fireEvent.dblClick(tile('a.pdf'));
+		const dialog = await screen.findByRole('dialog', { name: 'a.pdf' });
+		expect(await within(dialog).findByTestId('viewer-stub')).toHaveAttribute(
+			'data-src',
+			'/signed/a.pdf?v=2'
+		);
+		expect(callsFor(getFileUrl, 'a.pdf')).toBe(2);
+	});
+
+	it('does not hand a URL presigned for onFileOpen to a gallery preview mounted later', async () => {
+		const getFileUrl = countingGetFileUrl();
+		const onFileOpen = vi.fn();
+		render(FileSystem, { items: ITEMS, getFileUrl, onFileOpen });
+
+		await fireEvent.dblClick(tile('signed.pdf'));
+		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(1));
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Gallery view' }));
+		const strip = screen.getByRole('listbox', { name: 'Files' });
+		await fireEvent.click(within(strip).getByRole('option', { name: 'signed.pdf' }));
+		const stub = await screen.findByTestId('viewer-stub', {}, { timeout: 2000 });
+		expect(stub).toHaveAttribute('data-src', '/signed/signed.pdf?v=2');
+		expect(callsFor(getFileUrl, 'signed.pdf')).toBe(2);
 	});
 
 	it('hands opening to onFileOpen instead of the viewer, like upstream', async () => {

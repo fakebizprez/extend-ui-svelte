@@ -28,6 +28,10 @@
 	  The port's XlsxViewer has no toolbarActions slot, so the XLSX, CSV, and
 	  text dialogs show a title bar with the name and close button, and the
 	  XLSX viewer's own toolbar (row count, theme switch) is hidden there.
+	- getFileUrl results are not cached for the component's lifetime, since
+	  presigned URLs expire. A preview still mounted in the pool keeps its
+	  URL (no reload); a fresh open (no mounted preview, or onFileOpen)
+	  calls getFileUrl again, and an evicted preview's URL is dropped.
 	- The columns view renders the trailing column at once (no deferral).
 	- The header layout follows the root's measured width at upstream's
 	  breakpoints instead of container queries, so the viewer dialog (fixed
@@ -390,6 +394,8 @@
 					(stageRecency.get(candidate) ?? 0) < (stageRecency.get(oldest) ?? 0) ? candidate : oldest
 				);
 				stageRecency.delete(evicted);
+				// Its URL may expire before it mounts again, so the next open presigns.
+				urlCache.delete(evicted);
 				next.splice(next.indexOf(evicted), 1);
 			}
 			stagePool = next;
@@ -436,20 +442,27 @@
 	async function openFile(file: FileEntry): Promise<void> {
 		const request = ++openRequest;
 		failedFile = null;
+		const kind = viewerKindForFile(file);
+		// Port divergence: presigned URLs expire, so only a preview still mounted
+		// in the pool reuses its URL (no reload); every other open presigns again.
+		const refresh = Boolean(onFileOpen) || !stagePool.includes(file.path);
 		let url: string | null;
 		try {
-			url = await resolveFileUrl(file, getFileUrl, urlCache);
+			url = await resolveFileUrl(file, getFileUrl, urlCache, { refresh });
 		} catch {
 			// resolveFileUrl logged it; onFileOpen never sees a failed lookup as a null URL.
 			if (request === openRequest) failedFile = file;
 			return;
 		}
-		if (request !== openRequest) return;
+		const isCurrent = request === openRequest;
+		const willPool = isCurrent && !onFileOpen && kind !== null && kind !== 'image' && url !== null;
+		// The cache serves mounted previews only, so a gallery stage mounted later presigns afresh.
+		if (!willPool && !stagePool.includes(file.path)) urlCache.delete(file.path);
+		if (!isCurrent) return;
 		if (onFileOpen) {
 			onFileOpen(file, url);
 			return;
 		}
-		const kind = viewerKindForFile(file);
 		if (kind && url) {
 			// The dialog reuses an already mounted preview (and leaves it to the gallery).
 			if (kind !== 'image') poolStagePath(file.path);

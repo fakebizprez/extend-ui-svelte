@@ -55,6 +55,23 @@ test.use({ viewport: { width: 1440, height: 1100 } });
 /** The docs page's second editor: the AcroForm fixture, opened in Forms mode. */
 const FORM_EDITOR = 1;
 
+/** Draw a zigzag on a signature pad, once signature_pad has loaded and sized it. */
+async function drawOnPad(page: Page, pad: Locator): Promise<void> {
+	await expect(pad).toHaveAttribute('data-pad-ready', 'true');
+	const box = (await pad.boundingBox())!;
+	await page.mouse.move(box.x + 40, box.y + box.height * 0.7);
+	await page.mouse.down();
+	for (const [dx, dy] of [
+		[80, 0.3],
+		[120, 0.75],
+		[170, 0.25],
+		[230, 0.7]
+	] as const) {
+		await page.mouse.move(box.x + dx, box.y + box.height * dy, { steps: 5 });
+	}
+	await page.mouse.up();
+}
+
 test.describe('sign', () => {
 	test('draws a signature, places it on the page and saves it as an image stamp', async ({ page }) => {
 		const editor = await openEditor(page, 'Sign', FORM_EDITOR);
@@ -62,18 +79,7 @@ test.describe('sign', () => {
 		await editor.getByRole('toolbar', { name: 'Sign tools' }).getByRole('button', { name: 'Create signature' }).click();
 		const dialog = page.getByRole('dialog', { name: 'Create signature' });
 		const pad = dialog.getByTestId('pdf-editor-signature-pad-signature');
-		const box = (await pad.boundingBox())!;
-		await page.mouse.move(box.x + 40, box.y + box.height * 0.7);
-		await page.mouse.down();
-		for (const [dx, dy] of [
-			[80, 0.3],
-			[120, 0.75],
-			[170, 0.25],
-			[230, 0.7]
-		] as const) {
-			await page.mouse.move(box.x + dx, box.y + box.height * dy, { steps: 5 });
-		}
-		await page.mouse.up();
+		await drawOnPad(page, pad);
 		await dialog.getByRole('button', { name: 'Save' }).click();
 		await expect(dialog).toBeHidden();
 
@@ -87,6 +93,69 @@ test.describe('sign', () => {
 		const saved = await download(page, editor);
 		// Page 2 also holds the notes and colors form widgets.
 		expect(annotationSubtypes(saved, 1).filter((subtype) => subtype !== '/Widget')).toEqual(['/Stamp']);
+	});
+
+	test('draws initials on the pad that was hidden when signature_pad loaded', async ({ page }) => {
+		const editor = await openEditor(page, 'Sign', FORM_EDITOR);
+		await editor.getByRole('toolbar', { name: 'Sign tools' }).getByRole('button', { name: 'Create signature' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Create signature' });
+		// Both pads load while the initials pad is hidden.
+		await expect(dialog.getByTestId('pdf-editor-signature-pad-signature')).toHaveAttribute('data-pad-ready', 'true');
+		await dialog.getByRole('button', { name: 'Initials', exact: true }).click();
+		const pad = dialog.getByTestId('pdf-editor-signature-pad-initials');
+		await drawOnPad(page, pad);
+		// The backing store matches the displayed box, not 1x1.
+		const size = await pad.evaluate((canvas: HTMLCanvasElement) => ({
+			width: canvas.width,
+			offsetWidth: canvas.offsetWidth,
+			ratio: Math.max(window.devicePixelRatio || 1, 1)
+		}));
+		expect(size.width).toBe(Math.round(size.offsetWidth * size.ratio));
+		await expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled();
+	});
+
+	test('draws the signature after a tab switch remounted its pad while Initials was chosen', async ({ page }) => {
+		const editor = await openEditor(page, 'Sign', FORM_EDITOR);
+		await editor.getByRole('toolbar', { name: 'Sign tools' }).getByRole('button', { name: 'Create signature' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Create signature' });
+		await dialog.getByRole('button', { name: 'Initials', exact: true }).click();
+		await dialog.getByRole('button', { name: 'Type' }).click();
+		await dialog.getByRole('button', { name: 'Draw' }).click();
+		await expect(dialog.getByTestId('pdf-editor-signature-pad-initials')).toHaveAttribute('data-pad-ready', 'true');
+		await dialog.getByRole('button', { name: 'Signature', exact: true }).click();
+		await drawOnPad(page, dialog.getByTestId('pdf-editor-signature-pad-signature'));
+		await expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled();
+	});
+
+	test('keeps the pad busy until signature_pad has loaded', async ({ page }) => {
+		const editor = await openEditor(page, 'Sign', FORM_EDITOR);
+		// Hold back the signature_pad chunk. Built chunk names are hashes, so match its source.
+		let release: () => void = () => {};
+		const loaded = new Promise<void>((resolve) => (release = resolve));
+		let held = false;
+		await page.route(/\.js(\?|$)/, async (route) => {
+			const response = await route.fetch();
+			const body = await response.text();
+			if (body.includes('velocityFilterWeight')) {
+				held = true;
+				await loaded;
+			}
+			await route.fulfill({ response, body });
+		});
+		await editor.getByRole('toolbar', { name: 'Sign tools' }).getByRole('button', { name: 'Create signature' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Create signature' });
+		const pad = dialog.getByTestId('pdf-editor-signature-pad-signature');
+		await expect(pad).toHaveAttribute('data-pad-ready', 'false');
+		await expect(pad).toHaveAttribute('aria-busy', 'true');
+		await expect(pad).toHaveCSS('pointer-events', 'none');
+		const loading = pad.locator('..').getByText('Loading drawing pad…');
+		await expect(loading).toBeVisible();
+		await expect.poll(() => held).toBe(true);
+
+		release();
+		await drawOnPad(page, pad);
+		await expect(loading).toBeHidden();
+		await expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled();
 	});
 
 	test('uploads an image signature and keeps it for the next visit', async ({ page }) => {

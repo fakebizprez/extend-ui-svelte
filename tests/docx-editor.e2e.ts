@@ -434,6 +434,34 @@ test('counts pages exactly, including blocks that were never on screen', async (
 	await expect.poll(() => pageCount(page)).toBe(expected);
 });
 
+test('keeps the page count exact while edits add blocks with the rail open', async ({ page }) => {
+	const sentence = 'Every paragraph in this long document wraps over several lines of the page. '.repeat(5);
+	const body = Array.from({ length: 60 }, (_, n) => `<w:p><w:r><w:t>${n + 1}. ${sentence}</w:t></w:r></w:p>`).join('');
+	const editor = await openDocx(page, 'growing.docx', body);
+	await expect(editor).toContainText('1. Every paragraph');
+	// The real count, from a full layout of every block (as in the test above).
+	const realCount = () =>
+		editor.evaluate((content) => {
+			const blocks = Array.from(content.children) as HTMLElement[];
+			for (const block of blocks) block.style.contentVisibility = 'visible';
+			const textTop = content.getBoundingClientRect().top + 96;
+			const bottom = Math.max(...blocks.map((block) => block.getBoundingClientRect().bottom)) - textTop;
+			for (const block of blocks) block.style.contentVisibility = '';
+			return Math.ceil(bottom / 864 - 0.001);
+		});
+
+	await page.getByRole('button', { name: 'Toggle pages' }).click();
+	const before = await realCount();
+	await expect.poll(() => pageCount(page)).toBe(before);
+
+	// Each Enter adds a block; only the changed blocks are measured again.
+	await editor.locator('p').first().click();
+	for (let n = 0; n < 80; n++) await page.keyboard.press('Enter');
+	const after = await realCount();
+	expect(after).toBeGreaterThan(before);
+	await expect.poll(() => pageCount(page)).toBe(after);
+});
+
 test('starts a new page at page breaks and page-break-before paragraphs', async ({ page }) => {
 	const editor = await openDocx(
 		page,

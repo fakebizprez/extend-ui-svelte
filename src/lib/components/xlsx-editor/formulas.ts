@@ -120,11 +120,15 @@ type Token =
   | { kind: "number"; value: number }
   | { kind: "string"; value: string }
   | { kind: "ident"; value: string }
+  | { kind: "error"; value: string }
   | { kind: "op"; value: string }
   | { kind: "lparen" }
   | { kind: "rparen" }
   | { kind: "comma" }
   | { kind: "colon" };
+
+/** Error values a formula can contain as typed literals, such as #REF! left by a moved reference. */
+const ERROR_LITERAL_PATTERN = /^#(?:REF!|N\/A|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!)/i;
 
 function tokenize(input: string): Token[] {
   const tokens: Token[] = [];
@@ -168,6 +172,13 @@ function tokenize(input: string): Token[] {
       const match = /^\$?[A-Za-z_]+\$?[0-9]*/.exec(input.slice(i));
       if (!match) throw new UnsupportedFormula();
       tokens.push({ kind: "ident", value: match[0].replaceAll("$", "") });
+      i += match[0].length;
+      continue;
+    }
+    if (char === "#") {
+      const match = ERROR_LITERAL_PATTERN.exec(input.slice(i));
+      if (!match) throw new UnsupportedFormula();
+      tokens.push({ kind: "error", value: match[0].toUpperCase() });
       i += match[0].length;
       continue;
     }
@@ -275,6 +286,8 @@ class Parser {
     const token = this.next();
     if (!token) throw new UnsupportedFormula();
     if (token.kind === "number" || token.kind === "string") return token.value;
+    // A typed error is a value: operators raise it, and COUNT skips it as Excel does.
+    if (token.kind === "error") return new XlsxCellError(token.value);
     if (token.kind === "lparen") {
       const value = this.parseExpression();
       if (this.next()?.kind !== "rparen") throw new UnsupportedFormula();

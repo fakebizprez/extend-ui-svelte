@@ -232,6 +232,38 @@ describe('Attachments panel', () => {
 		expect(within(panel).getByText('Files embedded in the PDF appear here.')).toBeInTheDocument();
 	});
 
+	it('drops a file read that finishes after another document loaded', async () => {
+		const { onToast } = catchDownloads();
+		const onDocumentLoadSuccess = vi.fn();
+		const { rerender } = render(PdfEditor, { src: new Uint8Array([37, 80, 68, 70]), defaultZoom: 1, onToast, onDocumentLoadSuccess });
+		await screen.findAllByRole('option', { name: /^Page \d+$/ });
+		await fireEvent.click(screen.getByRole('button', { name: 'Attachments' }));
+		const panel = screen.getByRole('region', { name: 'Attachments' });
+		await within(panel).findByText('Files embedded in the PDF appear here.');
+
+		// The file's bytes arrive only once the gate opens.
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => (release = resolve));
+		const file = new File(['late'], 'late.txt', { type: 'text/plain' });
+		file.arrayBuffer = async () => {
+			await gate;
+			return new TextEncoder().encode('late').buffer as ArrayBuffer;
+		};
+		await fireEvent.change(within(panel).getByLabelText('File to attach'), { target: { files: [file] } });
+
+		// Another document replaces the first one while the file is read.
+		await rerender({ src: new Uint8Array([37, 80, 68, 70, 45]) });
+		await waitFor(() => expect(onDocumentLoadSuccess).toHaveBeenCalledTimes(2));
+		release();
+		await gate;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const after = screen.getByRole('region', { name: 'Attachments' });
+		expect(await within(after).findByText('Files embedded in the PDF appear here.')).toBeInTheDocument();
+		expect(within(after).queryByText('late.txt')).toBeNull();
+		expect(onToast).not.toHaveBeenCalledWith({ message: 'Attachment added.', tone: 'success' });
+	});
+
 	it('has no Attachments button when features.attachments is false', async () => {
 		await ready({ features: { attachments: false } });
 		expect(screen.queryByRole('button', { name: 'Attachments' })).toBeNull();

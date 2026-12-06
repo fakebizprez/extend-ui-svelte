@@ -203,7 +203,16 @@
 		type DocxEditorComment,
 		type DocxPackage
 	} from './package.js';
-	import { pageAt, paginate, type EditorPage, type MeasuredBlock } from './pages.js';
+	import {
+		layoutBlocks,
+		metricsById,
+		scheduleIdle,
+		staleBlocks,
+		type BlockKey,
+		type BlockMetrics,
+		type CachedMetrics
+	} from './page-measure.js';
+	import { pageAt, paginate, type EditorPage } from './pages.js';
 	import {
 		DocumentRenderer,
 		domPointToPosition,
@@ -334,6 +343,8 @@
 	let commentSelection: EditorSelection | null = null;
 	let commentInputEl = $state<HTMLTextAreaElement | null>(null);
 	let railHeight = $state(480);
+	// Width of the editing surface, watched while the page rail is open: a new width reflows every block.
+	let contentWidth = $state(0);
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	let bordersEl = $state<HTMLDivElement | null>(null);
 	let linkInputEl = $state<HTMLInputElement | null>(null);
@@ -1258,32 +1269,119 @@
 		return Boolean(sectPr) && type !== 'continuous' && type !== 'nextColumn';
 	}
 
+	/**
+	 * Cached per-block metrics of the last page measure, and what they were
+	 * measured at. Not reactive: only measurePages reads and writes it.
+	 */
+	let pageCache: {
+		zoom: number;
+		width: number;
+		doc: DocxPackage | null;
+		byId: Map<string, CachedMetrics>;
+	} | null = null;
+
+	/** True when the cached metrics no longer hold: a new document, zoom or width, or columns (blocks reflow together). */
+	function needsFullMeasure(): boolean {
+		return (
+			!pageCache ||
+			pageCache.zoom !== zoomScale ||
+			pageCache.width !== contentWidth ||
+			pageCache.doc !== pkg ||
+			Boolean(bodyColumns)
+		);
+	}
+
+	/**
+	 * Runs `read` with `targets` laid out (every block when null): off-screen
+	 * blocks normally skip layout, so their boxes would be placeholders.
+	 */
+	function withLayoutOf<T>(root: HTMLElement, targets: readonly HTMLElement[] | null, read: () => T): T {
+		if (!targets) return withFullLayout(root, read);
+		for (const target of targets) target.setAttribute('data-measuring', '');
+		try {
+			return read();
+		} finally {
+			for (const target of targets) target.removeAttribute('data-measuring');
+		}
+	}
+
+	/**
+	 * Measures the pages the rail shows. Blocks whose metrics are cached and
+	 * still hold are not measured again, so after an edit only the edited
+	 * block and its neighbours are laid out; everything is measured when the
+	 * cache is missing or stale (rail opened, document loaded, zoom or width changed).
+	 */
 	function measurePages(): void {
 		const root = contentEl;
 		if (!root) return;
 		const scale = zoomScale / 100;
 		const children = Array.from(root.children) as HTMLElement[];
-		const measured: MeasuredBlock[] = [];
-		const breaks: number[] = [];
-		withFullLayout(root, () => {
-			const top = textTop();
-			const y = (viewportY: number) => (viewportY - top) / scale;
-			children.forEach((child, index) => {
-				const block = blocks[index];
-				if (child.hidden) {
-					const last = measured.at(-1);
-					measured.push({ top: last ? last.top + last.height : 0, height: 0 });
-					return;
-				}
-				const box = child.getBoundingClientRect();
-				measured.push({ top: y(box.top), height: box.height / scale });
-				if (block?.type === 'paragraph' && onOff(firstChild(block.pPr, 'pageBreakBefore'))) breaks.push(y(box.top));
-				if (endsWithPageSection(blocks[index - 1])) breaks.push(y(box.top));
-				for (const pageBreak of Array.from(child.querySelectorAll<HTMLElement>('[data-break="page"]'))) {
-					breaks.push(y(pageBreak.getBoundingClientRect().bottom));
+		const keys = children.map(
+			(child, index): BlockKey => ({
+				id: blocks[index]?.id ?? child.dataset.blockId ?? `#${index}`,
+				block: blocks[index] ?? child,
+				element: child,
+				hidden: Boolean(child.hidden),
+				marker: child.getAttribute('data-marker')
+			})
+		);
+		const cached = needsFullMeasure() ? null : pageCache!.byId;
+		const stale = cached ? staleBlocks(keys, cached) : keys.map((_, index) => index);
+		// The shown block before each block: its gap is measured from that block's bottom.
+		const previousShown: number[] = [];
+		let lastShown = -1;
+		keys.forEach((key, index) => {
+			previousShown.push(lastShown);
+			if (!key.hidden) lastShown = index;
+		});
+		const fresh: (CachedMetrics | undefined)[] = [];
+		if (stale.length > 0) {
+			// Each stale shown block, and the shown block its gap is measured from.
+			const isTarget: boolean[] = [];
+			for (const index of stale) {
+				if (keys[index].hidden) continue;
+				isTarget[index] = true;
+				if (previousShown[index] >= 0) isTarget[previousShown[index]] = true;
+			}
+			const targets = children.filter((_, index) => isTarget[index]);
+			withLayoutOf(root, cached ? targets : null, () => {
+				const top = textTop();
+				const boxes: (DOMRect | undefined)[] = [];
+				const boxOf = (index: number) => (boxes[index] ??= children[index].getBoundingClientRect());
+				for (const index of stale) {
+					const key = keys[index];
+					if (key.hidden) {
+						fresh[index] = { key, prevId: null, hidden: true, gap: 0, height: 0, innerBreaks: [] };
+						continue;
+					}
+					const box = boxOf(index);
+					const previous = previousShown[index];
+					const previousBottom = previous >= 0 ? boxOf(previous).bottom : top;
+					const innerBreaks = Array.from(
+						children[index].querySelectorAll<HTMLElement>('[data-break="page"]'),
+						(pageBreak) => (pageBreak.getBoundingClientRect().bottom - box.top) / scale
+					);
+					fresh[index] = {
+						key,
+						prevId: previous >= 0 ? keys[previous].id : null,
+						hidden: false,
+						gap: (box.top - previousBottom) / scale,
+						height: box.height / scale,
+						innerBreaks
+					};
 				}
 			});
+		}
+		const entries = keys.map((key, index) => fresh[index] ?? cached!.get(key.id)!);
+		const metrics = entries.map((entry, index): BlockMetrics => {
+			const block = blocks[index];
+			const breakBefore =
+				(block?.type === 'paragraph' && onOff(firstChild(block.pPr, 'pageBreakBefore'))) ||
+				endsWithPageSection(blocks[index - 1]);
+			return { ...entry, breakBefore };
 		});
+		pageCache = { zoom: zoomScale, width: contentWidth, doc: pkg, byId: metricsById(entries) };
+		const { measured, breaks } = layoutBlocks(metrics);
 		pages = paginate(measured, pageTextHeight, breaks);
 		railHeight = Math.max(160, (scrollEl?.clientHeight || 480) - 8);
 		updateActivePage();
@@ -1305,14 +1403,38 @@
 		viewport.scrollTop = Math.max(0, viewport.scrollTop + offset + pageTop * (zoomScale / 100) - 16);
 	}
 
-	// Pages are measured only while the rail is open, shortly after edits settle:
-	// measuring lays out the whole document.
+	// Pages are measured only while the rail is open. Opening it, a new
+	// document, zoom or width lays out the whole document shortly after; an edit
+	// measures only the changed blocks, when the browser is idle.
 	$effect(() => {
-		if (!sidebarOpen || !ready) return;
+		if (!sidebarOpen || !ready) {
+			pageCache = null;
+			return;
+		}
+		// Read every input up front: needsFullMeasure() can return before reading them.
 		void blocks;
 		void zoomScale;
-		const timer = setTimeout(measurePages, 120);
-		return () => clearTimeout(timer);
+		void contentWidth;
+		void pkg;
+		void bodyColumns;
+		if (needsFullMeasure()) {
+			const timer = setTimeout(measurePages, 120);
+			return () => clearTimeout(timer);
+		}
+		return scheduleIdle(measurePages, 300);
+	});
+
+	// A new surface width (the page follows the container when the file sets
+	// no page size) reflows every block, so it invalidates the cached metrics.
+	$effect(() => {
+		const root = contentEl;
+		if (!root || !sidebarOpen || typeof ResizeObserver === 'undefined') return;
+		const observer = new ResizeObserver((entries) => {
+			const width = entries.at(-1)?.contentRect.width;
+			if (width !== undefined) contentWidth = Math.round(width);
+		});
+		observer.observe(root);
+		return () => observer.disconnect();
 	});
 
 	const keepSelection = (event: MouseEvent) => event.preventDefault();
@@ -2322,8 +2444,9 @@
 		content-visibility: auto;
 		contain-intrinsic-size: auto 1.5em;
 	}
-	/* Set while the page rail measures the whole document. */
-	.docx-editor-content:global(.docx-measuring) > :global([data-block-id]) {
+	/* Set while the page rail measures the whole document, or just the blocks an edit changed. */
+	.docx-editor-content:global(.docx-measuring) > :global([data-block-id]),
+	.docx-editor-content > :global([data-block-id][data-measuring]) {
 		content-visibility: visible;
 	}
 	.docx-editor-content :global(p[data-kind='paragraph']) {

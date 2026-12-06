@@ -13,7 +13,9 @@ import PdfEditor from './PdfEditor.svelte';
 const mockState = vi.hoisted(() => ({
 	pageCount: 3,
 	/** Password the mocked document needs; null opens without one. */
-	password: null as string | null
+	password: null as string | null,
+	/** Options of every renderPage call. */
+	renders: [] as Array<{ annotations?: boolean } | undefined>
 }));
 
 vi.mock('../../engines/pdf/index.js', () => ({
@@ -33,7 +35,10 @@ vi.mock('../../engines/pdf/index.js', () => ({
 			getPageSizes: async () => Array.from({ length: mockState.pageCount }, () => ({ width: 612, height: 792 })),
 			getTextItems: async () => [],
 			renderTextLayer: async () => {},
-			renderPage: async () => ({ width: 612, height: 792 }),
+			renderPage: async (_page: number, _canvas: unknown, options?: { annotations?: boolean }) => {
+				mockState.renders.push(options);
+				return { width: 612, height: 792 };
+			},
 			setCurrentPage: () => {},
 			onPageChange: () => () => {},
 			destroy: async () => {}
@@ -56,6 +61,7 @@ vi.mock('./print.js', async (importOriginal) => ({
 beforeEach(() => {
 	mockState.pageCount = 3;
 	mockState.password = null;
+	mockState.renders = [];
 	printed.calls = [];
 });
 
@@ -539,6 +545,24 @@ describe('imperative handle (PDFEditorHandle)', () => {
 		await handle.print({ includeAnnotations: false });
 		await waitFor(() => expect(printed.calls).toHaveLength(1), { timeout: 5000 });
 		expect(printed.calls[0].options).toEqual({ annotations: false });
+	});
+
+	it('renders redacted pages without the file\'s annotations when printing without annotations', async () => {
+		const png = Uint8Array.from(
+			atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='),
+			(char) => char.charCodeAt(0)
+		);
+		vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => callback(new Blob([png], { type: 'image/png' })));
+		const handle = await mount({ defaultMode: 'redact', defaultZoom: 1 });
+		await fireEvent.click(screen.getByRole('button', { name: 'Mark area · Drag over an area to redact' }));
+		await drag(screen.getByTestId('pdf-editor-draw-surface'), [10, 10], [80, 60]);
+		await handle.applyRedactions();
+		mockState.renders = [];
+		await handle.print({ includeAnnotations: false });
+		await waitFor(() => expect(printed.calls).toHaveLength(1), { timeout: 5000 });
+		// The export pass rendered the redacted page (scale 2) without annotations; printPdf is mocked.
+		const exportRenders = mockState.renders.filter((options) => (options as { scale?: number } | undefined)?.scale === 2);
+		expect(exportRenders).toEqual([expect.objectContaining({ annotations: false })]);
 	});
 
 	it('exports and imports annotations as one undo step', async () => {

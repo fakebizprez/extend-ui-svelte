@@ -1214,13 +1214,16 @@
 	}
 
 	async function attachFile(file: File): Promise<void> {
+		const attachedTo = documentId;
 		let data: Uint8Array;
 		try {
 			data = new Uint8Array(await file.arrayBuffer());
 		} catch {
-			notify('The file could not be read.', 'error');
+			if (documentId === attachedTo && loaded) notify('The file could not be read.', 'error');
 			return;
 		}
+		// Another document loaded while the file was read: it was attached to the old one.
+		if (documentId !== attachedTo || !loaded) return;
 		attachmentCounter += 1;
 		const added = {
 			id: `pdf-editor-added-attachment-${attachmentCounter}`,
@@ -2540,8 +2543,15 @@
 
 	const createExportEngine = async () => (await import('../../engines/pdf/index.js')).createPdfEngine();
 
-	/** The PDF bytes of a document state, like the download. */
-	async function exportState(source: EditorSource, state: PdfEditorDocumentState): Promise<Uint8Array> {
+	/**
+	 * The PDF bytes of a document state, like the download. `annotations: false`
+	 * renders redacted pages without the file's annotations and form fields (print).
+	 */
+	async function exportState(
+		source: EditorSource,
+		state: PdfEditorDocumentState,
+		{ annotations = true }: { annotations?: boolean } = {}
+	): Promise<Uint8Array> {
 		if (saveBlocked) throw new Error(PROTECTED_MESSAGE);
 		const edits = attachmentEdits;
 		const sourceBytes = await getSourceBytes(source);
@@ -2549,7 +2559,7 @@
 		const rasterizer = state.appliedRedactions.length > 0 ? createPageRasterizer({ createEngine: createExportEngine }) : null;
 		try {
 			return await applyAttachmentEdits(
-				await exportEditorPdf(sourceBytes, state, rasterizer ? { rasterize: rasterizer.rasterize } : {}),
+				await exportEditorPdf(sourceBytes, state, rasterizer ? { rasterize: rasterizer.rasterize, annotations } : {}),
 				edits
 			);
 		} finally {
@@ -2573,9 +2583,11 @@
 			options.includeAnnotations === false
 				? { ...state, pages, annotations: [], formValues: {} }
 				: { ...state, pages };
-		// The file's own annotations and field values are left out at render time.
-		await printPdf(await exportState(source, printed), pages.length, createExportEngine, {
-			annotations: options.includeAnnotations !== false
+		// The file's own annotations and field values are left out at render time,
+		// including on redacted pages, which the export already turns into images.
+		const annotations = options.includeAnnotations !== false;
+		await printPdf(await exportState(source, printed, { annotations }), pages.length, createExportEngine, {
+			annotations
 		});
 	}
 

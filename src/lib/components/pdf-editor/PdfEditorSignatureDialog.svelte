@@ -75,21 +75,63 @@
 
 	// Draw: one signature_pad per target.
 	const pads: Record<PdfEditorSignatureKind, SignaturePadType | null> = { signature: null, initials: null };
+	// A pad is ready once signature_pad is loaded and its canvas is sized to its box.
+	// Until then it takes no pointer input, so no stroke is drawn and lost.
+	let padReady: Record<PdfEditorSignatureKind, boolean> = $state({ signature: false, initials: false });
+
+	// Both pads share one load of signature_pad; a failed load is retried on the next mount.
+	let padModule: Promise<typeof import('signature_pad')> | null = null;
+	function loadSignaturePad(): Promise<typeof import('signature_pad')> {
+		padModule ??= import('signature_pad').catch((error: unknown) => {
+			padModule = null;
+			throw error;
+		});
+		return padModule;
+	}
 
 	function drawPad(kind: PdfEditorSignatureKind): Attachment<HTMLCanvasElement> {
 		return (canvas) => {
 			let cancelled = false;
 			let instance: SignaturePadType | null = null;
-			const ratio = Math.max(window.devicePixelRatio || 1, 1);
-			import('signature_pad')
+			let observer: ResizeObserver | null = null;
+			let ratio = 1;
+			let sized = false;
+
+			// Match the backing store to the displayed box, keeping the strokes. A hidden
+			// pad (the other target's) has no box: it is sized when it is shown.
+			const fit = (pad: SignaturePadType) => {
+				const width = canvas.offsetWidth;
+				const height = canvas.offsetHeight;
+				if (width === 0 || height === 0) return;
+				const nextRatio = Math.max(window.devicePixelRatio || 1, 1);
+				const nextWidth = Math.round(width * nextRatio);
+				const nextHeight = Math.round(height * nextRatio);
+				if (sized && canvas.width === nextWidth && canvas.height === nextHeight && ratio === nextRatio) return;
+				const strokes = pad.toData();
+				ratio = nextRatio;
+				// Resizing wipes the canvas and resets its transform.
+				canvas.width = nextWidth;
+				canvas.height = nextHeight;
+				const context = canvas.getContext('2d');
+				context?.setTransform(1, 0, 0, 1, 0, 0);
+				context?.scale(ratio, ratio);
+				pad.fromData(strokes);
+				sized = true;
+				padReady[kind] = true;
+			};
+
+			loadSignaturePad()
 				.then(({ default: SignaturePad }) => {
 					if (cancelled || !canvas.getContext('2d')) return;
-					canvas.width = Math.max(1, canvas.offsetWidth) * ratio;
-					canvas.height = Math.max(1, canvas.offsetHeight) * ratio;
-					canvas.getContext('2d')?.scale(ratio, ratio);
-					instance = new SignaturePad(canvas, { penColor: color, minWidth: 1.5, maxWidth: 3 });
-					instance.addEventListener('endStroke', () => setResult(kind, cropCanvas(canvas, ratio)));
-					pads[kind] = instance;
+					const pad = new SignaturePad(canvas, { penColor: color, minWidth: 1.5, maxWidth: 3 });
+					pad.addEventListener('endStroke', () => setResult(kind, cropCanvas(canvas, ratio)));
+					instance = pad;
+					pads[kind] = pad;
+					fit(pad);
+					if (typeof ResizeObserver !== 'undefined') {
+						observer = new ResizeObserver(() => fit(pad));
+						observer.observe(canvas);
+					}
 				})
 				.catch((error: unknown) => {
 					if (cancelled) return;
@@ -98,8 +140,10 @@
 				});
 			return () => {
 				cancelled = true;
+				observer?.disconnect();
 				instance?.off();
 				pads[kind] = null;
+				padReady[kind] = false;
 			};
 		};
 	}
@@ -212,11 +256,16 @@
 		<div class="pdf-editor-sign-pad" class:pdf-editor-sign-initials={kind === 'initials'} hidden={target !== kind}>
 			{#if tab === 'draw'}
 				<canvas
-					class="pdf-editor-sign-canvas"
+					class={['pdf-editor-sign-canvas', !padReady[kind] && 'pdf-editor-sign-canvas-waiting']}
 					data-testid={`pdf-editor-signature-pad-${kind}`}
+					data-pad-ready={String(padReady[kind])}
+					aria-busy={!padReady[kind]}
 					aria-label={kind === 'signature' ? 'Draw your signature' : 'Draw your initials'}
 					{@attach drawPad(kind)}
 				></canvas>
+				{#if !padReady[kind] && !padError}
+					<span class="pdf-editor-sign-loading">Loading drawing pad…</span>
+				{/if}
 			{:else if tab === 'type'}
 				<input
 					class="pdf-editor-sign-input"
@@ -376,6 +425,7 @@
 	}
 
 	.pdf-editor-sign-pad {
+		position: relative;
 		height: 9rem;
 	}
 
@@ -404,6 +454,22 @@
 		display: block;
 		touch-action: none;
 		cursor: crosshair;
+	}
+
+	.pdf-editor-sign-canvas-waiting {
+		pointer-events: none;
+		cursor: progress;
+	}
+
+	.pdf-editor-sign-loading {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		color: #737373;
+		font-size: 12px;
+		pointer-events: none;
 	}
 
 	.pdf-editor-sign-input {

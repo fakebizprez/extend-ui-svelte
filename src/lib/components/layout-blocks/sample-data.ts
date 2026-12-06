@@ -3,7 +3,15 @@
 // of "Attention Is All You Need" (arXiv:1706.03762) and the path of its PDF.
 import type { ParsedOcrOutput } from './layout-blocks.js';
 
-/** Upstream sample PDF path; the docs site serves it from static/samples. */
+/**
+ * Upstream's sample PDF path, and the default `file` of `LayoutBlocksBlock`.
+ *
+ * Only this repo's docs site serves it, from `static/samples/attention.pdf`.
+ * The npm package and the `layout-blocks` registry item do not ship the PDF:
+ * the registry build reads every file as UTF-8 text, so a binary file cannot
+ * go through it. Pass `file` (or `src`) to `LayoutBlocksBlock`, or host a PDF
+ * at this path in your app.
+ */
 export const PDF_URL = '/samples/attention.pdf';
 
 export const ATTENTION_OCR_OUTPUT: ParsedOcrOutput = {

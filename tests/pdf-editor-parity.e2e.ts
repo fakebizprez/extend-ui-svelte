@@ -148,6 +148,8 @@ test.describe('form design', () => {
 		await editor.getByRole('button', { name: 'Sign Signature field 1' }).click();
 		const dialog = page.getByRole('dialog', { name: 'Create signature' });
 		const pad = dialog.getByTestId('pdf-editor-signature-pad-signature');
+		// Strokes need signature_pad, which loads on the client after the dialog opens.
+		await expect(pad).toHaveAttribute('data-pad-ready', 'true');
 		const padBox = (await pad.boundingBox())!;
 		await page.mouse.move(padBox.x + 40, padBox.y + padBox.height * 0.7);
 		await page.mouse.down();

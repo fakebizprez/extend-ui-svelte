@@ -473,7 +473,60 @@ describe('exportEditorPdf: redactions', () => {
 				return PIXEL_PNG;
 			}
 		});
-		expect(calls).toEqual([{ pageNumber: 1, rotation: -90, scale: 3 }]);
+		expect(calls).toEqual([{ pageNumber: 1, rotation: -90, scale: 3, annotations: true }]);
+	});
+
+	it("renders the redacted page without the file's annotations and fields when asked (print without annotations)", async () => {
+		const calls: Array<{ annotations?: boolean }> = [];
+		await exportEditorPdf(await sourcePdf(), redacted(createDocumentState(3)), {
+			annotations: false,
+			rasterize: async (_bytes, _pageNumber, options) => {
+				calls.push(options);
+				return PIXEL_PNG;
+			}
+		});
+		expect(calls.map((options) => options.annotations)).toEqual([false]);
+	});
+
+	it('keeps a field whose widget on another page survives when one of its pages is redacted', async () => {
+		const source = await PDFDocument.create();
+		source.addPage([600, 800]);
+		source.addPage([600, 800]);
+		const form = source.getForm();
+		const shared = form.createTextField('name');
+		shared.setText('Ada');
+		shared.addToPage(source.getPage(0), { x: 72, y: 600, width: 200, height: 20 });
+		shared.addToPage(source.getPage(1), { x: 72, y: 600, width: 200, height: 20 });
+		const plan = form.createRadioGroup('plan');
+		plan.addOptionToPage('basic', source.getPage(0), { x: 72, y: 500, width: 14, height: 14 });
+		plan.addOptionToPage('pro', source.getPage(1), { x: 72, y: 500, width: 14, height: 14 });
+		plan.select('pro');
+		// Away from every widget on page 1.
+		const doc = applyRedactions(
+			addRedaction(createDocumentState(2), {
+				id: 'r1',
+				kind: 'area',
+				pageNumber: 1,
+				rect: { x: 300, y: 600, width: 100, height: 50 },
+				rects: [{ x: 300, y: 600, width: 100, height: 50 }]
+			})
+		);
+		const bytes = await exportEditorPdf(await source.save(), doc, { rasterize: async () => PIXEL_PNG });
+		const pdf = await PDFDocument.load(bytes);
+
+		const saved = pdf.getForm();
+		expect(saved.getFields().map((field) => field.getName())).toEqual(['name', 'plan']);
+		expect(saved.getTextField('name').getText()).toBe('Ada');
+		expect(saved.getRadioGroup('plan').getOptions()).toEqual(['pro']);
+		expect(saved.getRadioGroup('plan').getSelected()).toBe('pro');
+		// The flattened page has no widgets; page 2's widgets resolve and belong to the surviving fields.
+		expect(pdf.getPage(0).node.Annots()).toBeUndefined();
+		const pageTwo = pdf.getPage(1).node.Annots()!;
+		const widgets = pageTwo.asArray().map((entry) => pdf.context.lookup(entry));
+		expect(widgets.every((widget) => widget instanceof PDFDict)).toBe(true);
+		const kids = saved.getFields().flatMap((field) => field.acroField.getWidgets().map((widget) => widget.dict));
+		expect(kids).toHaveLength(2);
+		expect(widgets).toEqual(expect.arrayContaining(kids));
 	});
 
 	it('does not burn in pending marks', async () => {

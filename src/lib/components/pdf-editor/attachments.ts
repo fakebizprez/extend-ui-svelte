@@ -1,10 +1,10 @@
 // MIT License — Svelte 5 port of Extend UI pdf-editor. Upstream: extend-hq/ui (MIT).
 // Upstream's Attach file and Remove (EmbedPDF's addAttachment and
 // removeAttachment). The edits wait in the editor and are written with
-// pdf-lib when the document is saved: added files go through
-// PDFDocument.attach; a removed file leaves the /Names /EmbeddedFiles tree,
-// and its file specification, its data and the FileAttachment annotations
-// that point to it are deleted.
+// pdf-lib when the document is saved: an added file gets a file specification
+// like PDFDocument.attach writes, under a name tree key of its own; a removed
+// file leaves the /Names /EmbeddedFiles tree, and its file specification, its
+// data and the FileAttachment annotations that point to it are deleted.
 import type { PDFDict, PDFDocument, PDFObject } from 'pdf-lib';
 import type { PdfAttachment } from '../../engines/pdf/index.js';
 
@@ -112,15 +112,62 @@ function flattenEmbeddedFiles(lib: PdfLib, doc: PDFDocument): void {
 	tree.set(PDFName.of('Names'), entries);
 }
 
+/**
+ * A name tree key for `name` that no other file uses: `report.txt`, then
+ * `report (2).txt`, `report (3).txt`. PDF.js and the Remove button find a
+ * file by its key, so two files under one key would show and go as one.
+ */
+export function uniqueAttachmentKey(name: string, taken: ReadonlySet<string>): string {
+	if (!taken.has(name)) return name;
+	const dot = name.lastIndexOf('.');
+	const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+	for (let copy = 2; ; copy += 1) {
+		const key = `${stem} (${copy})${extension}`;
+		if (!taken.has(key)) return key;
+	}
+}
+
+/**
+ * Embed `files` as PDFDocument.attach does (a file specification in the root
+ * /Names of the /EmbeddedFiles tree and in the catalog's /AF), but under keys
+ * of their own. The specification's /F and /UF keep the file's own name.
+ * Run after flattenEmbeddedFiles, so the root holds every key.
+ */
+async function embedFiles(lib: PdfLib, doc: PDFDocument, files: readonly PdfEditorAttachmentFile[]): Promise<void> {
+	const { FileEmbedder, PDFArray, PDFDict, PDFHexString, PDFName, PDFString } = lib;
+	const { catalog, context } = doc;
+	const dictIn = (parent: PDFDict, key: string): PDFDict =>
+		parent.lookupMaybe(PDFName.of(key), PDFDict) ?? (parent.set(PDFName.of(key), context.obj({})), parent.lookup(PDFName.of(key), PDFDict));
+	const arrayIn = (parent: PDFDict, key: string) =>
+		parent.lookupMaybe(PDFName.of(key), PDFArray) ?? (parent.set(PDFName.of(key), context.obj([])), parent.lookup(PDFName.of(key), PDFArray));
+	const names = arrayIn(dictIn(dictIn(catalog, 'Names'), 'EmbeddedFiles'), 'Names');
+	const associated = arrayIn(catalog, 'AF');
+
+	const taken = new Set<string>();
+	for (let i = 0; i < names.size(); i += 2) {
+		const key = names.lookup(i);
+		if (key instanceof PDFString || key instanceof PDFHexString) taken.add(key.decodeText());
+	}
+	for (const file of files) {
+		const key = uniqueAttachmentKey(file.name, taken);
+		taken.add(key);
+		const embedder = FileEmbedder.for(file.data, file.name, { mimeType: file.mimeType, description: file.description || undefined });
+		const spec = await embedder.embedIntoContext(context);
+		names.push(PDFHexString.fromText(key));
+		names.push(spec);
+		associated.push(spec);
+	}
+}
+
 /** Write the Attachments panel's edits into `bytes`. */
 export async function applyAttachmentEdits(bytes: Uint8Array, edits: PdfEditorAttachmentEdits): Promise<Uint8Array> {
 	if (!edits.added.length && !edits.removed.length) return bytes;
 	const lib = await import('pdf-lib');
 	const doc = await lib.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
 	removeEmbeddedFiles(lib, doc, new Set(edits.removed));
-	if (edits.added.length) flattenEmbeddedFiles(lib, doc);
-	for (const file of edits.added) {
-		await doc.attach(file.data, file.name, { mimeType: file.mimeType, description: file.description || undefined });
+	if (edits.added.length) {
+		flattenEmbeddedFiles(lib, doc);
+		await embedFiles(lib, doc, edits.added);
 	}
 	return doc.save({ updateFieldAppearances: false });
 }

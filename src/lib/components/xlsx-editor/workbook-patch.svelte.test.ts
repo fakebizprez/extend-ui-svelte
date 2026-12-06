@@ -471,6 +471,54 @@ describe('patchWorkbookBytes', () => {
 		);
 	});
 
+	describe('when sheets are removed or added', () => {
+		/** The fixture with a calculation chain, as Excel writes one. */
+		async function fixtureWithCalcChain(): Promise<Uint8Array> {
+			const zip = await JSZip.loadAsync(fixture());
+			const rels = (await zip.file('xl/_rels/workbook.xml.rels')?.async('string')) ?? '';
+			const types = (await zip.file('[Content_Types].xml')?.async('string')) ?? '';
+			zip.file(
+				'xl/_rels/workbook.xml.rels',
+				rels.replace(
+					'</Relationships>',
+					'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>'
+				)
+			);
+			zip.file(
+				'[Content_Types].xml',
+				types.replace(
+					'</Types>',
+					'<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>'
+				)
+			);
+			zip.file(
+				'xl/calcChain.xml',
+				'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B1" i="2"/></calcChain>'
+			);
+			return zip.generateAsync({ type: 'uint8array' });
+		}
+
+		it('drops the calculation chain and asks for a recalculation when a sheet is deleted', async () => {
+			// The chain may list the deleted sheet's cells, and formulas that read it hold stale results.
+			const out = await patchWorkbookBytes(await fixtureWithCalcChain(), [], { sheetNames: ['Revenue'] });
+			const all = await parts(out);
+			expect(all['xl/calcChain.xml']).toBeUndefined();
+			expect(all['xl/_rels/workbook.xml.rels']).not.toContain('calcChain');
+			expect(all['[Content_Types].xml']).not.toContain('calcChain');
+			expect(all['xl/workbook.xml']).toContain('fullCalcOnLoad="1"');
+		});
+
+		it('keeps the calculation chain when sheets are only added or reordered', async () => {
+			const out = await patchWorkbookBytes(await fixtureWithCalcChain(), [], {
+				sheetNames: ['Notes', 'Revenue', 'Plan']
+			});
+			const all = await parts(out);
+			expect(all['xl/calcChain.xml']).toContain('<c r="B1" i="2"/>');
+			expect(all['xl/_rels/workbook.xml.rels']).toContain('calcChain');
+			expect(all['xl/workbook.xml']).not.toContain('fullCalcOnLoad');
+		});
+	});
+
 	it('numbers rows and cells that the file left implicit before inserting', async () => {
 		const bytes = await minimalPackage(
 			'<row><c><v>1</v></c><c><v>2</v></c></row><row><c><v>3</v></c></row>'

@@ -45,7 +45,8 @@ describe('resolveFileUrl', () => {
 		expect(calls).toBe(0);
 	});
 
-	it('resolves through getFileUrl once and caches the result', async () => {
+	it('without refresh, resolves through getFileUrl once and reuses the cached result', async () => {
+		// The reuse path is for a preview that is still mounted with this URL.
 		const cache = new Map<string, string>();
 		let calls = 0;
 		const getFileUrl = async () => {
@@ -56,6 +57,47 @@ describe('resolveFileUrl', () => {
 		expect(await resolveFileUrl(file, getFileUrl, cache)).toBe('/signed.pdf');
 		expect(calls).toBe(1);
 		expect(cache.get('docs/a.pdf')).toBe('/signed.pdf');
+	});
+
+	it('with refresh, asks getFileUrl again even when cached and replaces the cache entry', async () => {
+		// Presigned URLs expire, so a fresh open presigns again (port divergence).
+		const cache = new Map([['docs/a.pdf', '/expired.pdf']]);
+		let calls = 0;
+		const getFileUrl = async () => {
+			calls += 1;
+			return `/signed-${calls}.pdf`;
+		};
+		expect(await resolveFileUrl(file, getFileUrl, cache, { refresh: true })).toBe('/signed-1.pdf');
+		expect(cache.get('docs/a.pdf')).toBe('/signed-1.pdf');
+		expect(await resolveFileUrl(file, getFileUrl, cache, { refresh: true })).toBe('/signed-2.pdf');
+		expect(cache.get('docs/a.pdf')).toBe('/signed-2.pdf');
+		expect(calls).toBe(2);
+	});
+
+	it("with refresh, still returns the file's own url without asking getFileUrl", async () => {
+		const cache = new Map<string, string>();
+		const getFileUrl = vi.fn(() => '/fresh.pdf');
+		expect(
+			await resolveFileUrl({ ...file, url: '/direct.pdf' }, getFileUrl, cache, { refresh: true })
+		).toBe('/direct.pdf');
+		expect(getFileUrl).not.toHaveBeenCalled();
+	});
+
+	it('a failed refresh drops the cached url instead of keeping a stale one', async () => {
+		const cache = new Map([['docs/a.pdf', '/expired.pdf']]);
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const denied = new Error('denied');
+		await expect(
+			resolveFileUrl(file, () => Promise.reject(denied), cache, { refresh: true })
+		).rejects.toBe(denied);
+		expect(cache.has('docs/a.pdf')).toBe(false);
+		error.mockRestore();
+	});
+
+	it('a refresh that resolves to no url drops the cached url', async () => {
+		const cache = new Map([['docs/a.pdf', '/expired.pdf']]);
+		expect(await resolveFileUrl(file, () => '', cache, { refresh: true })).toBeNull();
+		expect(cache.has('docs/a.pdf')).toBe(false);
 	});
 
 	it('returns null when nothing resolves', async () => {

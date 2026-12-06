@@ -275,6 +275,13 @@
 			<code>isDark</code>/<code>onIsDarkChange</code>.
 		</li>
 		<li>
+			The sample PDF is not shipped. Only this docs site serves
+			<code>/samples/attention.pdf</code>; the npm package and the registry item do not include
+			it, and the registry cannot carry a binary file. If you install the package or the
+			registry item, pass <code>file</code> (or <code>src</code>) to
+			<code>LayoutBlocksBlock</code>, or host the sample PDF at that path yourself.
+		</li>
+		<li>
 			Port addition: boxes on the page are interactive. Hovering, focusing, or clicking a box
 			focuses its block, and the list scrolls to it; <code>OcrBlockOverlay</code> takes an
 			<code>onBlockFocus</code> prop for this. Upstream boxes ignore the pointer. When a parent

@@ -111,6 +111,36 @@ component does not exist upstream, so it was replaced by
 This is a deliberate breaking change: update imports from
 `document-viewer-sidebar` when you re-run the registry install.
 
+## FileSystem: `getFileUrl` is asked again on a fresh open
+
+Upstream calls `getFileUrl` once per file and keeps the result for the life
+of the component. Presigned URLs expire, so a long session could reopen a
+file with a dead URL. The port changes this on purpose; the prop names and
+signatures are the same:
+
+- A preview that is still mounted (the four most recently shown stay
+  mounted) keeps its URL. Returning to it does not call `getFileUrl` and
+  does not reload.
+- A fresh open calls `getFileUrl` again and replaces the cached URL. An open
+  is fresh when the file has no mounted preview, or when `onFileOpen`
+  handles it. So `onFileOpen` gets a newly resolved URL every time.
+- A preview dropped from the pool drops its URL, so a later gallery stage
+  asks again.
+
+If `getFileUrl` is costly, memoize it in your app, keyed by path and expiry.
+One gap remains. A viewer that fails to load does not clear its URL, because
+the viewers have no load-error callback. While that preview stays mounted,
+reopening the file shows the same error. Once the preview leaves the pool,
+the next open presigns again.
+
+## Layout blocks: the sample PDF is not shipped
+
+`LayoutBlocksBlock` defaults `file` to `PDF_URL` (`/samples/attention.pdf`),
+the same as upstream. Only this repo's docs site serves that file, from
+`static/samples/attention.pdf`. The npm package and the registry item do not
+include it. In your app, pass `file` (or `src`), or host the sample PDF at
+that path yourself.
+
 ## Checklist
 
 1. Install each component with the registry command above.

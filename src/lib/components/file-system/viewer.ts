@@ -45,24 +45,43 @@ export function knownFileUrl(
 	return file.url ?? cache.get(file.path) ?? null;
 }
 
+/** Options for {@link resolveFileUrl}. */
+export interface ResolveFileUrlOptions {
+	/**
+	 * Ask `getFileUrl` even when the cache holds a URL, and replace the cached
+	 * one. FileSystem refreshes on a fresh open (no preview mounted in its
+	 * pool, or `onFileOpen` handles the open) because presigned URLs expire.
+	 * A file's own `url` is still returned as is.
+	 */
+	refresh?: boolean;
+}
+
 /**
- * The file's URL, asking `getFileUrl` only when none is known; a resolved
- * URL is cached by path so revisits skip the presign. `null` means no URL
- * exists. A `getFileUrl` failure is logged with the path and rethrown, so
- * callers can show it rather than mistake it for a missing URL.
+ * The file's URL. Without `refresh`, `getFileUrl` is asked only when no URL
+ * is known, so a preview that is still mounted keeps its URL; with it, the
+ * cache is skipped. A resolved URL is cached by path; a refresh that fails or
+ * resolves to nothing drops the cached one. `null` means no URL exists. A
+ * `getFileUrl` failure is logged with the path and rethrown, so callers can
+ * show it rather than mistake it for a missing URL.
+ *
+ * Port divergence: upstream caches presigned URLs for the component's
+ * lifetime and never refreshes them.
  */
 export async function resolveFileUrl(
 	file: FileSystemFileItem,
 	getFileUrl: FileSystemGetFileUrl | undefined,
-	cache: Map<string, string>
+	cache: Map<string, string>,
+	{ refresh = false }: ResolveFileUrlOptions = {}
 ): Promise<string | null> {
 	const known = knownFileUrl(file, cache);
-	if (known || !getFileUrl) return known;
+	if (!getFileUrl || file.url || (known && !refresh)) return known;
 	try {
 		const url = await getFileUrl(file);
 		if (url) cache.set(file.path, url);
+		else cache.delete(file.path);
 		return url || null;
 	} catch (error) {
+		cache.delete(file.path);
 		console.error(`[FileSystem] getFileUrl failed for "${file.path}"`, error);
 		throw error;
 	}

@@ -2187,6 +2187,130 @@ describe("XlsxEditor copy and paste", () => {
     expect(cellAt(5, 2)).toHaveTextContent("");
   });
 
+  /** Sheet1: A1 5, B1 =A1. Sheet2: A1 =Sheet1!A1*2. */
+  function dependentsBytes(): Uint8Array {
+    const workbook = utils.book_new();
+    utils.book_append_sheet(
+      workbook,
+      {
+        "!ref": "A1:D2",
+        A1: { t: "n", v: 5 },
+        B1: { t: "n", v: 5, f: "A1" },
+      },
+      "Sheet1",
+    );
+    utils.book_append_sheet(
+      workbook,
+      { "!ref": "A1", A1: { t: "n", v: 10, f: "Sheet1!A1*2" } },
+      "Sheet2",
+    );
+    return new Uint8Array(
+      write(workbook, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    );
+  }
+
+  it("points formulas that depend on cut cells at their new place, on every sheet, as one undo step", async () => {
+    const onCellChange = vi.fn();
+    const onExport = vi.fn();
+    render(XlsxEditor, {
+      ...DARK,
+      data: dependentsBytes(),
+      onCellChange,
+      onExport,
+    });
+    await waitFor(() => expect(cellAt(0, 0)).toHaveTextContent("5"));
+    const grid = screen.getByRole("grid");
+    await fireEvent.click(cellAt(0, 0));
+    const cut = clipboardData();
+    await dispatchClipboard(grid, "cut", cut);
+    await fireEvent.click(cellAt(0, 2));
+    await dispatchClipboard(grid, "paste", cut);
+
+    expect(cellAt(0, 0)).toHaveTextContent("");
+    expect(cellAt(0, 2)).toHaveTextContent("5");
+    await fireEvent.click(cellAt(0, 1));
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=C1");
+    expect(cellAt(0, 1)).toHaveTextContent("5");
+    expect(onCellChange).toHaveBeenCalledWith({
+      sheet: "Sheet2",
+      row: 0,
+      col: 0,
+      value: "=Sheet1!C1*2",
+    });
+
+    // One undo puts the moved cell and its dependents back.
+    onCellChange.mockClear();
+    await fireEvent.keyDown(grid, { key: "z", ctrlKey: true });
+    expect(cellAt(0, 0)).toHaveTextContent("5");
+    expect(cellAt(0, 2)).toHaveTextContent("");
+    await fireEvent.click(cellAt(0, 1));
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=A1");
+    expect(cellAt(0, 1)).toHaveTextContent("5");
+    expect(onCellChange).toHaveBeenCalledWith({
+      sheet: "Sheet2",
+      row: 0,
+      col: 0,
+      value: "=Sheet1!A1*2",
+    });
+
+    // Redo, then export: the dependents are saved pointing at C1, with C1's value.
+    await fireEvent.keyDown(grid, { key: "y", ctrlKey: true });
+    const workbook = await exportedWorkbook(onExport);
+    const sheet1 = workbook.Sheets.Sheet1!;
+    expect(sheet1.B1).toMatchObject({ f: "C1", v: 5 });
+    expect(sheet1.C1).toMatchObject({ v: 5 });
+    expect(workbook.Sheets.Sheet2!.A1).toMatchObject({ f: "Sheet1!C1*2" });
+  });
+
+  it("moves a cut formula's references to cells cut with it, as Excel", async () => {
+    render(XlsxEditor, { ...DARK, data: dependentsBytes() });
+    await waitFor(() => expect(cellAt(0, 0)).toHaveTextContent("5"));
+    const grid = screen.getByRole("grid");
+    // Cut A1:B1 (B1 is =A1) and paste at A2.
+    await fireEvent.click(cellAt(0, 0));
+    await fireEvent.keyDown(grid, { key: "ArrowRight", shiftKey: true });
+    const cut = clipboardData();
+    await dispatchClipboard(grid, "cut", cut);
+    await fireEvent.click(cellAt(1, 0));
+    await dispatchClipboard(grid, "paste", cut);
+
+    expect(cellAt(0, 0)).toHaveTextContent("");
+    expect(cellAt(0, 1)).toHaveTextContent("");
+    expect(cellAt(1, 0)).toHaveTextContent("5");
+    await fireEvent.click(cellAt(1, 1));
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=A2");
+    expect(cellAt(1, 1)).toHaveTextContent("5");
+
+    await fireEvent.keyDown(grid, { key: "z", ctrlKey: true });
+    await fireEvent.click(cellAt(0, 1));
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=A1");
+    expect(cellAt(1, 1)).toHaveTextContent("");
+  });
+
+  it("points a formula cut to another sheet at the source sheet for cells it left behind", async () => {
+    render(XlsxEditor, { ...DARK, data: dependentsBytes() });
+    await waitFor(() => expect(cellAt(0, 0)).toHaveTextContent("5"));
+    const grid = screen.getByRole("grid");
+    // Cut B1 (=A1) alone; A1 stays on Sheet1.
+    await fireEvent.click(cellAt(0, 1));
+    const cut = clipboardData();
+    await dispatchClipboard(grid, "cut", cut);
+    await fireEvent.click(screen.getByRole("tab", { name: "Sheet2" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Sheet2" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    await fireEvent.click(cellAt(0, 0));
+    await dispatchClipboard(screen.getByRole("grid"), "paste", cut);
+
+    expect(screen.getByTestId("formula-bar")).toHaveValue("=Sheet1!A1");
+    await fireEvent.click(screen.getByRole("tab", { name: "Sheet1" }));
+    await waitFor(() => expect(cellAt(0, 0)).toHaveTextContent("5"));
+    expect(cellAt(0, 1)).toHaveTextContent("");
+  });
+
   it("moves cut cells when they are pasted, and Escape cancels the cut", async () => {
     render(XlsxEditor, { ...DARK, data: inventoryBytes() });
     await gridLoaded();

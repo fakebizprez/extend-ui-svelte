@@ -3,10 +3,13 @@
 	FileSystemGalleryStage: the gallery's center preview for one file.
 	Viewer-backed files resolve their URL (file.url, the cache, then
 	getFileUrl) and render the toolbar-less viewer; other files show their
-	pageable thumbnail. Ported from apps/v4/components/extend/file-system.tsx
-	(FileSystemGalleryStage). FileSystem keeps the four most recently shown
-	stages mounted in its keep-alive pool and moves each into the gallery or
-	the viewer dialog, switching `variant` to "dialog" there.
+	pageable thumbnail. FileSystem's cache holds only the URLs of mounted
+	previews, so a stage that mounts afresh calls getFileUrl again (port
+	divergence; upstream caches for the component's lifetime). Ported from
+	apps/v4/components/extend/file-system.tsx (FileSystemGalleryStage).
+	FileSystem keeps the four most recently shown stages mounted in its
+	keep-alive pool and moves each into the gallery or the viewer dialog,
+	switching `variant` to "dialog" there.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';

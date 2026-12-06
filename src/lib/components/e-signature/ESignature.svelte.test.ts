@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { PDFDocument } from 'pdf-lib';
 import ESignature from './ESignature.svelte';
+import ESignatureDocumentHarness from './ESignatureDocumentHarness.svelte';
 import { ESignatureBlock } from './index.js';
 import type { SignatureField } from './fields.js';
 import { SIGNER_COLORS, type Signer } from './signers.js';
@@ -396,6 +397,96 @@ describe('ESignature fields', () => {
 
 		expect(await screen.findByRole('alert')).toHaveTextContent('Corrupt PDF');
 		expect(screen.getByRole('button', { name: 'Export signed PDF' })).toBeEnabled();
+	});
+});
+
+// Goes through a real parent: Testing Library's rerender swaps the whole props
+// object, which re-runs the fields fallback and hides the bug.
+describe('ESignature document change', () => {
+	const OTHER = 'https://example.com/files/other.pdf';
+
+	function switchDocument(): Promise<boolean> {
+		return fireEvent.click(screen.getByRole('button', { name: 'Switch document' }));
+	}
+
+	it('drops signatures captured on the previous file when the file changes', async () => {
+		const fetchMock = await stubPdfFetch();
+		stubDownloads();
+		const onSignatureChange = vi.fn();
+		const onStatusChange = vi.fn();
+		render(ESignatureDocumentHarness, { file: SRC, nextFile: OTHER, onSignatureChange, onStatusChange });
+		await signWith(await overlay('signature-1'));
+		expect(screen.getByTestId('e-signature')).toHaveAttribute('data-document-status', 'completed');
+
+		await switchDocument();
+		await viewerReady();
+
+		expect(screen.getByTestId('e-signature')).toHaveAttribute('data-document-status', 'pending');
+		expect(within(card('signature-1')).getByText('Unsigned')).toBeVisible();
+		const field = await overlay('signature-1');
+		expect(field).toHaveAttribute('data-status', 'pending');
+		expect(field.querySelector('img')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Export signed PDF' })).toBeDisabled();
+		const download = screen.getByRole('button', { name: 'Download signed PDF' });
+		expect(download).toBeDisabled();
+		expect(onSignatureChange).toHaveBeenLastCalledWith(false);
+		expect(onStatusChange).toHaveBeenLastCalledWith('pending');
+
+		await fireEvent.click(download);
+		expect(fetchMock).not.toHaveBeenCalledWith(OTHER);
+		expect(stampGate.calls).toHaveLength(0);
+	});
+
+	it('closes a pending signing dialog and clears an export error when the file changes', async () => {
+		stubDownloads();
+		stampGate.fail = new Error('Corrupt PDF');
+		render(ESignatureDocumentHarness, { file: SRC, nextFile: OTHER });
+		await signWith(await overlay('signature-1'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Export signed PDF' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Corrupt PDF');
+		await fireEvent.click(await overlay('signature-1'));
+		await screen.findByRole('dialog');
+
+		await switchDocument();
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		await viewerReady();
+		expect(within(card('signature-1')).getByText('Unsigned')).toBeVisible();
+	});
+
+	it('clears the values of parent fields that are not replaced with the file', async () => {
+		render(ESignatureDocumentHarness, { file: SRC, nextFile: OTHER, fields: TWO_FIELDS });
+		await signWith(await overlay('buyer'));
+		await signWith(await overlay('seller'));
+
+		await switchDocument();
+		await viewerReady();
+
+		expect(within(card('buyer')).getByText('Unsigned')).toBeVisible();
+		expect(within(card('seller')).getByText('Unsigned')).toBeVisible();
+		expect(within(card('seller')).getByText('200 x 50 on page 2')).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Download signed PDF' })).toBeDisabled();
+	});
+
+	it('keeps the fields the parent passes with the new file', async () => {
+		const onFieldsChange = vi.fn();
+		const signedAt = '2026-12-01T00:00:00.000Z';
+		const nextFields: SignatureField[] = [
+			{ id: 'lessee', label: 'Lessee signature', page: 1, bbox: { x: 72, y: 600, width: 200, height: 50 }, imageDataUrl: PNG, signedAt }
+		];
+		render(ESignatureDocumentHarness, { file: SRC, nextFile: OTHER, fields: TWO_FIELDS, nextFields, onFieldsChange });
+		await signWith(await overlay('buyer'));
+		onFieldsChange.mockClear();
+
+		await switchDocument();
+		await viewerReady();
+
+		expect(document.querySelector('[data-field-id="buyer"]')).toBeNull();
+		expect(within(card('lessee')).getByText('Signed')).toBeVisible();
+		expect((await overlay('lessee')).querySelector('img')).toHaveAttribute('src', PNG);
+		expect(screen.getByRole('button', { name: 'Download signed PDF' })).toBeEnabled();
+		expect(onFieldsChange).not.toHaveBeenCalled();
 	});
 });
 

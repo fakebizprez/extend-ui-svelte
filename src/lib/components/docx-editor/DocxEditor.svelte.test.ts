@@ -834,4 +834,85 @@ describe('DocxEditor: links, borders, columns, comments and pages', () => {
 			).toMatch(/^Q4 Quarterly Report/)
 		);
 	});
+
+	describe('page measuring', () => {
+		/**
+		 * jsdom has no layout: stacks the shown top-level blocks below a 96px top
+		 * margin, 4px apart, each `heightOf` tall, and records which blocks were read.
+		 */
+		function layoutBlocks(heightOf: (block: HTMLElement) => number): Set<string> {
+			const read = new Set<string>();
+			const boxes = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+				this: HTMLElement
+			) {
+				const parent = this.parentElement;
+				let top = 0;
+				let height = 0;
+				if (parent?.dataset.testid === 'docx-editor-content') {
+					read.add(this.dataset.blockId ?? '');
+					top = 96;
+					for (const child of parent.children as HTMLCollectionOf<HTMLElement>) {
+						if (child === this) break;
+						if (!child.hidden) top += heightOf(child) + 4;
+					}
+					height = heightOf(this);
+				}
+				return { x: 0, y: top, top, left: 0, width: 600, height, right: 600, bottom: top + height } as DOMRect;
+			});
+			onTestFinished(() => boxes.mockRestore());
+			return read;
+		}
+
+		const shownBlockIds = () =>
+			[...content().children].filter((child) => !(child as HTMLElement).hidden).map((child) => (child as HTMLElement).dataset.blockId);
+		const pageCount = () => Number(screen.getByTestId('docx-editor-pages').dataset.pageCount);
+
+		it('after an edit, measures only the edited block and its neighbours; a zoom change measures all', async () => {
+			const read = layoutBlocks(() => 20);
+			await renderRich();
+			await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+			// Opening the rail measures every shown block.
+			await vi.waitFor(() => expect(read.size).toBe(shownBlockIds().length));
+			expect(shownBlockIds().length).toBeGreaterThan(5);
+
+			read.clear();
+			const edited = paragraphWith('Closing remarks');
+			const id = edited.dataset.blockId!;
+			place(edited, 0);
+			type('Final ');
+			await vi.waitFor(() => expect(read.has(id)).toBe(true));
+			// Give a stray full measure the chance to show up.
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			const ids = shownBlockIds();
+			const at = ids.indexOf(id);
+			const neighbours = new Set([ids[at - 1], id, ids[at + 1]]);
+			expect([...read].every((blockId) => neighbours.has(blockId))).toBe(true);
+			expect(content().querySelector('[data-measuring]')).toBeNull();
+			expect(content().classList.contains('docx-measuring')).toBe(false);
+
+			read.clear();
+			await fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+			await vi.waitFor(() => expect(read.size).toBe(shownBlockIds().length));
+		});
+
+		it('gives the same pages after an edit as a full measure of the edited document', async () => {
+			const read = layoutBlocks((block) => (block.textContent?.startsWith('Grow') ? 3000 : 300));
+			await renderRich();
+			await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+			await vi.waitFor(() => expect(pageCount()).toBeGreaterThan(1));
+			const before = pageCount();
+
+			place(paragraphWith('Closing remarks'), 0);
+			type('Grow ');
+			await vi.waitFor(() => expect(pageCount()).toBeGreaterThan(before));
+			const incremental = pageCount();
+
+			// Closing and reopening the rail measures the whole document again.
+			await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+			read.clear();
+			await fireEvent.click(screen.getByRole('button', { name: 'Toggle pages' }));
+			await vi.waitFor(() => expect(read.size).toBe(shownBlockIds().length));
+			await vi.waitFor(() => expect(pageCount()).toBe(incremental));
+		});
+	});
 });

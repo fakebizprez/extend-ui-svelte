@@ -150,6 +150,7 @@
 	import { formatNumber, resolveCellStyle, type NumberFormatter } from './cell-style.js';
 	import { tableHeaderCells } from '../xlsx-viewer/table-sort.js';
 	import { columnIndexToLetter, createSheetEvaluator, shiftFormula } from './formulas.js';
+	import { moveFormulaReferences, type CellMove } from './move-references.js';
 	import WorkbookTableHeaderMenu from '../xlsx-viewer/WorkbookTableHeaderMenu.svelte';
 	import type { Snippet } from 'svelte';
 	import {
@@ -872,8 +873,10 @@
 	 * own payload keeps formulas; other text (from Excel, Sheets, or a text
 	 * editor) is read as tab-separated rows. As in Excel, a pasted copy moves
 	 * its formulas' relative references by the distance from where it was
-	 * copied, and a pasted cut keeps them and clears its cells outside the
-	 * destination. The pasted range is selected. One undo step.
+	 * copied. A pasted cut keeps them (except references to cells cut with
+	 * it, which move too, and, on another sheet, references left on the cut
+	 * sheet, which get its name), clears its cells outside the destination,
+	 * and points formulas that depended on the cut cells at their new place. The pasted range is selected. One undo step.
 	 */
 	function handlePaste(event: ClipboardEvent): void {
 		if (editing || status !== 'ready' || !event.clipboardData) return;
@@ -903,8 +906,19 @@
 		const target = selected ?? { row: 0, col: 0 };
 		const cut = cutSource;
 		const moving = cut !== null && payload !== null && cut.id === payload.id;
-		// A copy's references follow it, as Excel's; a cut keeps them.
+		// A copy's references follow it, as Excel's; a cut keeps them, except
+		// those to cells cut with it, and points the rest at the cut sheet.
 		const shift = !moving && payload?.origin ? payload.origin : null;
+		const move: CellMove | null =
+			moving && cut
+				? {
+						fromSheet: cut.sheet,
+						toSheet: sheet,
+						range: cut.range,
+						rowOffset: target.row - cut.range.start.row,
+						colOffset: target.col - cut.range.start.col
+					}
+				: null;
 		const writes: CellWrite[] = [];
 		const covered = new Set<string>();
 		for (const { rowOffset, colOffset, value, formula } of contents) {
@@ -912,12 +926,16 @@
 			const col = target.col + colOffset;
 			covered.add(styleKey(row, col));
 			const moved =
-				formula !== undefined && shift
-					? shiftFormula(formula, target.row - shift.row, target.col - shift.col)
-					: formula;
+				formula === undefined
+					? formula
+					: move
+						? moveFormulaReferences(formula, move.fromSheet, move, { moving: true })
+						: shift
+							? shiftFormula(formula, target.row - shift.row, target.col - shift.col)
+							: formula;
 			writes.push({ row, col, state: { ...readCell(sheet, row, col), value, formula: moved, edited: true } });
 		}
-		if (moving && cut) {
+		if (move && cut) {
 			for (const { row, col } of rangeCells(cut.range)) {
 				if (cut.sheet === sheet && covered.has(styleKey(row, col))) continue;
 				const before = readCell(cut.sheet, row, col);
@@ -925,10 +943,34 @@
 				const cleared = { ...before, value: null, formula: undefined, edited: true };
 				writes.push({ sheet: cut.sheet, row, col, state: cleared });
 			}
+			writes.push(...dependentWrites(move, covered));
 		}
 		const end = { row: target.row + rows - 1, col: target.col + cols - 1 };
 		applyWrites(sheet, writes, { selectionAfter: { anchor: target, focus: end, active: target } });
 		scrollToCell(target);
+	}
+
+	/**
+	 * As Excel on a pasted cut: every formula on every sheet that pointed at a
+	 * cut cell points at its new place (see moveFormulaReferences; a range is
+	 * moved only when it lies entirely inside the cut). The cut cells and the
+	 * paste destination are left out: they are cleared or overwritten, and
+	 * handlePaste rewrites the moved formulas themselves.
+	 */
+	function dependentWrites(move: CellMove, covered: ReadonlySet<string>): CellWrite[] {
+		const writes: CellWrite[] = [];
+		for (const formulaSheet of sheetNames) {
+			for (const [key, formula] of Object.entries(formulas[formulaSheet] ?? {})) {
+				if (formulaSheet === move.toSheet && covered.has(key)) continue;
+				const [row, col] = key.split(':').map(Number) as [number, number];
+				if (formulaSheet === move.fromSheet && rangeContains(move.range, row, col)) continue;
+				const rewritten = moveFormulaReferences(formula, formulaSheet, move);
+				if (rewritten === formula) continue;
+				const state = { ...readCell(formulaSheet, row, col), formula: rewritten, edited: true };
+				writes.push({ sheet: formulaSheet, row, col, state });
+			}
+		}
+		return writes;
 	}
 
 	type Pane = 'frozen' | 'rows';

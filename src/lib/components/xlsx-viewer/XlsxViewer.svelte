@@ -825,9 +825,16 @@
 		};
 	});
 
-	/** One sheet's grid, read once per workbook and shared by the grid and search. */
-	function gridFor(workbook: WorkBook, sheetName: string): Promise<XlsxSheetGrid> {
-		const cache = gridCache;
+	/**
+	 * One sheet's grid, read once per workbook and shared by the grid and search.
+	 * A caller that awaits between reads passes the cache it started with, so a
+	 * grid from the old workbook never lands in a new workbook's cache.
+	 */
+	function gridFor(
+		workbook: WorkBook,
+		sheetName: string,
+		cache: Map<string, Promise<XlsxSheetGrid>> = gridCache
+	): Promise<XlsxSheetGrid> {
 		let pending = cache.get(sheetName);
 		if (!pending) {
 			pending = import('../../engines/xlsx/index.js').then((engine) =>
@@ -1394,13 +1401,20 @@
 						: 'No results'
 	);
 
-	async function findResults(query: string): Promise<SearchResult[]> {
+	async function findResults(query: string, request: number): Promise<SearchResult[]> {
+		// Bind the search to the workbook it started on. A new source swaps the
+		// cache and bumps searchRequest; a stale search stops at its next await.
 		const cached = workbookCache;
+		const cache = gridCache;
+		const names = sheetNames;
 		if (!cached) return [];
 		const needle = query.toLowerCase();
 		const results: SearchResult[] = [];
-		for (const [sheetIndex, sheetName] of sheetNames.entries()) {
-			const { grid } = sheetView(sheetName, await gridFor(cached.workbook, sheetName));
+		for (const [sheetIndex, sheetName] of names.entries()) {
+			if (request !== searchRequest) return results;
+			const sheetGrid = await gridFor(cached.workbook, sheetName, cache);
+			if (request !== searchRequest) return results;
+			const { grid } = sheetView(sheetName, sheetGrid);
 			grid.values.forEach((values, row) => {
 				for (let col = 0; col < values.length; col += 1) {
 					const shown = displayText(grid, row, col).toLowerCase();
@@ -1428,7 +1442,7 @@
 			return;
 		}
 		isSearching = true;
-		findResults(query)
+		findResults(query, request)
 			.then((results) => {
 				if (request === searchRequest) searchResults = results;
 			})

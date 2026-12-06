@@ -724,6 +724,8 @@ export async function patchWorkbookBytes(
 		(sheet) => sheet.cells.length > 0 || sheet.merges !== undefined || sheet.columnWidths !== undefined
 	);
 	if (edits.length === 0 && !sheetsChanged) return new Uint8Array(original);
+	// A deleted sheet can be in the calc chain, and formulas that read it hold stale results.
+	const sheetRemoved = names !== undefined && parts.sheets.some((sheet) => !names.includes(sheet.name));
 	if (sheetsChanged && names) {
 		if (names.length === 0) throw new Error('Cannot export a workbook without sheets.');
 		await syncSheets(zip, parts, names);
@@ -784,7 +786,7 @@ export async function patchWorkbookBytes(
 	if (styles.changed && styles.doc && stylesPath && stylesXml) {
 		zip.file(stylesPath, serialize(styles.doc, stylesXml));
 	}
-	if (contentChanged) {
+	if (contentChanged || sheetRemoved) {
 		await dropCalcChain(zip, parts.workbookPath, parts.relOfType('/calcChain'));
 		const workbook = parseStrict(parts.workbookXml, parts.workbookPath);
 		requestRecalculation(workbook);

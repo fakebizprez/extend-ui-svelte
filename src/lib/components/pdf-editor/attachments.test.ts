@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRawStream, PDFString, decodePDFRawStream } from 'pdf-lib';
-import { applyAttachmentEdits, formatBytes, listAttachments } from './attachments.js';
+import { readAttachmentContent, readAttachments } from '../../engines/pdf/document-info.js';
+import { applyAttachmentEdits, formatBytes, listAttachments, type PdfEditorAttachmentFile } from './attachments.js';
 
 // outline.pdf embeds notes.txt ("Reviewed by legal.\n"); see tests/fixtures/generate-pdf-outline.mjs.
 const outlinePdf = () => new Uint8Array(readFileSync(join(process.cwd(), 'tests', 'fixtures', 'outline.pdf')));
@@ -25,6 +26,31 @@ async function embedded(bytes: Uint8Array): Promise<Record<string, string>> {
 	}
 	return files;
 }
+
+/** The attachments PDF.js reads from `bytes`, as the editor lists them, with their contents. */
+async function reopened(bytes: Uint8Array): Promise<{ id: string; name: string; text: string }[]> {
+	const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+	const task = pdfjs.getDocument({ data: new Uint8Array(bytes), verbosity: 0 });
+	try {
+		const pdf = await task.promise;
+		const items: { id: string; name: string; text: string }[] = [];
+		// One at a time: PDF.js's fake worker in Node does not answer overlapping content reads.
+		for (const { id, name } of await readAttachments(pdf)) {
+			items.push({ id, name, text: new TextDecoder().decode(await readAttachmentContent(pdf, id)) });
+		}
+		return items;
+	} finally {
+		await task.destroy();
+	}
+}
+
+const textFile = (id: string, name: string, value: string): PdfEditorAttachmentFile => ({
+	id,
+	name,
+	description: '',
+	mimeType: 'text/plain',
+	data: text(value)
+});
 
 describe('listAttachments', () => {
 	it("lists the file's attachments without removed ones, then the added ones", () => {
@@ -99,5 +125,50 @@ describe('applyAttachmentEdits', () => {
 			});
 		expect(remaining).toEqual([]);
 		expect(after.getPage(0).node.Annots()?.size() ?? 0).toBe(0);
+	});
+
+	it('keeps two added files with the same name apart', async () => {
+		const saved = await applyAttachmentEdits(outlinePdf(), {
+			added: [textFile('added-1', 'report.txt', 'one'), textFile('added-2', 'report.txt', 'two')],
+			removed: []
+		});
+		const items = await reopened(saved);
+		expect(items.map(({ name, text }) => [name, text]).sort()).toEqual([
+			['notes.txt', 'Reviewed by legal.\n'],
+			['report.txt', 'one'],
+			['report.txt', 'two']
+		]);
+		expect(new Set(items.map((item) => item.id)).size).toBe(3);
+	});
+
+	it("keeps an added file apart from the file's attachment with the same name", async () => {
+		const saved = await applyAttachmentEdits(outlinePdf(), { added: [textFile('added-1', 'notes.txt', 'mine')], removed: [] });
+		const items = await reopened(saved);
+		expect(items.map(({ name, text }) => [name, text]).sort()).toEqual([
+			['notes.txt', 'Reviewed by legal.\n'],
+			['notes.txt', 'mine']
+		]);
+		expect(items[0]!.id).not.toBe(items[1]!.id);
+	});
+
+	it('removes only the chosen one of two same-named files after a reload', async () => {
+		const first = await applyAttachmentEdits(outlinePdf(), {
+			added: [textFile('added-1', 'report.txt', 'one'), textFile('added-2', 'report.txt', 'two')],
+			removed: []
+		});
+		const two = (await reopened(first)).find((item) => item.text === 'two')!;
+		const saved = await applyAttachmentEdits(first, { added: [], removed: [two.id] });
+		expect((await reopened(saved)).map(({ name, text }) => [name, text]).sort()).toEqual([
+			['notes.txt', 'Reviewed by legal.\n'],
+			['report.txt', 'one']
+		]);
+	});
+
+	it('gives names without an extension their own keys too', async () => {
+		const saved = await applyAttachmentEdits(outlinePdf(), {
+			added: [textFile('added-1', 'README', 'a'), textFile('added-2', 'README', 'b')],
+			removed: []
+		});
+		expect(Object.keys(await embedded(saved)).sort()).toEqual(['README', 'README (2)', 'notes.txt']);
 	});
 });

@@ -298,7 +298,73 @@ describe("sheet evaluator", () => {
   });
 });
 
+describe("error literals", () => {
+  const at = (formula: string, values: CellValue[][] = [[1, 2]]) =>
+    sheet([...values, [null]], { [`${values.length}:0`]: formula }, [
+      `${values.length}:0`,
+    ])(values.length, 0);
+
+  it("evaluates a typed error such as #REF! to that error", () => {
+    expect(at("#REF!")).toEqual(new XlsxCellError("#REF!"));
+    for (const code of [
+      "#N/A",
+      "#DIV/0!",
+      "#VALUE!",
+      "#NAME?",
+      "#NUM!",
+      "#NULL!",
+    ]) {
+      expect(at(code)).toEqual(new XlsxCellError(code));
+    }
+    expect(at("#ref!")).toEqual(new XlsxCellError("#REF!"));
+  });
+
+  it("propagates a typed error through operators and functions", () => {
+    expect(at("#REF!+1")).toEqual(new XlsxCellError("#REF!"));
+    expect(at("-#N/A")).toEqual(new XlsxCellError("#N/A"));
+    expect(at("A1*(#DIV/0!)")).toEqual(new XlsxCellError("#DIV/0!"));
+    expect(at('#REF!&"x"')).toEqual(new XlsxCellError("#REF!"));
+    expect(at("SUM(A1, #REF!)")).toEqual(new XlsxCellError("#REF!"));
+    expect(at("SUM(#REF!)")).toEqual(new XlsxCellError("#REF!"));
+  });
+
+  it("skips typed errors in COUNT, as Excel does", () => {
+    expect(at("COUNT(A1, #N/A, 3)")).toBe(2);
+  });
+
+  it("still shows #NAME? for an unknown # token", () => {
+    expect(at("#FOO!")).toEqual(new XlsxCellError("#NAME?"));
+  });
+
+  it("recalculates around a typed error when another input is edited", () => {
+    const evaluate = sheet([[1, 99]], { "0:1": "#REF!+A1" }, ["0:0"]);
+    expect(evaluate(0, 1)).toEqual(new XlsxCellError("#REF!"));
+  });
+
+  it("shows #REF! for a formula pasted where its reference leaves the sheet", () => {
+    // Copy B1 (=A1) one column left, onto A1: A1 would read the column before A.
+    const pasted = shiftFormula("A1", 0, -1);
+    expect(pasted).toBe("#REF!");
+    expect(sheet([[null, 5]], { "0:0": pasted }, ["0:0"])(0, 0)).toEqual(
+      new XlsxCellError("#REF!"),
+    );
+    // Copy C2 (=A1+B2) up a row onto C1: A1 leaves the sheet, the formula still adds.
+    const partial = shiftFormula("A1+B2", -1, 0);
+    expect(partial).toBe("#REF!+B1");
+    expect(sheet([[1, 2, null]], { "0:2": partial }, ["0:2"])(0, 2)).toEqual(
+      new XlsxCellError("#REF!"),
+    );
+  });
+});
+
 describe("shiftFormula", () => {
+  it("leaves typed error literals alone", () => {
+    expect(shiftFormula("#REF!+A1", 1, 1)).toBe("#REF!+B2");
+    expect(shiftFormula("SUM(#DIV/0!, #N/A, A1)", 1, 0)).toBe(
+      "SUM(#DIV/0!, #N/A, A2)",
+    );
+  });
+
   it("moves relative references by the offset, as Excel does when filling", () => {
     expect(shiftFormula("A1*2", 1, 0)).toBe("A2*2");
     expect(shiftFormula("SUM(B2:B4)+C1", 2, 1)).toBe("SUM(C4:C6)+D3");

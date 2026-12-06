@@ -271,6 +271,14 @@
 			a hidden holder rather than detached, and all four do (upstream keeps three attached).
 		</li>
 		<li>
+			<code>getFileUrl</code> results are not cached for the component's lifetime, because
+			presigned URLs expire. A preview that is still mounted in the pool keeps its URL, so
+			returning to it does not reload. A fresh open calls <code>getFileUrl</code> again: the
+			file has no mounted preview, or <code>onFileOpen</code> handles the open. A preview
+			dropped from the pool also drops its URL. Upstream asks once per file and reuses the
+			result.
+		</li>
+		<li>
 			The columns view renders the trailing column at once; upstream defers it.
 		</li>
 		<li>
