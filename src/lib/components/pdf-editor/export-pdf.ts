@@ -1008,7 +1008,11 @@ function inlineImageHeader(content: string, begin: number): { entries: Map<strin
 	let key: string | undefined;
 	let values: string[] = [];
 	let depth = 0;
-	const push = (token: string) => {
+	const push = (raw: string) => {
+		// Names may escape characters as #xx: /F#69lter is /Filter.
+		const token = raw.startsWith('/')
+			? raw.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+			: raw;
 		if (depth === 0 && key === undefined) {
 			if (token.startsWith('/')) key = token.slice(1);
 			return;
@@ -1037,7 +1041,8 @@ function inlineImageHeader(content: string, begin: number): { entries: Map<strin
 			at += 1;
 			push(content.slice(from, at));
 		} else if (content.startsWith('<<', at) || char === '[') {
-			if (key !== undefined && depth === 0) values = [];
+			// An array or dictionary value starts with its bracket, so it never passes for a single number.
+			if (key !== undefined && depth === 0) values = [char === '[' ? '[' : '<<'];
 			depth += 1;
 			at += char === '[' ? 1 : 2;
 		} else if (content.startsWith('>>', at) || char === ']') {
@@ -1068,7 +1073,7 @@ function inlineImageHeader(content: string, begin: number): { entries: Map<strin
 /** Components per pixel of an inline image's colour space, when it is a device or indexed one. */
 function inlineComponents(entries: Map<string, string[]>): number | undefined {
 	if (entries.get('ImageMask')?.[0] === 'true') return 1;
-	const space = entries.get('ColorSpace')?.[0] ?? '';
+	const space = entries.get('ColorSpace')?.find((value) => value.startsWith('/')) ?? '';
 	return { '/G': 1, '/DeviceGray': 1, '/I': 1, '/Indexed': 1, '/RGB': 3, '/DeviceRGB': 3, '/CMYK': 4, '/DeviceCMYK': 4 }[
 		space
 	];
@@ -1088,7 +1093,7 @@ function inlineImageEnd(content: string, begin: number): number {
 		return value?.length === 1 && /^\d+$/.test(value[0]!) ? Number(value[0]) : NaN;
 	};
 	const length = number('Length');
-	const filter = entries.get('Filter')?.[0]?.slice(1);
+	const filter = entries.get('Filter')?.find((value) => value.startsWith('/'))?.slice(1);
 	let candidate = -1;
 	if (Number.isInteger(length)) candidate = endMarkerAt(content, start + length);
 	else if (filter === 'AHx' || filter === 'ASCIIHexDecode') {

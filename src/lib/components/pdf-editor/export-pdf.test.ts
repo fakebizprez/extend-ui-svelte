@@ -574,6 +574,9 @@ describe('drawnNames inline images', () => {
 		expect(drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 % /L 0\n ID  EI (\xff${after}`)).toEqual(['/Im2']);
 		expect(drawnNames(`BI /W 6 /H 1 /CS [/I /G 1 ( ID x)] /BPC 8 ID  EI (\xff${after}`)).toEqual(['/Im2']);
 		expect(drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 /DP << /L 0 >> ID  EI (\xff${after}`)).toEqual(['/Im2']);
+		// An escaped /Filter name is still a filter, and a length in an array is not a length.
+		expect(() => drawnNames(`BI /W 6 /H 1 /CS /G /BPC 8 /F#69lter /Fl ID  EI (\xff${after}`)).toThrow(/inline image/);
+		expect(() => drawnNames(`BI /F /Fl /L [5] ID  EI (${after}`)).toThrow(/inline image/);
 	});
 
 	it('reads stream bytes 0x80-0x9F as themselves, not as Windows-1252', () => {
