@@ -3,11 +3,22 @@
 	Port of upstream JsonDiffView: split diff of actual.json against
 	expected.json with change bars, wrapped lines, and collapsed unchanged
 	runs ("N unmodified lines") you can expand. A small line diff replaces
-	@pierre/diffs; `isDark` replaces upstream `theme`.
+	@pierre/diffs; `isDark` replaces upstream `theme`. Changed words inside a
+	removed/added line pair are wrapped in `data-diff-span` elements in
+	@pierre/diffs' emphasis colors (its default "word-alt" line diff; see
+	word-diff.ts).
 -->
 <script lang="ts">
 	import type { JsonObject } from './citations.js';
-	import { buildSplitDiff, formatJson, tokenizeJsonLine, type DiffRow, type DiffSide } from './review.js';
+	import {
+		buildSplitDiff,
+		formatJson,
+		tokenizeJsonLine,
+		type DiffLineRow,
+		type DiffRow,
+		type DiffSide
+	} from './review.js';
+	import { segmentLineTokens, wordDiffForRow, type WordSpan } from './word-diff.js';
 
 	let {
 		actual,
@@ -28,14 +39,20 @@
 	let expanded: Set<DiffRow> = $state.raw(new Set());
 </script>
 
-{#snippet side(line: DiffSide | undefined)}
+{#snippet side(line: DiffSide | undefined, spans: WordSpan[] | null)}
 	{#if line}
 		<div class="diff-cell" data-kind={line.kind}>
 			<span class="diff-ln">{line.lineNumber}</span>
 			<span class="diff-code"
-				>{#each tokenizeJsonLine(line.text) as token, index (index)}<span class={`tok-${token.kind}`}
-						>{token.text}</span
-					>{/each}</span
+				>{#each segmentLineTokens(tokenizeJsonLine(line.text), spans) as segment, segmentIndex (segmentIndex)}{#if segment.changed}<span
+							class="diff-span"
+							data-diff-span=""
+							>{#each segment.tokens as token, index (index)}<span class={`tok-${token.kind}`}
+									>{token.text}</span
+								>{/each}</span
+						>{:else}{#each segment.tokens as token, index (index)}<span class={`tok-${token.kind}`}
+								>{token.text}</span
+							>{/each}{/if}{/each}</span
 			>
 		</div>
 	{:else}
@@ -55,9 +72,10 @@
 			</button>
 		{:else}
 			{#each row.type === 'collapsed' ? row.rows : [row] as line, lineIndex (lineIndex)}
+				{@const words = wordDiffForRow(line as DiffLineRow)}
 				<div class="diff-row">
-					{@render side(line.left)}
-					{@render side(line.right)}
+					{@render side(line.left, words?.left ?? null)}
+					{@render side(line.right, words?.right ?? null)}
 				</div>
 			{/each}
 		{/if}
@@ -75,6 +93,9 @@
 		--diff-added-bg: rgb(230 255 236);
 		--diff-added-bar: #2da44e;
 		--diff-sep-bg: #f3f4f6;
+		/* @pierre/diffs emphasis: theme (pierre-light-soft) addition/deletion color at 15%. */
+		--diff-removed-emphasis: rgb(255 46 63 / 0.15);
+		--diff-added-emphasis: rgb(7 196 128 / 0.15);
 		--tok-key: #0550ae;
 		--tok-string: #0a3069;
 		--tok-number: #953800;
@@ -99,6 +120,9 @@
 		--diff-added-bg: rgb(46 160 67 / 0.15);
 		--diff-added-bar: #3fb950;
 		--diff-sep-bg: #1f1f1f;
+		/* pierre-dark-soft colors at 20%. */
+		--diff-removed-emphasis: rgb(255 103 98 / 0.2);
+		--diff-added-emphasis: rgb(96 209 153 / 0.2);
 		--tok-key: #79c0ff;
 		--tok-string: #a5d6ff;
 		--tok-number: #ffa657;
@@ -133,6 +157,21 @@
 	.diff-cell[data-kind='added'] {
 		border-left-color: var(--diff-added-bar);
 		background: var(--diff-added-bg);
+	}
+
+	/* Upstream @pierre/diffs [data-diff-span]. */
+	.diff-span {
+		-webkit-box-decoration-break: clone;
+		box-decoration-break: clone;
+		border-radius: 3px;
+	}
+
+	.diff-cell[data-kind='removed'] .diff-span {
+		background-color: var(--diff-removed-emphasis);
+	}
+
+	.diff-cell[data-kind='added'] .diff-span {
+		background-color: var(--diff-added-emphasis);
 	}
 
 	.diff-ln {

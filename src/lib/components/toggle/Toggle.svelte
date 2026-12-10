@@ -12,15 +12,16 @@
 	- Like Base UI, `type` and `form` are ignored: always type="button".
 	- A consumer `onclick` runs before the built-in toggle, like Base UI;
 	  `event.preventDefault()` stands in for `preventBaseUIHandler()`.
-	- Upstream's before-pseudo shadow, touch hit-area, and icon sizing
-	  utilities are not ported; variants and sizes are.
+	The class list is upstream's verbatim: variants, sizes, pressed, disabled,
+	focus ring, before-pseudo highlight, touch target, and icon sizing.
 -->
 <script lang="ts" module>
 	export type ToggleVariant = 'default' | 'outline';
 	export type ToggleSize = 'default' | 'lg' | 'sm';
 
+	// Copied verbatim from upstream `toggleVariants` (class-variance-authority).
 	const TOGGLE_BASE =
-		'relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border text-base font-medium whitespace-nowrap text-foreground transition-shadow outline-none select-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 data-pressed:bg-input/64 data-pressed:text-accent-foreground sm:text-sm';
+		"relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border text-base font-medium whitespace-nowrap text-foreground transition-shadow outline-none select-none before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 data-pressed:bg-input/64 data-pressed:text-accent-foreground sm:text-sm pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 [&_svg]:pointer-events-none [&_svg]:-mx-0.5 [&_svg]:shrink-0 [&_svg:not([class*='opacity-'])]:opacity-80 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4";
 
 	const TOGGLE_SIZES: Record<ToggleSize, string> = {
 		default: 'h-9 min-w-9 px-[calc(--spacing(2)-1px)] sm:h-8 sm:min-w-8',
@@ -30,7 +31,8 @@
 
 	const TOGGLE_VARIANTS: Record<ToggleVariant, string> = {
 		default: 'border-transparent',
-		outline: 'border-input bg-background shadow-xs/5 dark:bg-input/32'
+		outline:
+			'border-input bg-background shadow-xs/5 not-dark:bg-clip-padding not-disabled:not-active:not-data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] dark:bg-input/32 dark:not-disabled:before:shadow-[0_-1px_--theme(--color-white/2%)] dark:not-disabled:not-active:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/6%)] dark:hover:bg-input/64 dark:data-pressed:bg-input [:disabled,:active,[data-pressed]]:shadow-none'
 	};
 
 	/** Port of upstream `toggleVariants` (class-variance-authority). */

@@ -279,6 +279,91 @@ describe('HumanReviewPanel', () => {
 		expect(cell(expected, 1, 'amount')).toHaveAttribute('data-mirrored', 'true');
 	});
 
+	/** Selects description..merchant on both rows: two text, one number, one complex column. */
+	async function selectDescriptionToMerchant(gridElement: HTMLElement): Promise<void> {
+		await fireEvent.click(cell(gridElement, 0, 'description'));
+		await fireEvent.click(cell(gridElement, 1, 'merchant'), { shiftKey: true });
+	}
+
+	it('clears the selected cells with Delete, skipping object and array cells', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await selectDescriptionToMerchant(expected);
+		await fireEvent.keyDown(expected, { key: 'Delete' });
+
+		for (const row of [0, 1]) {
+			expect(cell(expected, row, 'description')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'amount')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'category')).toHaveTextContent(/^$/);
+			expect(cell(expected, row, 'merchant')).toHaveTextContent('3 fields');
+		}
+		expect(cell(expected, 0, 'date')).not.toHaveTextContent(/^$/);
+		expect(card('transactions')).toHaveAttribute('data-modified', 'true');
+	});
+
+	it('does not clear cells in the read-only actual grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await selectDescriptionToMerchant(actual);
+		await fireEvent.keyDown(actual, { key: 'Delete' });
+		expect(cell(actual, 0, 'category')).toHaveTextContent('Deposit');
+	});
+
+	it('copies the selection as tab-separated text, also from the read-only grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await fireEvent.click(cell(actual, 0, 'amount'));
+		await fireEvent.click(cell(actual, 1, 'category'), { shiftKey: true });
+		const setData = vi.fn();
+		await fireEvent.copy(actual, { clipboardData: { setData } });
+
+		const text = (row: number, column: string) => cell(actual, row, column).textContent?.trim();
+		expect(setData).toHaveBeenCalledWith(
+			'text/plain',
+			`${text(0, 'amount')}\t${text(0, 'category')}\n${text(1, 'amount')}\t${text(1, 'category')}`
+		);
+	});
+
+	it('cut copies the selection and clears it', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await fireEvent.click(cell(expected, 0, 'category'));
+		const setData = vi.fn();
+		await fireEvent.cut(expected, { clipboardData: { setData } });
+
+		expect(setData).toHaveBeenCalledWith('text/plain', 'Deposit');
+		expect(cell(expected, 0, 'category')).toHaveTextContent(/^$/);
+	});
+
+	it('pastes tab-separated text from the anchor cell, parsing numbers', async () => {
+		render(HumanReviewPanel);
+
+		const expected = grid('transactions', 'Expected');
+		await fireEvent.click(cell(expected, 0, 'description'));
+		const getData = vi.fn(() => 'Payroll\t1500\nRent\t12 units');
+		await fireEvent.paste(expected, { clipboardData: { getData } });
+
+		expect(getData).toHaveBeenCalledWith('text/plain');
+		expect(cell(expected, 0, 'description')).toHaveTextContent('Payroll');
+		expect(cell(expected, 0, 'amount')).toHaveTextContent('1500');
+		expect(cell(expected, 1, 'description')).toHaveTextContent('Rent');
+		// Not a whole number ('12 units'): the cell keeps its value, like glide's number cell.
+		expect(cell(expected, 1, 'amount')).toHaveTextContent('-68.42');
+	});
+
+	it('ignores paste in the read-only actual grid', async () => {
+		render(HumanReviewPanel);
+
+		const actual = grid('transactions', 'Actual');
+		await fireEvent.click(cell(actual, 0, 'category'));
+		await fireEvent.paste(actual, { clipboardData: { getData: () => 'Other' } });
+		expect(cell(actual, 0, 'category')).toHaveTextContent('Deposit');
+	});
+
 	it('drills into a nested object cell on both grids and edits it', async () => {
 		render(HumanReviewPanel);
 
@@ -405,5 +490,147 @@ describe('HumanReviewPanel', () => {
 		const root = screen.getByTestId('human-review-panel');
 		expect(root).toHaveClass('dark', 'one', 'two');
 		expect(root).toHaveAttribute('data-dark', 'true');
+	});
+});
+
+describe('HumanReviewPanel array grid multi-cell selection (glide rect selection)', () => {
+	const selected = (gridElement: HTMLElement) =>
+		[...gridElement.querySelectorAll<HTMLElement>('[role="gridcell"][aria-selected="true"]')].map(
+			(element) => `${element.dataset.row}:${element.dataset.column}`
+		);
+	const mirrored = (gridElement: HTMLElement) =>
+		[...gridElement.querySelectorAll<HTMLElement>('[role="gridcell"][data-mirrored="true"]')].map(
+			(element) => `${element.dataset.row}:${element.dataset.column}`
+		);
+
+	it('shift-click selects the rectangle from the anchor and mirrors it', async () => {
+		render(HumanReviewPanel);
+		const expected = grid('transactions', 'Expected');
+		const actual = grid('transactions', 'Actual');
+
+		await fireEvent.click(cell(expected, 0, 'date'));
+		await fireEvent.click(cell(expected, 1, 'amount'), { shiftKey: true });
+
+		const rectangle = ['0:date', '0:description', '0:amount', '1:date', '1:description', '1:amount'];
+		expect(selected(expected)).toEqual(rectangle);
+		expect(mirrored(actual)).toEqual(rectangle);
+		expect(cell(expected, 0, 'date')).toHaveAttribute('data-anchor', 'true');
+		expect(cell(expected, 1, 'amount')).not.toHaveAttribute('data-anchor');
+	});
+
+	it('dragging across cells selects the rectangle under the pointer', async () => {
+		render(HumanReviewPanel);
+		const actual = grid('transactions', 'Actual');
+
+		await fireEvent.pointerDown(cell(actual, 0, 'description'), { button: 0 });
+		await fireEvent.pointerEnter(cell(actual, 1, 'amount'));
+		await fireEvent.pointerEnter(cell(actual, 1, 'category'));
+		await fireEvent.pointerUp(window);
+		// Moving after the button is released no longer extends the selection.
+		await fireEvent.pointerEnter(cell(actual, 1, 'tags'));
+
+		expect(selected(actual)).toEqual([
+			'0:description',
+			'0:amount',
+			'0:category',
+			'1:description',
+			'1:amount',
+			'1:category'
+		]);
+	});
+
+	it('grows and shrinks the range with shift+arrows, selects all, and clears with Escape', async () => {
+		render(HumanReviewPanel);
+		const expected = grid('transactions', 'Expected');
+
+		await fireEvent.click(cell(expected, 0, 'amount'));
+		// Keys reach the grid from a focused cell too.
+		await fireEvent.keyDown(cell(expected, 0, 'amount'), { key: 'ArrowDown', shiftKey: true });
+		await fireEvent.keyDown(expected, { key: 'ArrowRight', shiftKey: true });
+		expect(selected(expected)).toEqual(['0:amount', '0:category', '1:amount', '1:category']);
+		await fireEvent.keyDown(expected, { key: 'ArrowRight', shiftKey: true });
+		await fireEvent.keyDown(expected, { key: 'ArrowLeft', shiftKey: true });
+		expect(selected(expected)).toHaveLength(4);
+
+		await fireEvent.keyDown(expected, { key: 'a', ctrlKey: true });
+		expect(selected(expected)).toHaveLength(12);
+		await fireEvent.keyDown(expected, { key: 'Escape' });
+		expect(selected(expected)).toEqual([]);
+	});
+
+	it('selects whole rows from the row numbers and columns from the headers', async () => {
+		render(HumanReviewPanel);
+		const actual = grid('transactions', 'Actual');
+		const marker = (row: number) => actual.querySelector<HTMLElement>(`[data-row-marker="${row}"]`)!;
+		const header = (column: string) =>
+			actual.querySelector<HTMLElement>(`[data-column-header="${column}"]`)!;
+
+		await fireEvent.click(marker(1));
+		expect(selected(actual)).toHaveLength(6);
+		expect(marker(1)).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.click(marker(0), { ctrlKey: true, metaKey: true });
+		expect(selected(actual)).toHaveLength(12);
+
+		await fireEvent.click(header('amount'));
+		expect(selected(actual)).toEqual(['0:amount', '1:amount']);
+		expect(header('amount')).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.click(header('category'), { ctrlKey: true, metaKey: true });
+		expect(selected(actual)).toEqual(['0:amount', '0:category', '1:amount', '1:category']);
+	});
+
+	it("reports every selected cell's citation location with its field key", async () => {
+		const onSelectedLocationsChange = vi.fn();
+		const resolveLocation = (path: string) => {
+			const match = /^transactions\[(\d)\]\.(\w+)$/.exec(path);
+			if (!match) return undefined;
+			const row = Number(match[1]);
+			const left = ['date', 'description', 'amount'].indexOf(match[2]) * 20;
+			return { page: 2, area: { left, top: 40 + row * 5, width: 15, height: 4 } };
+		};
+		render(HumanReviewPanel, { resolveLocation, onSelectedLocationsChange });
+		const expected = grid('transactions', 'Expected');
+
+		await fireEvent.click(cell(expected, 1, 'amount'));
+		expect(onSelectedLocationsChange).toHaveBeenLastCalledWith(
+			[{ page: 2, area: { left: 40, top: 45, width: 15, height: 4 } }],
+			'transactions'
+		);
+
+		await fireEvent.click(cell(expected, 0, 'description'), { shiftKey: true });
+		const [locations, fieldKey] = onSelectedLocationsChange.mock.lastCall!;
+		expect(fieldKey).toBe('transactions');
+		// Anchor first, then reading order: four cells, four boxes.
+		expect(
+			locations.map((location: { area: { left: number; top: number } }) => [
+				location.area.left,
+				location.area.top
+			])
+		).toEqual([
+			[40, 45],
+			[20, 40],
+			[40, 40],
+			[20, 45]
+		]);
+
+		await fireEvent.keyDown(expected, { key: 'Escape' });
+		expect(onSelectedLocationsChange).toHaveBeenLastCalledWith([], 'transactions');
+	});
+});
+
+describe('HumanReviewPanel JSON diff word highlights', () => {
+	it('highlights the changed words inside a changed line pair, like @pierre/diffs word-alt', () => {
+		render(HumanReviewPanel);
+		const diff = within(jsonPanel()).getByTestId('json-diff');
+
+		const line = (kind: 'removed' | 'added') =>
+			[...diff.querySelectorAll<HTMLElement>(`[data-kind="${kind}"]`)].find((element) =>
+				element.textContent?.includes('statement_period')
+			)!;
+		const spans = (element: HTMLElement) =>
+			[...element.querySelectorAll('[data-diff-span]')].map((span) => span.textContent);
+		expect(spans(line('removed'))).toEqual(['Jan']);
+		expect(spans(line('added'))).toEqual(['January']);
+		// Unchanged lines carry no word spans.
+		expect(diff.querySelector('[data-kind="context"] [data-diff-span]')).toBeNull();
 	});
 });

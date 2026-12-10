@@ -4,11 +4,17 @@ import { PDFDocument } from 'pdf-lib';
 import {
 	createEditState,
 	deleteEditPage,
+	deleteEditPages,
 	exportEditedPdf,
 	getPdfFileName,
+	insertEditPages,
+	isContiguous,
+	moveEditBlock,
 	moveEditPage,
 	resetEditState,
-	rotateEditPage
+	rotateEditPage,
+	rotateEditPages,
+	type PdfEditState
 } from './page-model.js';
 
 async function threePageSource(): Promise<Uint8Array> {
@@ -140,6 +146,20 @@ describe('exportEditedPdf', () => {
 		expect(await pageSizes(exported)).toEqual([{ width: 100, rotation: 180 }]);
 	});
 
+	it('keeps the AcroForm form fields of kept pages', async () => {
+		const doc = await PDFDocument.create();
+		const first = doc.addPage([100, 100]);
+		doc.addPage([200, 200]);
+		const name = doc.getForm().createTextField('name');
+		name.setText('Ada');
+		name.addToPage(first, { x: 10, y: 10, width: 50, height: 20 });
+		const source = await doc.save();
+
+		const exported = await exportEditedPdf(source, rotateEditPage(createEditState(2), 1, 'clockwise'));
+		const fields = (await PDFDocument.load(exported)).getForm().getFields();
+		expect(fields.map((field) => field.getName())).toEqual(['name']);
+	});
+
 	it('round-trips an unedited document with identical page sizes', async () => {
 		const source = await threePageSource();
 		const exported = await exportEditedPdf(source, createEditState(3));
@@ -148,6 +168,39 @@ describe('exportEditedPdf', () => {
 			{ width: 200, rotation: 0 },
 			{ width: 300, rotation: 0 }
 		]);
+	});
+});
+
+describe('multi-page edits', () => {
+	const order = (state: PdfEditState) => state.pages.map((page) => page.sourcePage);
+
+	it('rotates every selected page in one state', () => {
+		const next = rotateEditPages(createEditState(3), [0, 2], 'clockwise');
+		expect(next.pages.map((page) => page.rotation)).toEqual([90, 0, 90]);
+	});
+
+	it('deletes the selected pages but never every page', () => {
+		expect(order(deleteEditPages(createEditState(4), [1, 3]))).toEqual([1, 3]);
+		const two = createEditState(2);
+		expect(deleteEditPages(two, [0, 1])).toBe(two);
+	});
+
+	it('moves a contiguous block one step and refuses gaps or edges', () => {
+		expect(order(moveEditBlock(createEditState(4), [1, 2], -1))).toEqual([2, 3, 1, 4]);
+		expect(order(moveEditBlock(createEditState(4), [1, 2], 1))).toEqual([1, 4, 2, 3]);
+		const state = createEditState(4);
+		expect(moveEditBlock(state, [0, 2], 1)).toBe(state);
+		expect(moveEditBlock(state, [0, 1], -1)).toBe(state);
+	});
+
+	it('inserts pages at an index', () => {
+		expect(order(insertEditPages(createEditState(2), 1, [{ sourcePage: 5, rotation: 0 }]))).toEqual([1, 5, 2]);
+	});
+
+	it('tells a contiguous selection apart', () => {
+		expect(isContiguous([2, 3, 4])).toBe(true);
+		expect(isContiguous([2, 4])).toBe(false);
+		expect(isContiguous([])).toBe(false);
 	});
 });
 

@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI xlsx-editor. Upstream: extend-hq/ui (MIT).
 // Unit tests for the workbook export helper: run in the Vitest node project.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { read, utils } from 'xlsx';
 import { XlsxCellError } from '../../engines/xlsx/index.js';
 import { downloadXlsxBytes, sheetsToXlsxBytes } from './workbook-export.js';
@@ -35,6 +35,29 @@ describe('sheetsToXlsxBytes', () => {
 
 		const workbook = read(bytes, { type: 'array' });
 		expect(workbook.SheetNames).toEqual(['First', 'Second']);
+	});
+
+	it('writes column widths, in pixels at 100% zoom, as custom <col> widths', async () => {
+		const bytes = await sheetsToXlsxBytes([
+			{ name: 'Wide', grid: [['a', 'b', 'c']], columnWidths: { 0: 140, 2: 70 } }
+		]);
+		const { default: JSZip } = await import('jszip');
+		const xml = (await (await JSZip.loadAsync(bytes)).file('xl/worksheets/sheet1.xml')?.async('string')) ?? '';
+		expect(xml).toContain('<col min="1" max="1" customWidth="1" width="20"/>');
+		expect(xml).toContain('<col min="3" max="3" customWidth="1" width="10"/>');
+		expect(xml).not.toContain('min="2"');
+	});
+
+	it('writes merged ranges', async () => {
+		const bytes = await sheetsToXlsxBytes([
+			{
+				name: 'Merged',
+				grid: [['Title', null, null]],
+				merges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }]
+			}
+		]);
+		const sheet = read(bytes, { type: 'array' }).Sheets['Merged'];
+		expect(sheet?.['!merges']).toEqual([{ s: { r: 0, c: 0 }, e: { r: 0, c: 2 } }]);
 	});
 
 	it('writes formula cells with their result, and =text as text', async () => {
@@ -86,5 +109,27 @@ describe('sheetsToXlsxBytes', () => {
 describe('downloadXlsxBytes', () => {
 	it('reports false outside a browser DOM', () => {
 		expect(downloadXlsxBytes(new Uint8Array([1, 2, 3]), 'out.xlsx')).toBe(false);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it('revokes the object URL after the click has been handled, not during it', () => {
+		vi.useFakeTimers();
+		const anchor = { href: '', download: '', click: vi.fn(), remove: vi.fn() };
+		vi.stubGlobal('document', {
+			createElement: () => anchor,
+			body: { appendChild: vi.fn() }
+		});
+		vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:workbook');
+		const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+		expect(downloadXlsxBytes(new Uint8Array([1, 2, 3]), 'out.xlsx')).toBe(true);
+		expect(anchor.click).toHaveBeenCalledTimes(1);
+		expect(revoke).not.toHaveBeenCalled();
+		vi.runAllTimers();
+		expect(revoke).toHaveBeenCalledWith('blob:workbook');
 	});
 });

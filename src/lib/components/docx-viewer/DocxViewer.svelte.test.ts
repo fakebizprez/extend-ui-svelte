@@ -1,7 +1,7 @@
 // MIT License — Svelte 5 port of Extend UI docx-viewer. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import DocxViewer, { findMostVisiblePage, resolveZoomLevel } from './DocxViewer.svelte';
 import { DocxViewerPreview } from './index.js';
 
@@ -516,6 +516,55 @@ describe('DocxViewer', () => {
 		}
 	});
 
+	it('shows an error when the download fetch fails, then clears it on success', async () => {
+		vi.stubGlobal(
+			'URL',
+			Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:docx'), revokeObjectURL: vi.fn() })
+		);
+		const fetchMock = vi.fn(async () => ({ ok: false, status: 404, blob: async () => new Blob() }));
+		vi.stubGlobal('fetch', fetchMock);
+		const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		try {
+			render(DocxViewer, { ...DARK, src: 'https://cdn.example.com/files/contract' });
+			await screen.findByText(FIXTURE_TEXT);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			expect(await screen.findByTestId('docx-download-error')).toHaveTextContent(
+				'Failed to download DOCX (404)'
+			);
+			expect(click).not.toHaveBeenCalled();
+
+			fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() =>
+				expect(screen.getByTestId('docx-download-error')).toHaveTextContent('Failed to fetch')
+			);
+
+			fetchMock.mockResolvedValueOnce({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await vi.waitFor(() => expect(click).toHaveBeenCalledOnce());
+			expect(screen.queryByTestId('docx-download-error')).not.toBeInTheDocument();
+		} finally {
+			click.mockRestore();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('hides a failed download error once another document is loaded', async () => {
+		vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, blob: async () => new Blob() })));
+		try {
+			const { rerender } = render(DocxViewer, { ...DARK, src: 'https://cdn.example.com/files/contract' });
+			await screen.findByText(FIXTURE_TEXT);
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			await screen.findByTestId('docx-download-error');
+
+			await rerender({ ...DARK, src: 'https://cdn.example.com/files/other' });
+			expect(screen.queryByTestId('docx-download-error')).not.toBeInTheDocument();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('a new src replaces an uploaded document even when the upload renders last', async () => {
 		const { rerender } = render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
 		await screen.findByText(FIXTURE_TEXT);
@@ -587,6 +636,29 @@ describe('DocxViewer', () => {
 		expect(screen.queryByText('Loading document…')).not.toBeInTheDocument();
 	});
 
+	it('downloads an uploaded file under its own name, even a legacy .doc', async () => {
+		vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:doc'), revokeObjectURL: vi.fn() }));
+		const clicked: string[] = [];
+		const click = vi
+			.spyOn(HTMLAnchorElement.prototype, 'click')
+			.mockImplementation(function (this: HTMLAnchorElement) {
+				clicked.push(this.download);
+			});
+		try {
+			render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
+			await screen.findByText(FIXTURE_TEXT);
+			mockSinglePage('UPLOADED DOC');
+			const file = new File(['fake'], 'memo.doc');
+			await fireEvent.change(screen.getByTestId('docx-file-input'), { target: { files: [file] } });
+			await screen.findByText('UPLOADED DOC');
+			await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+			expect(clicked).toEqual(['memo.doc']);
+		} finally {
+			click.mockRestore();
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('accepts Word documents in the upload input', async () => {
 		render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
 
@@ -649,4 +721,208 @@ describe('findMostVisiblePage', () => {
 it('lets keyboard users focus the document scroll viewport', () => {
 	render(DocxViewer, { src: '/test.docx', ...DARK });
 	expect(screen.getByTestId('docx-viewport')).toHaveAttribute('tabindex', '0');
+});
+
+/** Fake annotated output: what the engine renders for tests/fixtures/annotated.docx. */
+function mockAnnotated(): void {
+	mockedRenderDocx.mockImplementation(async (_source, container) => {
+		container.innerHTML = `<div class="docx-wrapper">
+			<section class="docx">
+				<p data-docx-outline="heading-0">Master Services Agreement</p>
+				<p>Jump to <a href="#termination">Termination</a></p>
+				<p data-docx-outline="heading-1">Payment</p>
+				<p>Invoices follow the <span class="docx-comment-anchor" data-docx-comment="0 1">payment terms</span>.</p>
+				<p>Fees are due <del data-docx-change="change-0">promptly</del><ins data-docx-change="change-1">within 30 days</ins>.</p>
+			</section>
+			<section class="docx">
+				<p data-docx-outline="heading-2"><span id="termination"></span>Termination</p>
+				<p>End with <span class="docx-comment-anchor" data-docx-comment="2">written notice</span>.</p>
+			</section>
+		</div>`;
+		const comment = { initials: undefined, anchorText: 'payment terms', resolved: false };
+		return {
+			container,
+			showThumbnails: false,
+			annotations: {
+				comments: [
+					{ ...comment, id: '0', author: 'Avery Chen', date: '2026-01-15T10:00:00Z', text: 'Confirm net 30.', order: 0 },
+					{ ...comment, id: '1', author: 'Jordan Lee', text: 'Approved.', parentId: '0', order: 1 },
+					{ ...comment, id: '2', author: '', text: 'Typo fixed.', anchorText: 'written notice', resolved: true, order: 4 }
+				],
+				changes: [
+					{ id: 'change-0', kind: 'deletion', author: 'Jordan Lee', text: 'promptly', order: 2 },
+					{ id: 'change-1', kind: 'insertion', author: 'Jordan Lee', text: 'within 30 days', order: 3 }
+				],
+				outline: [
+					{ id: 'heading-0', level: 1, text: 'Master Services Agreement' },
+					{ id: 'heading-1', level: 2, text: 'Payment' },
+					{ id: 'heading-2', level: 1, text: 'Termination' }
+				]
+			}
+		};
+	});
+}
+
+/** Text inside the rendered document (card snippets repeat it). */
+function inDocument(text: string): HTMLElement {
+	return within(screen.getByTestId('docx-container')).getByText(text);
+}
+
+function cards(): HTMLElement[] {
+	return screen.queryAllByTestId('docx-annotation-card');
+}
+
+function cardSummary(): string[] {
+	return cards().map((card) => {
+		const author = card.querySelector('.docx-annotation-author')?.textContent;
+		const badge = card.querySelector('.docx-annotation-badge')?.textContent;
+		return `${badge}: ${author}`;
+	});
+}
+
+/** A 600px viewport whose scrollTo records the requested position. */
+function recordScrolls(): { viewport: HTMLElement; calls: ScrollToOptions[] } {
+	const viewport = screen.getByTestId('docx-viewport');
+	const calls: ScrollToOptions[] = [];
+	Object.defineProperty(viewport, 'clientHeight', { value: 600, configurable: true });
+	viewport.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+	viewport.scrollTo = ((options: ScrollToOptions) => {
+		calls.push(options);
+		viewport.scrollTop = options.top ?? 0;
+	}) as typeof viewport.scrollTo;
+	return { viewport, calls };
+}
+
+describe('DocxViewer comments, tracked changes and outline', () => {
+	beforeEach(() => mockAnnotated());
+
+	it('asks the engine for annotations and lists their cards in document order', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+
+		expect(await screen.findByTestId('docx-annotations')).toBeVisible();
+		expect(mockedRenderDocx.mock.calls[0][2]).toMatchObject({ annotations: true });
+		expect(cardSummary()).toEqual([
+			'Comment: Avery Chen',
+			'Reply: Jordan Lee',
+			'Removed: Jordan Lee',
+			'Inserted: Jordan Lee',
+			'Resolved: Unknown author'
+		]);
+		const [first] = cards();
+		expect(first.querySelector('.docx-annotation-anchor')).toHaveTextContent('payment terms');
+		expect(first.querySelector('.docx-annotation-snippet')).toHaveTextContent('Confirm net 30.');
+		expect(first.querySelector('.docx-annotation-date')?.textContent).toMatch(/2026/);
+		expect(screen.getByTestId('docx-viewer')).toHaveClass('show-comments', 'show-changes');
+	});
+
+	it('hides comments and tracked changes with the toolbar switches', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByTestId('docx-annotations');
+		const viewer = screen.getByTestId('docx-viewer');
+
+		await fireEvent.click(screen.getByRole('switch', { name: 'Show comments' }));
+		expect(screen.getByRole('switch', { name: 'Show comments' })).toHaveAttribute('aria-checked', 'false');
+		expect(cardSummary()).toEqual(['Removed: Jordan Lee', 'Inserted: Jordan Lee']);
+		expect(viewer).not.toHaveClass('show-comments');
+
+		await fireEvent.click(screen.getByRole('switch', { name: 'Show tracked changes' }));
+		expect(viewer).not.toHaveClass('show-changes');
+		expect(screen.queryByTestId('docx-annotations')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('switch', { name: 'Show tracked changes' }));
+		expect(cardSummary()).toEqual(['Removed: Jordan Lee', 'Inserted: Jordan Lee']);
+	});
+
+	it('scrolls to and marks the text of a selected card', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByTestId('docx-annotations');
+		const { calls } = recordScrolls();
+		const deleted = screen.getByTestId('docx-container').querySelector('del') as HTMLElement;
+		deleted.getBoundingClientRect = () => new DOMRect(100, 900, 60, 16);
+
+		await fireEvent.click(cards()[2]);
+
+		expect(cards()[2]).toHaveAttribute('aria-current', 'true');
+		expect(deleted).toHaveAttribute('data-active', 'true');
+		// 30% down a 600px viewport.
+		expect(calls.at(-1)?.top).toBe(900 - 180);
+
+		await fireEvent.click(cards()[0]);
+		expect(deleted).not.toHaveAttribute('data-active');
+		const anchor = inDocument('payment terms');
+		expect(anchor).toHaveAttribute('data-active', 'true');
+	});
+
+	it('selects a card when its text is clicked in the document', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByTestId('docx-annotations');
+
+		await fireEvent.click(inDocument('within 30 days'));
+		expect(cards()[3]).toHaveAttribute('aria-current', 'true');
+
+		await fireEvent.click(inDocument('written notice'));
+		expect(cards()[4]).toHaveAttribute('aria-current', 'true');
+		expect(cards()[3]).not.toHaveAttribute('aria-current');
+	});
+
+	it('scrolls inside the viewer for links to bookmarks in the document', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByTestId('docx-annotations');
+		const { calls } = recordScrolls();
+		const bookmark = screen.getByTestId('docx-container').querySelector('#termination') as HTMLElement;
+		bookmark.getBoundingClientRect = () => new DOMRect(100, 1500, 0, 16);
+
+		const link = screen.getByRole('link', { name: 'Termination' });
+		const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+		link.dispatchEvent(click);
+
+		expect(click.defaultPrevented).toBe(true);
+		expect(calls.at(-1)?.top).toBe(1500 - 16);
+	});
+
+	it('lists headings in the outline and jumps to them', async () => {
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByTestId('docx-annotations');
+		const { calls } = recordScrolls();
+		const container = screen.getByTestId('docx-container');
+		const heading = container.querySelector('[data-docx-outline="heading-2"]') as HTMLElement;
+		heading.getBoundingClientRect = () => new DOMRect(100, 1200, 400, 24);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle outline' }));
+		const outline = await screen.findByTestId('docx-outline');
+		const items = Array.from(outline.querySelectorAll('button'));
+		expect(items.map((item) => [item.textContent?.trim(), item.dataset.level])).toEqual([
+			['Master Services Agreement', '1'],
+			['Payment', '2'],
+			['Termination', '1']
+		]);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Termination' }));
+		expect(calls.at(-1)?.top).toBe(1200 - 16);
+		expect(screen.getByRole('button', { name: 'Termination' })).toHaveAttribute(
+			'aria-current',
+			'location'
+		);
+	});
+
+	it('leaves tracked deletions out of page excerpts', async () => {
+		mockSinglePage('Fees are due <del>promptly</del><ins>within 30 days</ins>.');
+		render(DocxViewer, { ...DARK, src: 'https://example.com/annotated.docx' });
+		await screen.findByText('promptly');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle thumbnails' }));
+		const page = await screen.findByRole('option', { name: 'Page 1' });
+		expect(page).toHaveTextContent('Fees are due within 30 days.');
+		expect(page).not.toHaveTextContent('promptly');
+	});
+
+	it('shows no rail for a document without annotations', async () => {
+		mockThreePages();
+		render(DocxViewer, { ...DARK, src: 'https://example.com/doc.docx' });
+
+		await screen.findByText(FIXTURE_TEXT);
+		expect(screen.queryByTestId('docx-annotations')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle outline' }));
+		expect(await screen.findByText('No headings in this document.')).toBeVisible();
+	});
 });

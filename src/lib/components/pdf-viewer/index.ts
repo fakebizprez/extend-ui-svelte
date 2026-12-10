@@ -7,8 +7,10 @@ export {
 } from './PdfViewer.svelte';
 export { default } from './PdfViewer.svelte';
 export type {
+	PDFViewerHandle,
 	PdfViewerPageOverlayProps,
-	PdfViewerPageOverlayProps as PDFViewerPageOverlayProps
+	PdfViewerPageOverlayProps as PDFViewerPageOverlayProps,
+	PDFViewerScrollAreaViewportResolver
 } from './types.js';
 export {
 	clampZoom,

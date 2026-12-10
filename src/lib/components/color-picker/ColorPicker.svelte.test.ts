@@ -1,7 +1,7 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, tick } from 'svelte';
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import ColorPicker from './ColorPicker.svelte';
 import { ColorPickerPanel } from './index.js';
 
@@ -262,6 +262,9 @@ describe('ColorPicker', () => {
 		expect(screen.getByRole('slider', { name: 'Opacity' })).toBeEnabled();
 		expect(screen.getByLabelText('Color value')).toBeEnabled();
 		expect(screen.getByLabelText('Color format')).toBeEnabled();
+		for (const copy of screen.getAllByRole('button', { name: 'Copy color' })) {
+			expect(copy).toBeEnabled();
+		}
 	});
 
 	it('labels the panel opacity field "Opacity", like upstream', () => {
@@ -400,5 +403,460 @@ describe('ColorPicker copy', () => {
 		const { setData, notPrevented } = await copyFrom(screen.getByLabelText('Red') as HTMLInputElement);
 		expect(notPrevented).toBe(true);
 		expect(setData).not.toHaveBeenCalled();
+	});
+});
+
+function rect(x: number, y: number, width: number, height: number): DOMRect {
+	return { x, y, width, height, top: y, left: x, right: x + width, bottom: y + height, toJSON: () => ({}) };
+}
+
+// Upstream renders the panel in a Base UI Popover portaled to document.body,
+// anchored with side "bottom", sideOffset 8, and align "end" (swatch) or
+// "start" (the whole input field). jsdom has no layout, so anchors get a
+// stubbed rect, the popup measures 0×0, and the viewport is 1024×768.
+describe('ColorPicker floating popover', () => {
+	it('portals the panel to the body and anchors it under the swatch, aligned to its end', async () => {
+		const { container } = render(ColorPicker, { value: '#FF0000', variant: 'swatch' });
+		const trigger = screen.getByRole('button', { name: 'Choose color' });
+		vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(rect(100, 50, 32, 32));
+
+		await fireEvent.click(trigger);
+		await tick();
+		const dialog = screen.getByRole('dialog', { name: 'Choose color panel' });
+		expect(container.contains(dialog)).toBe(false);
+		expect(dialog).toHaveAttribute('data-slot', 'popover-popup');
+		expect(dialog.querySelector('[data-slot="popover-viewport"]')).not.toBeNull();
+
+		const positioner = dialog.parentElement!;
+		expect(positioner).toHaveAttribute('data-slot', 'popover-positioner');
+		expect(positioner.parentElement).toBe(document.body);
+		expect(positioner).toHaveAttribute('data-side', 'bottom');
+		expect(positioner).toHaveAttribute('data-align', 'end');
+		// The popup's end edge meets the trigger's, 8px below it.
+		expect(positioner.style.transform).toBe('translate(132px, 90px)');
+
+		await fireEvent.click(trigger);
+		expect(positioner.isConnected).toBe(false);
+	});
+
+	it('anchors the input variant panel to the whole field, aligned to its start', async () => {
+		render(ColorPicker, { value: '#FF0000' });
+		const field = screen.getByLabelText('Choose color value').closest('[data-slot="color-picker"]')!;
+		vi.spyOn(field, 'getBoundingClientRect').mockReturnValue(rect(40, 200, 300, 40));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Choose color' }));
+		await tick();
+		const positioner = screen.getByRole('dialog').parentElement!;
+		expect(positioner).toHaveAttribute('data-align', 'start');
+		expect(positioner.style.transform).toBe('translate(40px, 248px)');
+	});
+
+	it('flips above the trigger when there is no room below', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'swatch' });
+		const trigger = screen.getByRole('button', { name: 'Choose color' });
+		vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(rect(100, 740, 32, 32));
+
+		await fireEvent.click(trigger);
+		await tick();
+		const positioner = screen.getByRole('dialog').parentElement!;
+		expect(positioner).toHaveAttribute('data-side', 'top');
+		expect(positioner.style.transform).toBe('translate(132px, 732px)');
+	});
+
+	it('carries the parent dark mode into the portaled panel', async () => {
+		render(ColorPicker, { value: '#FF0000', isDark: true });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Choose color' }));
+		await tick();
+		expect(screen.getByRole('dialog').parentElement).toHaveClass('dark');
+	});
+
+	it('keeps the panel next to its trigger in the Tab order, like Base UI', async () => {
+		render(ColorPicker, { value: '#FF0000' });
+		const trigger = screen.getByRole('button', { name: 'Choose color' });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		await tick();
+		const plane = screen.getByRole('button', { name: 'Chroma and lightness' });
+		expect(plane).toHaveFocus();
+
+		// Shift+Tab from the first control returns to the trigger; the panel stays open.
+		expect(await fireEvent.keyDown(plane, { key: 'Tab', shiftKey: true })).toBe(false);
+		expect(trigger).toHaveFocus();
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+		// Tab from the trigger enters the panel again.
+		expect(await fireEvent.keyDown(trigger, { key: 'Tab' })).toBe(false);
+		expect(plane).toHaveFocus();
+
+		// Tab from the last control leaves for the control after the trigger and closes.
+		const format = screen.getByLabelText('Color format');
+		format.focus();
+		await fireEvent.keyDown(format, { key: 'Tab' });
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Choose color value')).toHaveFocus();
+	});
+
+	it('leaves Tab alone inside the panel and on a closed trigger', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'swatch' });
+		const trigger = screen.getByRole('button', { name: 'Choose color' });
+		expect(await fireEvent.keyDown(trigger, { key: 'Tab' })).toBe(true);
+
+		await fireEvent.click(trigger);
+		await tick();
+		const red = screen.getByLabelText('Red');
+		expect(await fireEvent.keyDown(red, { key: 'Tab' })).toBe(true);
+		expect(await fireEvent.keyDown(red, { key: 'Tab', shiftKey: true })).toBe(true);
+	});
+
+	it('closes when focus moves from the trigger to the rest of the page', async () => {
+		const outside = document.createElement('button');
+		document.body.append(outside);
+		render(ColorPicker, { value: '#FF0000', variant: 'swatch' });
+		const trigger = screen.getByRole('button', { name: 'Choose color' });
+
+		await fireEvent.click(trigger);
+		await tick();
+		const plane = screen.getByRole('button', { name: 'Chroma and lightness' });
+		await fireEvent.focusOut(trigger, { relatedTarget: plane });
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		await fireEvent.focusOut(trigger, { relatedTarget: outside });
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		outside.remove();
+	});
+});
+
+// Upstream's CopyColorButton: an outline icon-sm Button labelled "Copy color"
+// beside each channel row. It writes formatCssColor(<row format>) to the
+// clipboard and shows a check icon and a "Copied" tooltip for 1200ms.
+describe('ColorPicker copy buttons', () => {
+	let writeText: ReturnType<typeof vi.fn>;
+
+	beforeEach(() => {
+		writeText = vi.fn().mockResolvedValue(undefined);
+		Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		Reflect.deleteProperty(navigator, 'clipboard');
+	});
+
+	it('puts a "Copy color" button beside each channel row', () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+
+		const buttons = screen.getAllByRole('button', { name: 'Copy color' });
+		expect(buttons).toHaveLength(3);
+		['OKLCH lightness', 'HSL hue', 'Red'].forEach((channel, index) => {
+			expect(buttons[index]!.parentElement).toContainElement(screen.getByLabelText(channel));
+		});
+		for (const button of buttons) {
+			expect(button).toHaveAttribute('type', 'button');
+			expect(button.querySelector('svg.lucide-copy')).not.toBeNull();
+		}
+	});
+
+	it('copies each row in its own CSS format', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const [oklch, hsl, rgb] = screen.getAllByRole('button', { name: 'Copy color' });
+
+		await fireEvent.click(rgb!);
+		expect(writeText).toHaveBeenLastCalledWith('rgb(255, 0, 0)');
+		await fireEvent.click(hsl!);
+		expect(writeText).toHaveBeenLastCalledWith('hsl(0, 100%, 50%)');
+		await fireEvent.click(oklch!);
+		expect(writeText.mock.lastCall?.[0]).toMatch(/^oklch\(62\.8\d*% 0\.25\d* 29\.2\d*\)$/);
+	});
+
+	it('includes the alpha channel when showAlpha is on', async () => {
+		render(ColorPicker, { value: '#FF000080', variant: 'panel', showAlpha: true });
+		const [, hsl, rgb] = screen.getAllByRole('button', { name: 'Copy color' });
+
+		await fireEvent.click(rgb!);
+		expect(writeText).toHaveBeenLastCalledWith('rgba(255, 0, 0, 0.502)');
+		await fireEvent.click(hsl!);
+		expect(writeText).toHaveBeenLastCalledWith('hsla(0, 100%, 50%, 0.502)');
+	});
+
+	it('shows a check icon and "Copied" for 1.2 seconds, then resets', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const rgb = screen.getAllByRole('button', { name: 'Copy color' })[2]!;
+		const status = within(rgb.parentElement!).getByRole('status');
+		expect(status).toHaveTextContent('');
+
+		await fireEvent.click(rgb);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rgb.querySelector('svg.lucide-check')).not.toBeNull();
+		expect(status).toHaveTextContent('Copied');
+		await fireEvent.pointerEnter(rgb);
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copied');
+
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(rgb.querySelector('svg.lucide-copy')).not.toBeNull();
+		expect(status).toHaveTextContent('');
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy');
+	});
+
+	// Port deviation: upstream swallows the rejection, which looks like nothing happened.
+	it('shows "Copy failed" instead of success when the clipboard refuses', async () => {
+		vi.useFakeTimers();
+		writeText.mockRejectedValue(new Error('denied'));
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const rgb = screen.getAllByRole('button', { name: 'Copy color' })[2]!;
+		const status = within(rgb.parentElement!).getByRole('status');
+
+		await fireEvent.click(rgb);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(status).toHaveTextContent('Copy failed');
+		expect(rgb.querySelector('svg.lucide-check')).toBeNull();
+		expect(rgb.querySelector('svg.lucide-x')).not.toBeNull();
+		await fireEvent.pointerEnter(rgb);
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy failed');
+
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(status).toHaveTextContent('');
+		expect(rgb.querySelector('svg.lucide-copy')).not.toBeNull();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy');
+	});
+});
+
+// Upstream wraps the copy and eyedropper buttons in Base UI Tooltips: side
+// "top", sideOffset 4, opening on hover after 600ms or at once on keyboard
+// focus, and closing on leave, blur, click, or Escape.
+describe('ColorPicker tooltips', () => {
+	// jsdom tracks input modality for :focus-visible, like browsers: a key press
+	// makes the next focus a keyboard focus.
+	async function keyboardFocus(element: HTMLElement) {
+		await fireEvent.keyDown(document.body, { key: 'Tab' });
+		element.focus();
+		await tick();
+	}
+
+	afterEach(() => {
+		vi.useRealTimers();
+		Reflect.deleteProperty(window, 'EyeDropper');
+	});
+
+	it('opens after the Base UI hover delay above the button and closes on leave and click', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const copy = screen.getAllByRole('button', { name: 'Copy color' })[0]!;
+		vi.spyOn(copy, 'getBoundingClientRect').mockReturnValue(rect(500, 300, 32, 32));
+
+		await fireEvent.pointerEnter(copy, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(599);
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(1);
+		const tooltip = screen.getByRole('tooltip');
+		expect(tooltip).toHaveTextContent('Copy');
+		expect(tooltip).toHaveAttribute('data-slot', 'tooltip-popup');
+		const positioner = tooltip.parentElement!;
+		expect(positioner.parentElement).toBe(document.body);
+		expect(positioner).toHaveAttribute('data-side', 'top');
+
+		await fireEvent.pointerLeave(copy, { pointerType: 'mouse' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+		await fireEvent.pointerEnter(copy, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		await fireEvent.click(copy);
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+	});
+
+	it('ignores touch hovers and cancels a pending open on leave', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const copy = screen.getAllByRole('button', { name: 'Copy color' })[0]!;
+
+		await fireEvent.pointerEnter(copy, { pointerType: 'touch' });
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+		await fireEvent.pointerEnter(copy, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(300);
+		await fireEvent.pointerLeave(copy, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+	});
+
+	it('opens at once on keyboard focus and closes on Escape and blur', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const copy = screen.getAllByRole('button', { name: 'Copy color' })[1]!;
+
+		await keyboardFocus(copy);
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Copy');
+		await fireEvent.keyDown(copy, { key: 'Escape' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+		copy.blur();
+		await keyboardFocus(copy);
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+		copy.blur();
+		await tick();
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+	});
+
+	it('stays closed when focus follows a pointer press', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const copy = screen.getAllByRole('button', { name: 'Copy color' })[1]!;
+
+		await fireEvent.pointerDown(copy);
+		await fireEvent.mouseDown(copy);
+		copy.focus();
+		await tick();
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+	});
+
+	it('labels the eyedropper with a tooltip instead of a title attribute', async () => {
+		Object.defineProperty(window, 'EyeDropper', { configurable: true, value: class {} });
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const eyedropper = screen.getByRole('button', { name: 'Pick color from screen' });
+		expect(eyedropper).not.toHaveAttribute('title');
+
+		await keyboardFocus(eyedropper);
+		const tooltip = screen.getByRole('tooltip');
+		expect(tooltip).toHaveTextContent('Pick color from screen');
+		expect(tooltip).toHaveClass('whitespace-nowrap');
+	});
+
+	it('carries the parent dark mode into the portaled tooltip', async () => {
+		render(ColorPicker, { value: '#FF0000', variant: 'panel', isDark: true });
+
+		await keyboardFocus(screen.getAllByRole('button', { name: 'Copy color' })[0]!);
+		expect(screen.getByRole('tooltip').parentElement).toHaveClass('dark');
+	});
+});
+
+// Upstream's DraftInput keeps the whole value selected: the mouseup after a
+// focus click doesn't clear the selection, and Enter or an arrow step reselects.
+describe('ColorPicker focus-reselect', () => {
+	const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+	it('keeps the focus selection through the mouseup that follows', async () => {
+		render(ColorPicker, { value: '#FF0000' });
+		const input = screen.getByLabelText('Choose color value') as HTMLInputElement;
+
+		await fireEvent.focus(input);
+		expect(await fireEvent.mouseUp(input)).toBe(false);
+		expect(await fireEvent.mouseUp(input)).toBe(true);
+	});
+
+	it('reselects the value after Enter and after an arrow step', async () => {
+		render(ColorPicker, { value: '#FF000080', showAlpha: true });
+		const value = screen.getByLabelText('Choose color value') as HTMLInputElement;
+		value.focus();
+		await fireEvent.input(value, { target: { value: '#00FF00' } });
+		value.setSelectionRange(2, 2);
+		await fireEvent.keyDown(value, { key: 'Enter' });
+		await nextFrame();
+		expect([value.selectionStart, value.selectionEnd]).toEqual([0, value.value.length]);
+
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' }) as HTMLInputElement;
+		opacity.focus();
+		opacity.setSelectionRange(1, 1);
+		await fireEvent.keyDown(opacity, { key: 'ArrowUp' });
+		await nextFrame();
+		expect([opacity.selectionStart, opacity.selectionEnd]).toEqual([0, opacity.value.length]);
+	});
+});
+
+// Upstream's AlphaScrubField: dragging sideways on the opacity value changes
+// it by half a percent per pixel once the pointer moves 3px; a press without a
+// drag focuses the field. The panel's opacity field is not scrubbable.
+describe('ColorPicker opacity scrubbing', () => {
+	it('scrubs the opacity by dragging on the value', async () => {
+		const onChange = vi.fn();
+		render(ColorPicker, { value: '#FF000080', showAlpha: true, onChange });
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' });
+		const field = opacity.parentElement!;
+		expect(field).toHaveClass('cursor-ew-resize');
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 102, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.pointerMove(field, { clientX: 120, pointerId: 1, buttons: 1 });
+		expect(onChange).toHaveBeenLastCalledWith('#FF00009A');
+		await fireEvent.pointerMove(field, { clientX: 0, pointerId: 1, buttons: 1 });
+		expect(onChange).toHaveBeenLastCalledWith('#FF000000');
+		await fireEvent.pointerUp(field, { clientX: 0, pointerId: 1 });
+		expect(opacity).not.toHaveFocus();
+
+		onChange.mockClear();
+		await fireEvent.pointerMove(field, { clientX: 300, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('focuses the field on a press without a drag, and ignores presses while editing or disabled', async () => {
+		const onChange = vi.fn();
+		const { rerender } = render(ColorPicker, { value: '#FF000080', showAlpha: true, onChange });
+		const opacity = screen.getByLabelText('Opacity', { selector: 'input' });
+		const field = opacity.parentElement!;
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerUp(field, { clientX: 100, pointerId: 1 });
+		expect(opacity).toHaveFocus();
+
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 140, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+
+		opacity.blur();
+		await rerender({ value: '#FF000080', showAlpha: true, onChange, disabled: true });
+		await fireEvent.pointerDown(field, { clientX: 100, pointerId: 1, buttons: 1 });
+		await fireEvent.pointerMove(field, { clientX: 140, pointerId: 1, buttons: 1 });
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('leaves the panel opacity field unscrubbable, like upstream', () => {
+		render(ColorPicker, { value: '#FF000080', variant: 'panel', showAlpha: true });
+		expect(screen.getByLabelText('Opacity', { selector: 'input' }).parentElement).not.toHaveClass(
+			'cursor-ew-resize'
+		);
+	});
+});
+
+// Base UI's Tooltip.Provider groups tooltips: once one has opened, a neighbor
+// hovered within 400ms of it closing opens at once instead of after the delay.
+describe('ColorPicker tooltip grouping', () => {
+	afterEach(() => vi.useRealTimers());
+
+	it('opens a neighbor at once after one tooltip closes, until the group timeout passes', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		const [first, second, third] = screen.getAllByRole('button', { name: 'Copy color' });
+
+		await fireEvent.pointerEnter(first!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+		await fireEvent.pointerLeave(first!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(100);
+
+		await fireEvent.pointerEnter(second!, { pointerType: 'mouse' });
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+		await fireEvent.pointerLeave(second!, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(400);
+
+		await fireEvent.pointerEnter(third!, { pointerType: 'mouse' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.getByRole('tooltip')).toBeInTheDocument();
+	});
+
+	it('does not group tooltips across separate pickers', async () => {
+		vi.useFakeTimers();
+		render(ColorPicker, { value: '#FF0000', variant: 'panel' });
+		render(ColorPicker, { value: '#00FF00', variant: 'panel' });
+		const buttons = screen.getAllByRole('button', { name: 'Copy color' });
+		const first = buttons[0]!;
+		const other = buttons[buttons.length - 1]!;
+
+		await fireEvent.pointerEnter(first, { pointerType: 'mouse' });
+		await vi.advanceTimersByTimeAsync(600);
+		await fireEvent.pointerLeave(first, { pointerType: 'mouse' });
+		await fireEvent.pointerEnter(other, { pointerType: 'mouse' });
+		expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 	});
 });

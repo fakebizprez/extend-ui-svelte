@@ -74,17 +74,32 @@ export { ESignature, ESignatureBlock, type ESignatureProps } from './components/
 export { FileSystem } from './components/file-system/index.js';
 export { FileThumbnail } from './components/file-thumbnail/index.js';
 export { FileUpload } from './components/file-upload/index.js';
-export { LayoutBlocks, OcrBlocksPanel } from './components/layout-blocks/index.js';
+export {
+	ATTENTION_OCR_OUTPUT,
+	LayoutBlocks,
+	LayoutBlocksBlock,
+	OcrBlockOverlay,
+	OcrBlocks,
+	OcrBlocksBlock,
+	OcrBlocksPanel,
+	PDF_URL,
+	PdfBlockResizableShell
+} from './components/layout-blocks/index.js';
 export {
 	PDFEditor,
 	PdfEditor,
+	deserializeAnnotationItems,
+	serializeAnnotationItems,
+	type PDFEditorHandle,
 	type PDFEditorProps,
 	type PdfEditorProps
 } from './components/pdf-editor/index.js';
 export {
 	PDFViewer,
 	PdfViewer,
+	type PDFViewerHandle,
 	type PDFViewerProps,
+	type PDFViewerScrollAreaViewportResolver,
 	type PdfViewerProps
 } from './components/pdf-viewer/index.js';
 export { PptxViewer, PptxViewerPreview } from './components/pptx-viewer/index.js';
@@ -93,9 +108,15 @@ export {
 	SchemaBuilderPanel,
 	SchemaJsonView
 } from './components/schema-builder/index.js';
-export { XlsxEditor, XlsxEditorPreview } from './components/xlsx-editor/index.js';
+export { XlsxEditor, XlsxEditorPreview, XlsxEditorSurface } from './components/xlsx-editor/index.js';
 export {
+	renderXlsxScroller,
 	WorkbookSheetTabs,
+	WorkbookTableHeaderMenu,
+	XlsxScroller,
 	XlsxViewer,
-	XlsxViewerPreview
+	XlsxViewerPreview,
+	XlsxWorkbookSurface,
+	type XlsxScrollerRenderProps,
+	type XlsxTableHeaderMenuRenderProps
 } from './components/xlsx-viewer/index.js';

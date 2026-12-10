@@ -7,6 +7,15 @@
 /** Default render width in pixels; height follows the slide aspect ratio. */
 export const DEFAULT_RENDER_WIDTH = 1280;
 
+/** EMUs per CSS pixel at 96 dpi: a slide's natural (100% zoom) size, as upstream. */
+export const EMU_PER_CSS_PIXEL = 9525;
+
+/** A slide size in CSS pixels. */
+export interface PptxSlideSize {
+	width: number;
+	height: number;
+}
+
 /** Progress callback invoked while a deck loads. */
 export type PptxProgressCallback = (progress: number, message: string) => void;
 
@@ -14,6 +23,8 @@ export type PptxProgressCallback = (progress: number, message: string) => void;
 export interface PptxDeck {
 	/** Total number of slides. Available once `loadDeck` resolves. */
 	readonly slideCount: number;
+	/** Natural slide size in CSS pixels (100% zoom). Every slide in a deck shares it. */
+	readonly slideSize: PptxSlideSize;
 	/**
 	 * Render one slide onto `canvas`. Rejects with a `RangeError` when
 	 * `index` is outside `[0, slideCount)`. Must run in the browser.
@@ -36,10 +47,12 @@ export async function loadDeck(
 	await renderer.load(data, onProgress);
 
 	const slideCount = renderer.slideCount;
+	const slideSize = naturalSlideSize(renderer.slideSize);
 	let destroyed = false;
 
 	return {
 		slideCount,
+		slideSize,
 		async renderSlide(index: number, canvas: HTMLCanvasElement, width = DEFAULT_RENDER_WIDTH) {
 			if (!Number.isInteger(index) || index < 0 || index >= slideCount) {
 				throw new RangeError(`Slide index ${index} out of range for ${slideCount} slides`);
@@ -55,4 +68,13 @@ export async function loadDeck(
 			renderer.destroy();
 		}
 	};
+}
+
+/** Slide size from the deck's EMU size; a missing or broken size falls back to 16:9 at 960 px. */
+export function naturalSlideSize(size: { cx: number; cy: number } | undefined): PptxSlideSize {
+	const width = (size?.cx ?? 0) / EMU_PER_CSS_PIXEL;
+	const height = (size?.cy ?? 0) / EMU_PER_CSS_PIXEL;
+	return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+		? { width, height }
+		: { width: 960, height: 540 };
 }

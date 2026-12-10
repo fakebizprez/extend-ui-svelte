@@ -58,9 +58,32 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 			'showUpload', 'src', 'toolbarActions'
 		]
 	},
+	'xlsx-viewer/XlsxWorkbookSurface.svelte': {
+		upstream: 'XlsxWorkbookSurface',
+		props: [
+			'className', 'isDark', 'onDownload', 'onIsDarkChange', 'onUploadClick',
+			'renderTableHeaderMenu', 'showDownloadButton', 'showNightRenderToggle', 'showToolbar',
+			'showUploadButton', 'toolbarActions', 'workbookIdentity'
+		]
+	},
+	'xlsx-viewer/WorkbookTableHeaderMenu.svelte': {
+		upstream: 'WorkbookTableHeaderMenu',
+		props: ['direction', 'sortAscending', 'sortDescending', 'triggerIcon', 'triggerProps']
+	},
+	'xlsx-viewer/XlsxScroller.svelte': {
+		upstream: 'renderXlsxScroller',
+		props: ['children', 'viewportProps']
+	},
 	'xlsx-editor/XlsxEditor.svelte': {
 		upstream: 'XlsxEditorPreview',
 		props: ['className', 'fileName', 'isDark', 'onIsDarkChange', 'src']
+	},
+	'xlsx-editor/XlsxEditorSurface.svelte': {
+		upstream: 'XlsxEditorSurface',
+		props: [
+			'className', 'isDark', 'onIsDarkChange', 'onUploadClick', 'renderTableHeaderMenu',
+			'showNightRenderToggle', 'workbookIdentity'
+		]
 	},
 	'pptx-viewer/PptxViewer.svelte': {
 		upstream: 'PptxViewerPreview',
@@ -103,6 +126,22 @@ const UPSTREAM_PROPS: Record<string, { upstream: string; props: string[] }> = {
 	'layout-blocks/LayoutBlocks.svelte': {
 		upstream: 'OcrBlocksPanel',
 		props: ['activeBlockId', 'blocks', 'className', 'onBlockFocus']
+	},
+	'layout-blocks/LayoutBlocksBlock.svelte': {
+		upstream: 'OcrBlocksBlock',
+		props: ['file', 'output']
+	},
+	'layout-blocks/OcrBlockOverlay.svelte': {
+		upstream: 'OcrBlockOverlay',
+		props: ['block', 'isActive', 'pageHeight', 'pageWidth']
+	},
+	'layout-blocks/OcrBlocks.svelte': { upstream: 'OcrBlocks', props: [] },
+	'layout-blocks/PdfBlockResizableShell.svelte': {
+		upstream: 'PdfBlockResizableShell',
+		props: [
+			'autoSaveId', 'className', 'heightClassName', 'initialOrientation', 'left', 'leftDefaultSize',
+			'leftMinSize', 'right', 'rightDefaultSize', 'rightMaxSize', 'rightMinSize'
+		]
 	},
 	'bounding-box-citations/BoundingBoxCitations.svelte': {
 		upstream: 'HumanReviewPanel',
@@ -199,36 +238,7 @@ function header(source: string): string {
 const read = (path: string) => readFileSync(join(COMPONENTS_DIR, path), 'utf8');
 
 // Upstream props the port neither implements nor records as a deliberate change.
-const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {
-	'pdf-viewer/PdfViewer.svelte': [
-		'onPagePointerDown',
-		'onPagePointerMove',
-		'onPagePointerUp',
-		'onPagePointerCancel'
-	],
-	'pdf-editor/PdfEditor.svelte': [
-		'defaultMode',
-		'annotationAuthor',
-		'colorPresets',
-		'features',
-		'toolbarActions',
-		'selectionActions',
-		'persistSignatures',
-		'stampManifests',
-		'signatureFontsStylesheetUrl',
-		'resolveScrollAreaViewport',
-		'renderPageOverlay',
-		'onModeChange',
-		'onAnnotationEvent',
-		'onAnnotationsChange',
-		'onFormValuesChange',
-		'onRedactionsApplied',
-		'onCapture',
-		'onToast',
-		'onSelectionAction'
-	],
-	'toggle/ToggleGroupItem.svelte': ['className', 'variant', 'size']
-};
+const KNOWN_UNRECORDED_PROPS: Record<string, string[]> = {};
 
 describe('port parity: props', () => {
 	it('covers every registry component', () => {

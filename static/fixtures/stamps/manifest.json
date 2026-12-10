@@ -1,0 +1,22 @@
+{
+	"id": "office",
+	"name": "Office stamps",
+	"categories": [
+		"sidebar"
+	],
+	"pdf": "stamps.pdf",
+	"stamps": [
+		{
+			"id": "paid",
+			"pageIndex": 0,
+			"name": "Custom",
+			"subject": "Paid"
+		},
+		{
+			"id": "received",
+			"pageIndex": 1,
+			"name": "Custom",
+			"subject": "Received"
+		}
+	]
+}

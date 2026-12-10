@@ -4,6 +4,8 @@
 declare module 'pptx-browser' {
 	export class PptxRenderer {
 		readonly slideCount: number;
+		/** Slide size in EMU, read from presentation.xml on load. */
+		readonly slideSize: { cx: number; cy: number };
 		load(
 			source: ArrayBuffer | Uint8Array,
 			onProgress?: (progress: number, message: string) => void

@@ -213,7 +213,8 @@ test('pdf editor delete dialog dismisses like upstream: outside press, Escape, C
 
 	await pageAction(editor, 'Delete pages').click();
 	const backdrop = await editor.locator('.pdf-editor-dialog-backdrop').boundingBox();
-	await page.mouse.click(backdrop!.x + 20, backdrop!.y + 20);
+	// Bottom-left: the backdrop's top can sit above the viewport when the toolbar wraps.
+	await page.mouse.click(backdrop!.x + 20, backdrop!.y + backdrop!.height - 20);
 	await expect(dialog).toHaveCount(0);
 	await expect(pageAction(editor, 'Delete pages')).toBeFocused();
 

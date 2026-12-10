@@ -5,9 +5,15 @@ import { describe, expect, it } from 'vitest';
 import {
 	blockToArea,
 	blockToHighlightArea,
+	blocksForPage,
 	estimateOcrBlockRowHeight,
+	estimateRowTop,
+	getOcrBlockOverlayColors,
 	getOcrBlocks,
+	OCR_BLOCK_TYPE_RGB,
+	pageAreaScrollTarget,
 	renderBlockMarkdown,
+	revealScrollTop,
 	type OcrBlock,
 	type ParsedOcrBlock,
 	type ParsedOcrOutput
@@ -409,4 +415,97 @@ describe('renderBlockMarkdown matches upstream output', () => {
 			expect(collapse(renderBlockMarkdown(markdown))).toBe(expected);
 		});
 	}
+});
+
+describe('block highlights on the PDF page', () => {
+	function block(id: string, page: number, type: OcrBlock['type'] = 'paragraph'): OcrBlock {
+		return {
+			id,
+			type,
+			text: id,
+			page,
+			pageWidth: 1275,
+			pageHeight: 1650,
+			confidence: 1,
+			boundingBox: { left: 0, top: 0, right: 10, bottom: 10 }
+		};
+	}
+
+	it('uses upstream BLOCK_STYLES overlay colors: 70%/10% when active, 35%/5% when muted', () => {
+		expect(getOcrBlockOverlayColors('heading', true)).toEqual({
+			borderColor: 'rgba(139, 92, 246, 0.7)',
+			backgroundColor: 'rgba(139, 92, 246, 0.1)'
+		});
+		expect(getOcrBlockOverlayColors('heading', false)).toEqual({
+			borderColor: 'rgba(139, 92, 246, 0.35)',
+			backgroundColor: 'rgba(139, 92, 246, 0.05)'
+		});
+		// violet, blue, emerald, amber, rose, cyan, slate, zinc (Tailwind -500).
+		expect(OCR_BLOCK_TYPE_RGB).toEqual({
+			heading: '139, 92, 246',
+			paragraph: '59, 130, 246',
+			list: '16, 185, 129',
+			table: '245, 158, 11',
+			figure: '244, 63, 94',
+			header: '6, 182, 212',
+			footer: '100, 116, 139',
+			page_number: '113, 113, 122'
+		});
+	});
+
+	it('picks the blocks of one page', () => {
+		const blocks = [block('a', 1), block('b', 2), block('c', 1)];
+		expect(blocksForPage(blocks, 1).map((entry) => entry.id)).toEqual(['a', 'c']);
+		expect(blocksForPage(blocks, 3)).toEqual([]);
+	});
+
+	it('aims a page area like upstream scrollToPageArea: its top 25% down the viewport', () => {
+		expect(
+			pageAreaScrollTarget({
+				viewport: {
+					top: 100,
+					left: 0,
+					scrollTop: 400,
+					scrollLeft: 0,
+					clientWidth: 600,
+					clientHeight: 800
+				},
+				area: { top: 900, left: 50 }
+			})
+		).toEqual({ top: 400 + 800 - 200, left: 0 });
+		// Never negative; the x coordinate centres when the page is wider than the viewport.
+		expect(
+			pageAreaScrollTarget({
+				viewport: {
+					top: 0,
+					left: 0,
+					scrollTop: 0,
+					scrollLeft: 100,
+					clientWidth: 400,
+					clientHeight: 400
+				},
+				area: { top: 20, left: 500 }
+			})
+		).toEqual({ top: 0, left: 100 + 500 - 200 });
+	});
+
+	it('reveals a list row with the least scrolling', () => {
+		const base = { scrollTop: 200, viewportHeight: 300 };
+		expect(revealScrollTop({ ...base, itemTop: 250, itemHeight: 80 })).toBeNull();
+		expect(revealScrollTop({ ...base, itemTop: 120, itemHeight: 80 })).toBe(120);
+		expect(revealScrollTop({ ...base, itemTop: 460, itemHeight: 80 })).toBe(240);
+		// Taller than the viewport: align its top.
+		expect(revealScrollTop({ ...base, itemTop: 600, itemHeight: 500 })).toBe(600);
+	});
+
+	it('estimates where an unrendered row starts from the nearest rendered one', () => {
+		const estimate = () => 100;
+		const anchors = [
+			{ index: 10, top: 1000 },
+			{ index: 11, top: 1130 }
+		];
+		expect(estimateRowTop(anchors, 20, estimate)).toBe(1130 + 9 * 100);
+		expect(estimateRowTop(anchors, 4, estimate)).toBe(1000 - 6 * 100);
+		expect(estimateRowTop([], 3, estimate)).toBe(300);
+	});
 });

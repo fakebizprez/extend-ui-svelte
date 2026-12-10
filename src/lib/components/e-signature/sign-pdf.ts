@@ -5,7 +5,103 @@
 // measured in PDF points (1/72 inch). pdf-lib is isomorphic, so this module
 // is safe to import during SSR; the canvas-based signature_pad wrapper stays
 // in the component and loads on the client only.
-import { PDFDocument } from 'pdf-lib';
+import { degrees, PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib';
+import {
+	fieldRectOnPage,
+	isDrawnField,
+	isFieldComplete,
+	type BoundingBox,
+	type SignatureField
+} from './fields.js';
+
+/** Date text height as a share of the field box height. */
+const DATE_TEXT_HEIGHT_RATIO = 0.6;
+
+/** Smallest date text size in points before the text overflows instead. */
+const MIN_DATE_FONT_SIZE = 4;
+
+/**
+ * The date text exactly as filled in. Helvetica (WinAnsi) cannot write every
+ * script, and substituting other text would change what was signed, so a
+ * date it cannot encode stops the export with an error naming the field.
+ */
+function encodableDate(font: PDFFont, field: SignatureField): string {
+	const text = (field.value ?? '').trim();
+	try {
+		font.encodeText(text);
+	} catch {
+		throw new RangeError(
+			`The date in "${field.label}" ("${text}") uses characters the PDF's standard font cannot write. ` +
+				'Fill it with Latin digits and letters (for example with formatDate) and export again.'
+		);
+	}
+	return text;
+}
+
+/** A page as the viewer shows it, and the way back to PDF user space. */
+interface ShownPage {
+	width: number;
+	height: number;
+	/** Clockwise /Rotate in degrees: 0, 90, 180 or 270. */
+	angle: number;
+	/** A point measured from the shown page's bottom-left, in PDF user space. */
+	toPage(x: number, y: number): { x: number; y: number };
+}
+
+/**
+ * The page as PDF.js renders it in the viewer: the CropBox clipped to the
+ * MediaBox, turned clockwise by /Rotate. Field boxes are measured on it.
+ */
+function shownPage(page: PDFPage): ShownPage {
+	const media = page.getMediaBox();
+	const crop = page.getCropBox();
+	const left = Math.max(Math.min(crop.x, crop.x + crop.width), Math.min(media.x, media.x + media.width));
+	const bottom = Math.max(Math.min(crop.y, crop.y + crop.height), Math.min(media.y, media.y + media.height));
+	const right = Math.min(Math.max(crop.x, crop.x + crop.width), Math.max(media.x, media.x + media.width));
+	const top = Math.min(Math.max(crop.y, crop.y + crop.height), Math.max(media.y, media.y + media.height));
+	const raw = page.getRotation().angle;
+	// PDF.js ignores a /Rotate that is not a multiple of 90.
+	const angle = raw % 90 ? 0 : ((raw % 360) + 360) % 360;
+	const quarter = angle === 90 || angle === 270;
+	// Shown bottom-left corner in user space; shown axes turn counter-clockwise by angle.
+	const [originX, originY] = { 0: [left, bottom], 90: [right, bottom], 180: [right, top], 270: [left, top] }[
+		angle
+	] as [number, number];
+	const cos = Math.round(Math.cos((angle * Math.PI) / 180));
+	const sin = Math.round(Math.sin((angle * Math.PI) / 180));
+	return {
+		width: quarter ? top - bottom : right - left,
+		height: quarter ? right - left : top - bottom,
+		angle,
+		toPage: (x, y) => ({ x: originX + x * cos - y * sin, y: originY + x * sin + y * cos })
+	};
+}
+
+/**
+ * Write a date into its field box: Helvetica, black, left-aligned with a
+ * small inset, vertically centred, sized to 60% of the box height and
+ * shrunk to fit the box width.
+ */
+function drawDateText(
+	page: PDFPage,
+	shown: ShownPage,
+	font: PDFFont,
+	rect: BoundingBox,
+	text: string
+): void {
+	const inset = Math.min(4, rect.width * 0.05);
+	const unitWidth = font.widthOfTextAtSize(text, 1);
+	const fitWidth = unitWidth > 0 ? (rect.width - inset * 2) / unitWidth : Infinity;
+	const size = Math.max(MIN_DATE_FONT_SIZE, Math.min(rect.height * DATE_TEXT_HEIGHT_RATIO, fitWidth));
+	const textHeight = font.heightAtSize(size, { descender: false });
+	page.drawText(text, {
+		...shown.toPage(rect.x + inset, rect.y + (rect.height - textHeight) / 2),
+		rotate: degrees(shown.angle),
+		size,
+		font,
+		color: rgb(0, 0, 0)
+	});
+}
 
 // Defaults match upstream's INITIAL_FIELD bbox { x: 300, y: 504, width: 250,
 // height: 58 }, which is measured from the top-left of a 612x792 page.
@@ -149,6 +245,53 @@ export async function embedSignaturePng(
 		width: placement.width,
 		height: placement.height
 	});
+	return await doc.save();
+}
+
+/**
+ * Stamp every completed field onto its page and return the saved document
+ * bytes, like upstream's downloadSignedPdf but for any number of fields:
+ * each drawn signature or initials image fills its field box, scaled from
+ * the 612x792 reference page to the page as the viewer shows it (CropBox,
+ * turned by /Rotate) and drawn upright there, and each date is
+ * written as Helvetica text in its box; a date Helvetica cannot encode
+ * rejects with a RangeError naming the field. Incomplete fields are skipped. The
+ * input is never mutated, so stamping again from the original bytes starts
+ * clean.
+ */
+export async function stampSignedFields(
+	pdfBytes: Uint8Array,
+	fields: readonly SignatureField[]
+): Promise<Uint8Array> {
+	const doc = await PDFDocument.load(pdfBytes);
+	const pageCount = doc.getPageCount();
+	let font: PDFFont | null = null;
+	for (const field of fields) {
+		if (!isFieldComplete(field)) continue;
+		if (!Number.isInteger(field.page) || field.page < 1 || field.page > pageCount) {
+			throw new RangeError(
+				`stampSignedFields: field "${field.id}" is on page ${field.page}, outside 1..${pageCount}.`
+			);
+		}
+		const page = doc.getPage(field.page - 1);
+		const shown = shownPage(page);
+		const rect = fieldRectOnPage(field.bbox, shown.width, shown.height);
+		if (!isDrawnField(field)) {
+			font ??= await doc.embedFont(StandardFonts.Helvetica);
+			drawDateText(page, shown, font, rect, encodableDate(font, field));
+		} else if (field.imageDataUrl) {
+			const bytes = dataUrlToBytes(field.imageDataUrl);
+			const image = /^data:image\/jpe?g/i.test(field.imageDataUrl.trim())
+				? await doc.embedJpg(bytes)
+				: await doc.embedPng(bytes);
+			page.drawImage(image, {
+				...shown.toPage(rect.x, rect.y),
+				width: rect.width,
+				height: rect.height,
+				rotate: degrees(shown.angle)
+			});
+		}
+	}
 	return await doc.save();
 }
 

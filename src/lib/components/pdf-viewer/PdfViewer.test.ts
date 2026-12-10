@@ -15,11 +15,14 @@ import {
 	normalizeRotation,
 	pageAnchorAt,
 	pageAtOffset,
+	pageRect,
 	pageWindow,
 	resolveZoom,
 	rotatedPageSize,
+	rotatePagePoint,
 	rotateClockwise,
 	rotateCounterClockwise,
+	visibleTiles,
 	zoomSelectOptions,
 	zoomSelectValue,
 	ZOOM_MODES,
@@ -260,5 +263,37 @@ describe('page layout', () => {
 		expect(pageWindow(layout, 5000, 250, 2)).toEqual({ start: 48, end: 55 });
 		expect(pageWindow(layout, 999999, 250, 1)).toEqual({ start: 96, end: 100 });
 		expect(pageWindow(computePageLayout([], 0), 0, 250, 1)).toEqual({ start: 0, end: 0 });
+	});
+});
+
+describe('page geometry for the handle and tiling', () => {
+	it('places each page centred across the scroll content', () => {
+		const layout = computePageLayout([{ width: 100, height: 100 }, { width: 200, height: 50 }], 10);
+		// Content is max(totalWidth 220, viewport 400) wide.
+		expect(pageRect(layout, 0, 400)).toEqual({ left: 150, top: 10, width: 100, height: 100 });
+		expect(pageRect(layout, 1, 0)).toEqual({ left: 10, top: 120, width: 200, height: 50 });
+		expect(pageRect(layout, 2, 400)).toBeNull();
+	});
+
+	it('turns an unrotated page point clockwise with the page', () => {
+		const size = { width: 612, height: 792 };
+		const point = { x: 100, y: 50 };
+		expect(rotatePagePoint(size, 0, point)).toEqual({ x: 100, y: 50 });
+		expect(rotatePagePoint(size, 90, point)).toEqual({ x: 742, y: 100 });
+		expect(rotatePagePoint(size, 180, point)).toEqual({ x: 512, y: 742 });
+		expect(rotatePagePoint(size, 270, point)).toEqual({ x: 50, y: 512 });
+	});
+
+	it('lists only the tiles that intersect the visible box', () => {
+		// A 612x792 page at 400%, 24px into the content, seen through an 800x600 viewport.
+		expect(visibleTiles(2448, 3168, { left: -24, top: -24, right: 776, bottom: 576 }, 768)).toEqual([
+			{ key: '0:0', x: 0, y: 0, width: 768, height: 768 },
+			{ key: '1:0', x: 768, y: 0, width: 768, height: 768 }
+		]);
+		// Edge tiles are cut to the page.
+		expect(visibleTiles(1000, 1000, { left: 900, top: 900, right: 1500, bottom: 1500 }, 768)).toEqual([
+			{ key: '1:1', x: 768, y: 768, width: 232, height: 232 }
+		]);
+		expect(visibleTiles(1000, 1000, { left: -500, top: 0, right: -1, bottom: 100 }, 768)).toEqual([]);
 	});
 });

@@ -1,6 +1,6 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { WorkbookSheetTabs } from './index.js';
 
@@ -93,5 +93,124 @@ describe('WorkbookSheetTabs', () => {
 
 		expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
 		expect(container.textContent?.trim()).toBe('');
+	});
+});
+
+describe('WorkbookSheetTabs sheet previews', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const thumbnailUrl = (index: number) => `data:image/png;base64,sheet-${index}`;
+	const renderTabs = (getThumbnail?: (index: number) => string | null | Promise<string | null>) =>
+		render(WorkbookSheetTabs, {
+			sheets: SHEETS,
+			activeSheetIndex: 0,
+			onActiveSheetIndexChange: () => {},
+			getThumbnail
+		});
+	const placeTab = (name: string, left: number, top = 500) =>
+		vi.spyOn(screen.getByRole('tab', { name }), 'getBoundingClientRect').mockReturnValue({
+			left,
+			top,
+			width: 60,
+			height: 30,
+			right: left + 60,
+			bottom: top + 30,
+			x: left,
+			y: top,
+			toJSON: () => ({})
+		});
+
+	it('shows a sheet preview 500ms after its tab is hovered, as upstream', async () => {
+		const getThumbnail = vi.fn(thumbnailUrl);
+		renderTabs(getThumbnail);
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(499);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(1);
+
+		expect(screen.getByRole('img', { name: 'Summary preview' })).toHaveAttribute('src', thumbnailUrl(1));
+		expect(getThumbnail).toHaveBeenCalledWith(1);
+	});
+
+	it('switches at once to another hovered tab and hides 80ms after the pointer leaves the tabs', async () => {
+		renderTabs(thumbnailUrl);
+		const strip = screen.getByRole('tablist');
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(500);
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Notes' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('img', { name: 'Notes preview' })).toHaveAttribute('src', thumbnailUrl(2));
+
+		// Coming back within 80ms keeps the preview open.
+		await fireEvent.mouseLeave(strip);
+		await vi.advanceTimersByTimeAsync(40);
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Inventory' }));
+		await vi.advanceTimersByTimeAsync(200);
+		expect(screen.getByRole('img', { name: 'Inventory preview' })).toBeInTheDocument();
+
+		await fireEvent.mouseLeave(strip);
+		await vi.advanceTimersByTimeAsync(79);
+		expect(screen.getByRole('img')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+
+		// Leaving before the delay cancels the preview.
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(300);
+		await fireEvent.mouseLeave(strip);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+	});
+
+	it('places the 220px card 12px above the tab, centered and inside the window', async () => {
+		renderTabs(thumbnailUrl);
+		placeTab('Summary', 10);
+		placeTab('Notes', window.innerWidth - 40);
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(500);
+		const card = screen.getByTestId('sheet-preview');
+		// 220 wide and 140 tall (11:7): above the tab, clamped 8px from the left edge.
+		expect(card.style.width).toBe('220px');
+		expect(card.style.left).toBe('8px');
+		expect(card.style.top).toBe(`${500 - 140 - 12}px`);
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Notes' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByTestId('sheet-preview').style.left).toBe(`${window.innerWidth - 220 - 8}px`);
+	});
+
+	it('waits for thumbnails that resolve later, and shows none without one', async () => {
+		let resolve: (url: string | null) => void = () => {};
+		const getThumbnail = vi.fn(
+			(index: number) =>
+				index === 1 ? new Promise<string | null>((done) => (resolve = done)) : null
+		);
+		renderTabs(getThumbnail);
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(600);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+		resolve(thumbnailUrl(1));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('img', { name: 'Summary preview' })).toBeInTheDocument();
+
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Notes' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+	});
+
+	it('shows no previews without getThumbnail', async () => {
+		renderTabs();
+		await fireEvent.mouseEnter(screen.getByRole('tab', { name: 'Summary' }));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 });

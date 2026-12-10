@@ -2,6 +2,31 @@
 // Rendering is delegated to docx-preview (Apache-2.0) with jszip (MIT). Both are
 // browser-only, so docx-preview is loaded through a dynamic import() inside
 // renderDocx and never at module top level; importing this module is DOM-free.
+// With `annotations: true` the render also reports comments, tracked changes
+// and the heading outline (see ./annotations.ts).
+
+import {
+	applyCommentThreads,
+	applyDocxAnnotations,
+	prepareDocxAnnotations,
+	type DocxAnnotations,
+	type DocxModel,
+	type PreparedDocxAnnotations
+} from './annotations.js';
+
+export {
+	changeTargets,
+	COMMENT_ANCHOR_CLASS,
+	COMMENT_REF_CLASS,
+	commentTargets,
+	EMPTY_DOCX_ANNOTATIONS
+} from './annotations.js';
+export type {
+	DocxAnnotations,
+	DocxComment,
+	DocxOutlineItem,
+	DocxTrackedChange
+} from './annotations.js';
 
 /** A DOCX document source: raw bytes, a Blob/File, or a URL to fetch. */
 export type DocxSource = Blob | ArrayBuffer | Uint8Array | string;
@@ -18,6 +43,12 @@ export interface DocxRenderOptions {
 	className?: string;
 	/** Break the document into page-like sections. Defaults to `true`. */
 	breakPages?: boolean;
+	/**
+	 * Render tracked changes as <ins>/<del>, mark comment ranges, changes and
+	 * headings in the DOM, and report them in the result. Defaults to `false`:
+	 * insertions render as plain text and deletions are left out.
+	 */
+	annotations?: boolean;
 }
 
 /** DocxRenderOptions with every field resolved to a concrete value. */
@@ -25,6 +56,7 @@ export interface ResolvedDocxRenderOptions {
 	showThumbnails: boolean;
 	className: string;
 	breakPages: boolean;
+	annotations: boolean;
 }
 
 /** Result of a successful renderDocx call. */
@@ -33,6 +65,8 @@ export interface DocxRenderResult {
 	container: HTMLElement;
 	/** The resolved thumbnail sidebar flag the viewer should honor. */
 	showThumbnails: boolean;
+	/** Comments, tracked changes and headings; present when `annotations` was on. */
+	annotations?: DocxAnnotations;
 }
 
 /** Error thrown for invalid input, missing DOM, fetch failures, and render failures. */
@@ -67,7 +101,8 @@ function takeTicket(container: object): number {
 export const DEFAULT_DOCX_OPTIONS: ResolvedDocxRenderOptions = {
 	showThumbnails: false,
 	className: 'docx',
-	breakPages: true
+	breakPages: true,
+	annotations: false
 };
 
 /** Merges caller options over DEFAULT_DOCX_OPTIONS. Pure and DOM-free. */
@@ -75,7 +110,8 @@ export function resolveDocxOptions(options?: DocxRenderOptions): ResolvedDocxRen
 	return {
 		showThumbnails: options?.showThumbnails ?? DEFAULT_DOCX_OPTIONS.showThumbnails,
 		className: options?.className ?? DEFAULT_DOCX_OPTIONS.className,
-		breakPages: options?.breakPages ?? DEFAULT_DOCX_OPTIONS.breakPages
+		breakPages: options?.breakPages ?? DEFAULT_DOCX_OPTIONS.breakPages,
+		annotations: options?.annotations ?? DEFAULT_DOCX_OPTIONS.annotations
 	};
 }
 
@@ -157,14 +193,24 @@ export async function renderDocx(
 	const renderOptions = {
 		className: resolved.className,
 		breakPages: resolved.breakPages,
-		useBase64URL: true
+		useBase64URL: true,
+		// Deletions only reach the DOM with renderChanges; comments are marked by
+		// ./annotations.ts instead of docx-preview's popovers.
+		renderChanges: resolved.annotations,
+		renderComments: false
 	};
 
 	// renderAsync's steps, with a staleness check before the only DOM write, so
 	// a slow older render can never overwrite a newer document.
 	let nodes: Node[];
+	let prepared: PreparedDocxAnnotations | null = null;
 	try {
-		nodes = await renderDocument(await parseAsync(blob, renderOptions), renderOptions);
+		const model = await parseAsync(blob, renderOptions);
+		if (resolved.annotations) {
+			prepared = prepareDocxAnnotations(model as DocxModel);
+			applyCommentThreads(prepared.comments, model as DocxModel, await readCommentsXml(blob, model));
+		}
+		nodes = await renderDocument(model, renderOptions);
 	} catch (error) {
 		if (!isCurrent()) throw new DocxRenderCancelledError();
 		throw new DocxRenderError('Failed to render the DOCX document.', { cause: error });
@@ -175,7 +221,24 @@ export async function renderDocx(
 	const safeNodes = nodes.filter(sanitizeDocxNode);
 	container.innerHTML = '';
 	for (const node of safeNodes) container.appendChild(node);
-	return { container, showThumbnails: resolved.showThumbnails };
+	const annotations = prepared ? applyDocxAnnotations(container, prepared) : undefined;
+	return { container, showThumbnails: resolved.showThumbnails, annotations };
+}
+
+/**
+ * The comments part's XML, for reply and resolved state. Only read when the
+ * file has comment threads; a failure just leaves comments unthreaded.
+ */
+async function readCommentsXml(blob: Blob, model: DocxModel): Promise<string | null> {
+	const path = model.commentsPart?.path;
+	if (!path || !model.commentsExtendedPart?.comments?.length) return null;
+	try {
+		const { default: JSZip } = await import('jszip');
+		const zip = await JSZip.loadAsync(blob);
+		return (await zip.file(path.replace(/^\//, ''))?.async('string')) ?? null;
+	} catch {
+		return null;
+	}
 }
 
 const SAFE_LINK_SCHEMES = new Set(['http', 'https', 'mailto', 'tel']);

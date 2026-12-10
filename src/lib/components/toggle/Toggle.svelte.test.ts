@@ -602,6 +602,76 @@ describe('Base UI state attributes', () => {
 	});
 });
 
+// Class lists copied verbatim from upstream apps/v4/components/ui/toggle.tsx
+// (extend-hq/ui@54adccfb). cva joins base, size, then variant.
+const UPSTREAM_TOGGLE_BASE =
+	"relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg border text-base font-medium whitespace-nowrap text-foreground transition-shadow outline-none select-none before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 data-pressed:bg-input/64 data-pressed:text-accent-foreground sm:text-sm pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 [&_svg]:pointer-events-none [&_svg]:-mx-0.5 [&_svg]:shrink-0 [&_svg:not([class*='opacity-'])]:opacity-80 [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4";
+const UPSTREAM_TOGGLE_SIZES = {
+	default: 'h-9 min-w-9 px-[calc(--spacing(2)-1px)] sm:h-8 sm:min-w-8',
+	lg: 'h-10 min-w-10 px-[calc(--spacing(2.5)-1px)] sm:h-9 sm:min-w-9',
+	sm: 'h-8 min-w-8 px-[calc(--spacing(1.5)-1px)] sm:h-7 sm:min-w-7'
+} as const;
+const UPSTREAM_TOGGLE_VARIANTS = {
+	default: 'border-transparent',
+	outline:
+		'border-input bg-background shadow-xs/5 not-dark:bg-clip-padding not-disabled:not-active:not-data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] dark:bg-input/32 dark:not-disabled:before:shadow-[0_-1px_--theme(--color-white/2%)] dark:not-disabled:not-active:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/6%)] dark:hover:bg-input/64 dark:data-pressed:bg-input [:disabled,:active,[data-pressed]]:shadow-none'
+} as const;
+
+describe('upstream class contract', () => {
+	it('toggleVariants emits upstream base, size and variant classes verbatim', () => {
+		for (const size of ['default', 'lg', 'sm'] as const) {
+			for (const variant of ['default', 'outline'] as const) {
+				expect(toggleVariants({ size, variant })).toBe(
+					`${UPSTREAM_TOGGLE_BASE} ${UPSTREAM_TOGGLE_SIZES[size]} ${UPSTREAM_TOGGLE_VARIANTS[variant]}`
+				);
+			}
+		}
+		expect(toggleVariants()).toBe(
+			`${UPSTREAM_TOGGLE_BASE} ${UPSTREAM_TOGGLE_SIZES.default} ${UPSTREAM_TOGGLE_VARIANTS.default}`
+		);
+	});
+
+	it('Toggle and ToggleGroupItem roots carry the before-pseudo, touch target and icon classes', () => {
+		render(Toggle, { children: label('Bold'), 'aria-label': 'Bold', variant: 'outline', size: 'lg' });
+		const toggle = screen.getByRole('button', { name: 'Bold' });
+		const expected = `${UPSTREAM_TOGGLE_BASE} ${UPSTREAM_TOGGLE_SIZES.lg} ${UPSTREAM_TOGGLE_VARIANTS.outline}`;
+		for (const token of expected.split(' ')) expect(toggle.classList.contains(token), token).toBe(true);
+
+		render(ToggleGroupItem, { value: 'italic', 'aria-label': 'Italic', size: 'sm' });
+		const item = screen.getByRole('button', { name: 'Italic' });
+		expect(item).toHaveAttribute('data-slot', 'toggle-group-item');
+		for (const token of `${UPSTREAM_TOGGLE_BASE} ${UPSTREAM_TOGGLE_SIZES.sm}`.split(' ')) {
+			expect(item.classList.contains(token), token).toBe(true);
+		}
+	});
+
+	it('ToggleGroupItem takes className, variant and size like upstream', () => {
+		render(ToggleGroupItem, {
+			value: 'under',
+			'aria-label': 'Underline',
+			className: 'item-extra',
+			variant: 'outline',
+			size: 'lg'
+		});
+		const item = screen.getByRole('button', { name: 'Underline' });
+		const expected = `${UPSTREAM_TOGGLE_SIZES.lg} ${UPSTREAM_TOGGLE_VARIANTS.outline} item-extra`;
+		for (const token of expected.split(' ')) expect(item.classList.contains(token), token).toBe(true);
+	});
+
+	it('toggleGroupVariants matches upstream and spacing="none" joins items like a Group', () => {
+		expect(toggleGroupVariants()).toBe('inline-flex w-fit flex-row gap-1');
+		expect(toggleGroupVariants({ orientation: 'vertical', spacing: 'none' })).toBe(
+			'inline-flex w-fit flex-col'
+		);
+		render(ToggleGroupHarness, { 'aria-label': 'Joined', spacing: 'none' });
+		const group = screen.getByRole('group', { name: 'Joined' });
+		for (const token of ['*:data-slot:has-[~[data-slot]]:rounded-e-none', '*:pointer-coarse:after:min-w-auto']) {
+			expect(group.classList.contains(token), token).toBe(true);
+		}
+		expect(group).toHaveAttribute('data-spacing', 'none');
+	});
+});
+
 // Base UI 1.4.1's Toggle destructures and drops `type` and `form`: a toggle is
 // always type="button" and never joins a form.
 describe('Toggle type and form', () => {

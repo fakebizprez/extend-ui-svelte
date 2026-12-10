@@ -1,10 +1,18 @@
 // MIT License — Svelte 5 port of Extend UI bounding-box-citations. Upstream: extend-hq/ui (MIT).
 // Component tests: run in the Vitest client (jsdom) project.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import BoundingBoxCitations from './BoundingBoxCitations.svelte';
 import type { ReviewField } from './citations.js';
 import { REVIEW_FIELDS } from './review.js';
+
+/** The page indicator splits "Page N of M" around the editable page-number button. */
+function pageIndicatorText(text: string) {
+	return (_content: string, element: Element | null) =>
+		element?.getAttribute('data-testid') === 'pdf-page-indicator' &&
+		element.textContent?.replace(/\s+/g, ' ').trim() === text;
+}
+
 
 vi.mock('../../engines/pdf/index.js', () => ({
 	createPdfEngine: () => {
@@ -43,6 +51,16 @@ vi.mock('../../engines/pdf/index.js', () => ({
 
 const SRC = 'https://example.com/files/statement.pdf';
 
+// jsdom has no Element.scrollTo; the viewer's smooth scrolls go through it.
+let scrollTo: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+	scrollTo = vi.fn();
+	HTMLElement.prototype.scrollTo = scrollTo as unknown as HTMLElement['scrollTo'];
+});
+afterEach(() => {
+	delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
+});
+
 function card(key: string): HTMLElement {
 	const element = document.querySelector<HTMLElement>(`[data-review-field="${key}"]`);
 	if (!element) throw new Error(`no card for ${key}`);
@@ -61,7 +79,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('pairs the PDF viewer with the review panel using the upstream sample fields', async () => {
 		render(BoundingBoxCitations, { src: SRC });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		expect(screen.getByTestId('citations-viewer-pane')).toBeInTheDocument();
 		expect(screen.getByTestId('human-review-panel')).toBeInTheDocument();
 		for (const field of REVIEW_FIELDS) expect(card(field.key)).toBeInTheDocument();
@@ -70,7 +88,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('highlights the first field on its page by default', async () => {
 		const { container } = render(BoundingBoxCitations, { src: SRC });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(container.querySelector('[data-page-number="1"]')?.contains(box)).toBe(true);
 		expect(areaOf(box)).toEqual(['31%', '30%', '40%', '5.8%']);
@@ -83,7 +101,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			activeFieldKey: 'overdraft_protection_enabled'
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(container.querySelector('[data-page-number="2"]')?.contains(box)).toBe(true);
 		expect(card('overdraft_protection_enabled')).toHaveAttribute('data-active', 'true');
@@ -99,7 +117,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			onActiveFieldChange
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		await fireEvent.focusIn(card('overdraft_protection_enabled'));
 
 		expect(onFieldFocus).toHaveBeenCalledWith(
@@ -114,11 +132,20 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		).toHaveAttribute('data-active', 'true');
 	});
 
+	it('scrolls the PDF to the citation with the viewer handle, like upstream', async () => {
+		render(BoundingBoxCitations, { src: SRC });
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.focusIn(card('overdraft_protection_enabled'));
+		await screen.findByText(pageIndicatorText('Page 2 of 3'));
+		expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+	});
+
 	it('clicking a citation box focuses its field in the panel', async () => {
 		const onFieldFocus = vi.fn();
 		const { container } = render(BoundingBoxCitations, { src: SRC, onFieldFocus });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = container.querySelector<HTMLElement>(
 			'[data-testid="citation-box"][data-field-key="overdraft_protection_enabled"]'
 		);
@@ -136,7 +163,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		const onLocationHover = vi.fn();
 		render(BoundingBoxCitations, { src: SRC, onLocationHover });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		await fireEvent.mouseEnter(card('ending_balance'));
 		expect(areaOf(await highlight())).toEqual(['13.5%', '66%', '73.5%', '7.5%']);
 		expect(onLocationHover).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1 }));
@@ -176,7 +203,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 			}
 		});
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const box = await highlight();
 		expect(box).toHaveAttribute('data-page', '3');
 		expect(areaOf(box)).toEqual(['10%', '10%', '20%', '20%']);
@@ -185,7 +212,7 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 	it('accepts the upstream `file` prop and merges class with className', async () => {
 		render(BoundingBoxCitations, { file: SRC, class: 'one', className: 'two' });
 
-		await screen.findByText('Page 1 of 3');
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
 		const root = screen.getByTestId('bounding-box-citations');
 		expect(root).toHaveClass('one', 'two');
 	});
@@ -223,6 +250,56 @@ describe('BoundingBoxCitations (HumanReviewBlock)', () => {
 		const handle = screen.getByRole('separator', { name: 'Resize review panel' });
 		await vi.waitFor(() => expect(handle).toHaveAttribute('aria-valuenow', '55'));
 		vi.unstubAllGlobals();
+	});
+});
+
+describe('BoundingBoxCitations selected array cells', () => {
+	// transactions[row].column sits on page 2: one 15% x 4% box per cell.
+	const resolveLocation = (path: string) => {
+		const match = /^transactions\[(\d)\]\.(\w+)$/.exec(path);
+		if (!match) return undefined;
+		const left = ['date', 'description', 'amount'].indexOf(match[2]) * 20;
+		return { page: 2, area: { left, top: 40 + Number(match[1]) * 5, width: 15, height: 4 } };
+	};
+	const expectedGrid = () => within(card('transactions')).getByRole('grid', { name: 'Expected' });
+	const gridCell = (row: number, column: string) =>
+		expectedGrid().querySelector<HTMLElement>(`[data-row="${row}"][data-column="${column}"]`)!;
+
+	it('draws the citation box of every selected cell on its page', async () => {
+		const onSelectedLocationsChange = vi.fn();
+		const { container } = render(BoundingBoxCitations, {
+			src: SRC,
+			resolveLocation,
+			onSelectedLocationsChange
+		});
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.click(gridCell(0, 'date'));
+		await fireEvent.click(gridCell(1, 'description'), { shiftKey: true });
+
+		const boxes = screen.getAllByTestId('citation-selection');
+		const page2 = container.querySelector('[data-page-number="2"]')!;
+		expect(boxes.every((box) => page2.contains(box))).toBe(true);
+		expect(boxes.map(areaOf)).toEqual([
+			['0%', '40%', '15%', '4%'],
+			['20%', '40%', '15%', '4%'],
+			['0%', '45%', '15%', '4%'],
+			['20%', '45%', '15%', '4%']
+		]);
+		expect(onSelectedLocationsChange).toHaveBeenLastCalledWith(
+			expect.arrayContaining([{ page: 2, area: { left: 20, top: 45, width: 15, height: 4 } }]),
+			'transactions'
+		);
+	});
+
+	it('clears the boxes with the selection', async () => {
+		render(BoundingBoxCitations, { src: SRC, resolveLocation });
+		await screen.findByText(pageIndicatorText('Page 1 of 3'));
+
+		await fireEvent.click(gridCell(1, 'amount'));
+		expect(screen.getAllByTestId('citation-selection')).toHaveLength(1);
+		await fireEvent.keyDown(expectedGrid(), { key: 'Escape' });
+		expect(screen.queryAllByTestId('citation-selection')).toHaveLength(0);
 	});
 });
 

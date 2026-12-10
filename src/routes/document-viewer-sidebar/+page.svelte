@@ -128,8 +128,9 @@
 	<li><code>class</code> is accepted alongside <code>className</code>; both are merged.</li>
 	<li><code>children</code> is a Svelte snippet instead of ReactNode.</li>
 	<li>
-		The undocumented Tailwind class props <code>widthClassName</code> and
-		<code>closedInlineClassName</code> are not ported; the sidebar is fixed at upstream's default 10rem.
+		The Tailwind class props <code>widthClassName</code> and <code>closedInlineClassName</code>
+		become one <code>width</code> prop that takes any CSS length (default <code>10rem</code>, upstream's
+		<code>w-40</code>). The closed inline offset is derived from it.
 	</li>
 	<li>
 		Each component takes <code>isDark</code> from the parent instead of inheriting a

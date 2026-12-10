@@ -290,4 +290,63 @@ describe('LayoutBlocks', () => {
 		await fireEvent.mouseEnter(rows[2] as HTMLElement);
 		expect(onBlockFocus).not.toHaveBeenCalled();
 	});
+
+	it('scrolls the list to a block the parent focuses (port addition: page-box sync)', async () => {
+		const blocks = Array.from({ length: 200 }, (_, index) => makeBlock(index));
+		const view = render(LayoutBlocks, { blocks, height: 420, activeBlockId: 'block_0' });
+		const viewport = screen.getByTestId('virtual-viewport');
+		expect(viewport.scrollTop).toBe(0);
+		expect(document.querySelector('[data-block-id="block_150"]')).toBeNull();
+
+		await view.rerender({ blocks, height: 420, activeBlockId: 'block_150' });
+
+		// Jumps near the row from size estimates; the row then renders active.
+		expect(viewport.scrollTop).toBeGreaterThan(100 * 92);
+		await fireEvent.scroll(viewport);
+		await vi.waitFor(() =>
+			expect(document.querySelector('[data-block-id="block_150"]')).toHaveAttribute(
+				'data-active',
+				'true'
+			)
+		);
+	});
+
+	it('scrolls back to a block it focused earlier once the page focuses it again', async () => {
+		const blocks = Array.from({ length: 200 }, (_, index) => makeBlock(index));
+		let active = 'block_0';
+		const onBlockFocus = (block: OcrBlock) => (active = block.id);
+		const view = render(LayoutBlocks, { blocks, height: 420, activeBlockId: active, onBlockFocus });
+		const viewport = screen.getByTestId('virtual-viewport');
+
+		// Focus block_2 from the list; the parent echoes it back.
+		await fireEvent.click(document.querySelector('[data-block-id="block_2"]') as HTMLElement);
+		await view.rerender({ blocks, height: 420, activeBlockId: active, onBlockFocus });
+		expect(active).toBe('block_2');
+		// The page focuses block_150, then block_2 again.
+		await view.rerender({ blocks, height: 420, activeBlockId: 'block_150', onBlockFocus });
+		expect(viewport.scrollTop).toBeGreaterThan(100 * 92);
+		await view.rerender({ blocks, height: 420, activeBlockId: 'block_2', onBlockFocus });
+
+		expect(viewport.scrollTop).toBeLessThan(10 * 92);
+	});
+
+	it('does not scroll the list for blocks it focused itself', async () => {
+		const blocks = Array.from({ length: 50 }, (_, index) => makeBlock(index));
+		let active = 'block_0';
+		const view = render(LayoutBlocks, {
+			blocks,
+			height: 420,
+			activeBlockId: active,
+			onBlockFocus: (block: OcrBlock) => (active = block.id)
+		});
+		const viewport = screen.getByTestId('virtual-viewport');
+		viewport.scrollTop = 37;
+
+		// Rows are 92px: block_4 (368-460) pokes out below 37 + 420.
+		await fireEvent.mouseEnter(document.querySelector('[data-block-id="block_4"]') as HTMLElement);
+		await view.rerender({ blocks, height: 420, activeBlockId: active });
+
+		expect(active).toBe('block_4');
+		expect(viewport.scrollTop).toBe(37);
+	});
 });

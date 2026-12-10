@@ -5,15 +5,21 @@
 	import {
 		getOcrBlocks,
 		LayoutBlocks,
+		LayoutBlocksBlock,
+		OcrBlocks,
 		type OcrBlock,
 		type ParsedOcrOutput
 	} from '#lib/components/layout-blocks/index.js';
+	// OCR output for static/fixtures/layout-blocks.pdf (tests/fixtures/generate-layout-blocks-pdf.mjs).
+	import pdfSampleOutput from './sample-output.json';
 
 	const LONG_DOCUMENT_BLOCK_COUNT = 200;
 
 	let isDark = $derived(docsTheme.isDark);
 	let focusedBlockId = $state<string | undefined>(undefined);
 	let pinnedReports = $state(0);
+	let pdfActiveBlockId = $state<string | undefined>(undefined);
+	const pdfOutput = pdfSampleOutput as ParsedOcrOutput;
 	// Set once hydrated so tests know the panels are live.
 	let ready = $state(false);
 	onMount(() => (ready = true));
@@ -204,6 +210,37 @@
 	<LayoutBlocks blocks={longDocumentBlocks} {isDark} />
 </div>
 
+<h2>Upstream demo: OcrBlocks</h2>
+<p>
+	<code>OcrBlocks</code> lists the first twelve blocks of the bundled sample,
+	<code>ATTENTION_OCR_OUTPUT</code> (the OCR result of the "Attention Is All You Need" paper,
+	whose PDF is at <code>PDF_URL</code>). Both are exported like upstream.
+</p>
+<div data-testid="ocr-blocks-demo" style:max-width="640px">
+	<OcrBlocks {isDark} />
+</div>
+
+<h2>Highlight blocks on the PDF page</h2>
+<p>
+	<code>LayoutBlocksBlock</code> (upstream <code>OcrBlocksBlock</code>) outlines every block on
+	its page in its type's color, with the focused block drawn stronger. Hover or focus a block in
+	the list to highlight its box and scroll the PDF to it. Hover or click a box on the page to
+	focus that block; the list scrolls to it (port addition). Drag the line between the PDF and the
+	list (or focus it and use the arrow keys) to resize the list; the width is remembered.
+</p>
+<p data-testid="pdf-focused-block">Focused block: {pdfActiveBlockId ?? 'none'}</p>
+<div data-testid="pdf-block">
+	<LayoutBlocksBlock
+		file="/fixtures/layout-blocks.pdf"
+		fileName="layout-blocks"
+		output={pdfOutput}
+		height={520}
+		bind:activeBlockId={pdfActiveBlockId}
+		{isDark}
+		onIsDarkChange={(value) => (isDark = value)}
+	/>
+</div>
+
 <section aria-labelledby="differences-from-upstream">
 	<h2 id="differences-from-upstream">Differences from upstream</h2>
 	<ul>
@@ -223,15 +260,45 @@
 			the panel.
 		</li>
 		<li>
-			Not ported: upstream's sample data and demo, <code>ATTENTION_OCR_OUTPUT</code> (the
-			bundled Attention paper OCR result), <code>PDF_URL</code> (its sample PDF path), and the
-			<code>OcrBlocks</code> demo that renders the panel from them.
+			<code>OcrBlocks</code> accepts <code>isDark</code>/<code>onIsDarkChange</code> (upstream
+			takes no props). <code>PDF_URL</code> is <code>/samples/attention.pdf</code> like upstream,
+			so an app that uses it serves that file itself.
 		</li>
 		<li>
-			Upstream's <code>OcrBlockOverlay</code> (the colored block outline drawn on the
-			rendered PDF page) is not ported, so blocks cannot be highlighted on the page yet.
-			<code>blockToArea</code> and <code>blockToHighlightArea</code> are exported from
-			<code>extend-ui-svelte/components/layout-blocks</code> for building overlays.
+			<code>OcrBlockOverlay</code> and the PDF block are ported; the block is exported as
+			<code>LayoutBlocksBlock</code> and the upstream name <code>OcrBlocksBlock</code>. Its
+			<code>file</code> and <code>output</code> default to <code>PDF_URL</code> and
+			<code>ATTENTION_OCR_OUTPUT</code> like upstream, and it adds
+			<code>src</code> (alias of <code>file</code>), <code>bind:activeBlockId</code>,
+			<code>onBlockFocus</code>, <code>fileName</code>, <code>height</code> (PDF viewport and
+			list px, default 600), <code>class</code>/<code>className</code>, and
+			<code>isDark</code>/<code>onIsDarkChange</code>.
+		</li>
+		<li>
+			The sample PDF is not shipped. Only this docs site serves
+			<code>/samples/attention.pdf</code>; the npm package and the registry item do not include
+			it, and the registry cannot carry a binary file. If you install the package or the
+			registry item, pass <code>file</code> (or <code>src</code>) to
+			<code>LayoutBlocksBlock</code>, or host the sample PDF at that path yourself.
+		</li>
+		<li>
+			Port addition: boxes on the page are interactive. Hovering, focusing, or clicking a box
+			focuses its block, and the list scrolls to it; <code>OcrBlockOverlay</code> takes an
+			<code>onBlockFocus</code> prop for this. Upstream boxes ignore the pointer. When a parent
+			sets <code>activeBlockId</code> to a block the list did not focus itself, the list scrolls
+			to it.
+		</li>
+		<li>
+			<code>PdfBlockResizableShell</code> resizes with pointer and keyboard on a native
+			separator instead of <code>react-resizable-panels</code>, saves the split to
+			<code>localStorage</code> per <code>autoSaveId</code>, defaults to an inline 680px height
+			(dropped when <code>heightClassName</code> is given), and adds a <code>height</code> prop.
+			The block passes <code>height="auto"</code> because its panels have px heights, so below
+			900px it stacks the list under the PDF without a vertical resizable split. Box colors are
+			inline styles (<code>getOcrBlockOverlayColors</code>, <code>OCR_BLOCK_TYPE_RGB</code>)
+			with upstream's Tailwind 500 shades. Port-only helpers <code>blocksForPage</code>,
+			<code>pageAreaScrollTarget</code>, <code>revealScrollTop</code>, and
+			<code>estimateRowTop</code> are exported too.
 		</li>
 		<li>
 			<code>blockToArea</code> returns a CSS declaration string (for a Svelte

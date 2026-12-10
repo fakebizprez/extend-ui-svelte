@@ -1,9 +1,22 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
 
 /**
- * Flat file/folder manifest types for the file-system tree browser.
+ * Flat file/folder manifest types for the file-system browser.
  * Prop and field names match the upstream React component.
  */
+
+/** The four Finder-style views: icon grid, list (tree), Miller columns, gallery. */
+export type FileSystemView = 'icons' | 'list' | 'columns' | 'gallery';
+
+export type FileSystemLoadChildrenArgs = {
+	path: string;
+	cursor: string | null;
+};
+
+export type FileSystemLoadChildrenResult = {
+	items: FileSystemItem[];
+	nextCursor?: string | null;
+};
 
 export type FileSystemFolderItem = {
 	kind: 'folder';
@@ -32,10 +45,19 @@ export type FileSystemFileItem = {
 	etag?: string;
 	/** Optional if already public/presigned. Otherwise resolved via `getFileUrl`. */
 	url?: string;
-	/** Upstream preview fields: accepted so upstream manifests type-check; the tree does not render them. */
+	/** Externally generated thumbnail. The component never renders documents itself. */
 	previewImageUrl?: string | null;
+	/**
+	 * Externally generated page thumbnails (first entry is the cover). When a
+	 * file has more than one page, large thumbnails show a hover pager.
+	 */
 	previewImageUrls?: string[] | null;
+	/**
+	 * Total page count when it exceeds `previewImageUrls.length`; the pager
+	 * loads the remaining pages on demand via `loadPreviewImageUrl`.
+	 */
 	previewPageCount?: number;
+	/** Thumbnail aspect ratio (width / height). Defaults to a portrait page. */
 	previewAspectRatio?: number;
 	metadata?: Record<string, string>;
 };

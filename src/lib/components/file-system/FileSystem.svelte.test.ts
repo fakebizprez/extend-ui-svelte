@@ -1,187 +1,365 @@
 // MIT License — Svelte 5 port of Extend UI. Upstream: extend-hq/ui (MIT).
-import { describe, expect, it, vi } from 'vitest';
+// FileSystem root: toolbar, navigation, views, search, sort, status bar,
+// lazy folders, and the public contract. Per-view behavior lives in the
+// FileSystem*View tests; filters and the viewer have their own files.
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import FileSystem from './FileSystem.svelte';
 import { FileSystem as FileSystemExport } from './index.js';
-import type { FileSystemFileItem, FileSystemItem } from './types.js';
+import type { FileSystemItem, FileSystemLoadChildrenArgs } from './types.js';
 
 const ITEMS: FileSystemItem[] = [
 	{ kind: 'folder', path: 'invoices/' },
 	{ kind: 'folder', path: 'invoices/2026/' },
-	{ kind: 'file', path: 'invoices/2026/jan.pdf', contentType: 'application/pdf' },
-	{ kind: 'file', path: 'readme.txt', contentType: 'text/plain' }
+	{ kind: 'file', path: 'invoices/2026/jan.pdf', contentType: 'application/pdf', size: 52000 },
+	{ kind: 'file', path: 'invoices/2026/feb.pdf', contentType: 'application/pdf', size: 1000 },
+	{ kind: 'file', path: 'readme.txt', contentType: 'text/plain', size: 300 }
 ];
 
-/** The row's mouse-only disclosure chevron (hidden from assistive tech, like upstream). */
-function chevron(name: string): HTMLElement {
-	return within(treeitem(name)).getByTestId('file-system-toggle');
+function files(): HTMLElement {
+	return screen.getByRole('listbox', { name: 'Files' });
 }
 
-function treeitem(name: string): HTMLElement {
-	return screen.getByRole('treeitem', { name: new RegExp(name) });
+/** Text a screen reader hears: drops aria-hidden thumbnails and badges. */
+function visibleName(element: Element): string {
+	const clone = element.cloneNode(true) as Element;
+	clone.querySelectorAll('[aria-hidden="true"]').forEach((hidden) => hidden.remove());
+	return clone.textContent?.trim() ?? '';
 }
+
+function optionNames(): string[] {
+	return within(files())
+		.getAllByRole('option')
+		.map(visibleName);
+}
+
+function status(): HTMLElement {
+	return screen.getByText(/\d+ (items?|results?)/).parentElement!;
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe('FileSystem', () => {
-	it('renders the title and root-level entries', () => {
+	it('opens in the icons view with the title as the folder name, like upstream', () => {
+		render(FileSystem, { items: ITEMS, title: 'Sample files' });
+
+		expect(screen.getByText('Sample files')).toBeInTheDocument();
+		expect(optionNames()).toEqual(['invoices', 'readme.txt']);
+		expect(screen.getByRole('tab', { name: 'Grid view' })).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('switches views with the view tabs and reports onViewChange', async () => {
+		const onViewChange = vi.fn();
+		render(FileSystem, { items: ITEMS, onViewChange });
+
+		for (const [tab, view] of [
+			['List view', 'list'],
+			['Columns view', 'columns'],
+			['Gallery view', 'gallery'],
+			['Grid view', 'icons']
+		] as const) {
+			await fireEvent.click(screen.getByRole('tab', { name: tab }));
+			expect(onViewChange).toHaveBeenLastCalledWith(view);
+			expect(screen.getByRole('tab', { name: tab })).toHaveAttribute('aria-selected', 'true');
+		}
+		await fireEvent.click(screen.getByRole('tab', { name: 'List view' }));
+		expect(screen.getByRole('tree')).toBeInTheDocument();
+	});
+
+	it('moves between view tabs with the arrow keys', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		await fireEvent.keyDown(screen.getByRole('tab', { name: 'Grid view' }), { key: 'ArrowRight' });
+		expect(screen.getByRole('tab', { name: 'List view' })).toHaveAttribute('aria-selected', 'true');
+		expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'List view' }));
+		await fireEvent.keyDown(document.activeElement!, { key: 'ArrowLeft' });
+		expect(screen.getByRole('tab', { name: 'Grid view' })).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('follows a controlled view prop', async () => {
+		const onViewChange = vi.fn();
+		const { rerender } = render(FileSystem, { items: ITEMS, view: 'list', onViewChange });
+
+		expect(screen.getByRole('tree')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Columns view' }));
+		expect(onViewChange).toHaveBeenCalledWith('columns');
+		expect(screen.getByRole('tree')).toBeInTheDocument();
+
+		await rerender({ view: 'columns' });
+		expect(screen.queryByRole('tree')).not.toBeInTheDocument();
+	});
+
+	it('navigates into folders and back and forward, like upstream', async () => {
 		render(FileSystem, { items: ITEMS, title: 'Files' });
 
-		expect(screen.getByText('Files')).toBeInTheDocument();
-		expect(treeitem('invoices')).toBeInTheDocument();
-		expect(treeitem('readme.txt')).toBeInTheDocument();
-		expect(screen.queryByRole('treeitem', { name: /jan\.pdf/ })).not.toBeInTheDocument();
+		const back = screen.getByRole('button', { name: 'Back' });
+		const forward = screen.getByRole('button', { name: 'Forward' });
+		expect(back).toBeDisabled();
+		expect(forward).toBeDisabled();
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'invoices' }));
+		expect(optionNames()).toEqual(['2026']);
+		expect(screen.getByText('invoices', { selector: '.fs-folder-name' })).toBeInTheDocument();
+		expect(back).toBeEnabled();
+
+		await fireEvent.click(back);
+		expect(optionNames()).toEqual(['invoices', 'readme.txt']);
+		expect(forward).toBeEnabled();
+
+		await fireEvent.click(forward);
+		expect(optionNames()).toEqual(['2026']);
 	});
 
-	it('expands and collapses a folder, revealing its children', async () => {
+	it('shows the item count and selection in the status bar', async () => {
 		render(FileSystem, { items: ITEMS });
 
-		const folder = treeitem('invoices');
-		expect(folder).toHaveAttribute('aria-expanded', 'false');
-
-		await fireEvent.click(chevron('invoices'));
-
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'true');
-		expect(treeitem('2026')).toBeInTheDocument();
-
-		await fireEvent.click(chevron('invoices'));
-
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'false');
-		expect(screen.queryByRole('treeitem', { name: /2026/ })).not.toBeInTheDocument();
+		expect(status()).toHaveTextContent('2 items');
+		expect(status()).toHaveAttribute('aria-live', 'polite');
+		await fireEvent.click(within(files()).getByRole('option', { name: 'readme.txt' }));
+		expect(status()).toHaveTextContent('2 items · “readme.txt” selected');
 	});
 
-	it('opens folders along defaultPath initially', () => {
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/2026/' });
-
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'true');
-		expect(treeitem('2026')).toHaveAttribute('aria-expanded', 'true');
-		expect(treeitem('jan.pdf')).toBeInTheDocument();
-	});
-
-	it('selects an entry on click and emits onSelectionChange', async () => {
-		const onSelectionChange = vi.fn();
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/', onSelectionChange });
-
-		await fireEvent.click(treeitem('2026'));
-
-		expect(onSelectionChange).toHaveBeenCalledTimes(1);
-		expect(onSelectionChange).toHaveBeenCalledWith(
-			expect.objectContaining({ kind: 'folder', path: 'invoices/2026/' })
-		);
-		expect(treeitem('2026')).toHaveAttribute('aria-selected', 'true');
-		expect(treeitem('invoices')).toHaveAttribute('aria-selected', 'false');
-	});
-
-	it('moves focus with ArrowDown and ArrowUp', async () => {
+	it('searches below the open folder and reports results', async () => {
 		render(FileSystem, { items: ITEMS });
 
-		const first = treeitem('invoices');
-		const second = treeitem('readme.txt');
-		first.focus();
+		const search = screen.getByRole('searchbox', { name: 'Search files' });
+		expect(search).toHaveAttribute('placeholder', 'Search');
+		await fireEvent.input(search, { target: { value: 'readme' } });
+		expect(optionNames()).toEqual(['readme.txt']);
+		expect(status()).toHaveTextContent('1 result');
 
-		await fireEvent.keyDown(first, { key: 'ArrowDown' });
-		expect(document.activeElement).toBe(second);
+		await fireEvent.input(search, { target: { value: 'zzz' } });
+		expect(screen.getByText('No results for “zzz”')).toBeInTheDocument();
+		expect(status()).toHaveTextContent('0 results');
 
-		await fireEvent.keyDown(second, { key: 'ArrowUp' });
-		expect(document.activeElement).toBe(first);
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+		expect(search).toHaveValue('');
+		expect(optionNames()).toEqual(['invoices', 'readme.txt']);
 	});
 
-	it('expands and collapses with ArrowRight and ArrowLeft', async () => {
+	it('keeps folders that lead to a match while searching', async () => {
 		render(FileSystem, { items: ITEMS });
 
-		const folder = treeitem('invoices');
-		folder.focus();
-
-		await fireEvent.keyDown(folder, { key: 'ArrowRight' });
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'true');
-
-		await fireEvent.keyDown(treeitem('invoices'), { key: 'ArrowRight' });
-		expect(document.activeElement).toBe(treeitem('2026'));
-
-		await fireEvent.keyDown(treeitem('2026'), { key: 'ArrowLeft' });
-		expect(document.activeElement).toBe(treeitem('invoices'));
-
-		await fireEvent.keyDown(treeitem('invoices'), { key: 'ArrowLeft' });
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.input(screen.getByRole('searchbox', { name: 'Search files' }), {
+			target: { value: 'jan' }
+		});
+		expect(optionNames()).toEqual(['invoices']);
 	});
 
-	it('selects the focused entry with Enter and jumps with Home and End', async () => {
+	it('Escape clears the query, then leaves the field', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		const search = screen.getByRole('searchbox', { name: 'Search files' });
+		search.focus();
+		await fireEvent.input(search, { target: { value: 'read' } });
+		await fireEvent.keyDown(search, { key: 'Escape' });
+		expect(search).toHaveValue('');
+		await fireEvent.keyDown(search, { key: 'Escape' });
+		expect(document.activeElement).not.toBe(search);
+	});
+
+	it('drops a selection the search hides, and navigation clears the search', async () => {
 		const onSelectionChange = vi.fn();
 		render(FileSystem, { items: ITEMS, onSelectionChange });
 
-		const first = treeitem('invoices');
-		const last = treeitem('readme.txt');
+		await fireEvent.click(within(files()).getByRole('option', { name: 'readme.txt' }));
+		const search = screen.getByRole('searchbox', { name: 'Search files' });
+		await fireEvent.input(search, { target: { value: 'inv' } });
+		expect(onSelectionChange).toHaveBeenLastCalledWith(null);
 
-		await fireEvent.keyDown(first, { key: 'End' });
-		expect(document.activeElement).toBe(last);
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'invoices' }));
+		expect(search).toHaveValue('');
+	});
 
-		await fireEvent.keyDown(last, { key: 'Enter' });
-		expect(onSelectionChange).toHaveBeenCalledWith(
-			expect.objectContaining({ kind: 'file', path: 'readme.txt' })
+	it('focuses the search with Cmd+F or Ctrl+F inside the component', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		const option = within(files()).getByRole('option', { name: 'readme.txt' });
+		option.focus();
+		await fireEvent.keyDown(option, { key: 'f', ctrlKey: true });
+		expect(document.activeElement).toBe(screen.getByRole('searchbox', { name: 'Search files' }));
+	});
+
+	it('sorts with the "Sort by" select, like upstream', async () => {
+		const items: FileSystemItem[] = [
+			{ kind: 'file', path: 'a.txt', size: 10 },
+			{ kind: 'file', path: 'b.txt', size: 3000 },
+			{ kind: 'folder', path: 'c/' }
+		];
+		render(FileSystem, { items });
+
+		const trigger = screen.getByRole('combobox', { name: 'Sort by' });
+		expect(trigger).toHaveTextContent('Name');
+		await fireEvent.click(trigger);
+		const listbox = screen.getByRole('listbox', { name: 'Sort by' });
+		expect(within(listbox).getAllByRole('option').map((option) => option.textContent?.trim())).toEqual([
+			'Name',
+			'Kind',
+			'Date created',
+			'Date modified',
+			'Size'
+		]);
+		await fireEvent.click(within(listbox).getByRole('option', { name: 'Size' }));
+
+		expect(screen.queryByRole('listbox', { name: 'Sort by' })).not.toBeInTheDocument();
+		expect(trigger).toHaveTextContent('Size');
+		expect(optionNames()).toEqual(['b.txt', 'a.txt', 'c']);
+	});
+
+	it('picks a sort option with the keyboard', async () => {
+		render(FileSystem, { items: ITEMS });
+
+		const trigger = screen.getByRole('combobox', { name: 'Sort by' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		const listbox = screen.getByRole('listbox', { name: 'Sort by' });
+		await vi.waitFor(() =>
+			expect(document.activeElement).toBe(within(listbox).getByRole('option', { name: 'Name' }))
 		);
-
-		await fireEvent.keyDown(last, { key: 'Home' });
-		expect(document.activeElement).toBe(treeitem('invoices'));
+		await fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+		expect(document.activeElement).toBe(within(listbox).getByRole('option', { name: 'Kind' }));
+		await fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
+		expect(trigger).toHaveTextContent('Kind');
+		expect(document.activeElement).toBe(trigger);
 	});
 
-	it('renames inline: F2 opens the editor, Enter commits and emits onRename', async () => {
-		const onRename = vi.fn();
-		render(FileSystem, { items: ITEMS, onRename });
+	it('shows an empty state for an empty folder', () => {
+		render(FileSystem, { items: [] });
 
-		const row = treeitem('readme.txt');
-		row.focus();
-		await fireEvent.keyDown(row, { key: 'F2' });
+		expect(screen.getByText('This folder is empty')).toBeInTheDocument();
+		expect(status()).toHaveTextContent('0 items');
+	});
 
-		const input = screen.getByRole('textbox', { name: 'Rename readme.txt' });
-		expect(input).toBeInTheDocument();
-		expect(input).toHaveValue('readme.txt');
+	it('loads lazy folders page by page through loadChildren, like upstream', async () => {
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => (release = resolve));
+		const loadChildren = vi.fn(async ({ cursor, path }: FileSystemLoadChildrenArgs) => {
+			await gate;
+			return cursor
+				? { items: [{ kind: 'file' as const, path: `${path}b.txt` }] }
+				: { items: [{ kind: 'file' as const, path: `${path}a.txt` }], nextCursor: 'page-2' };
+		});
+		render(FileSystem, {
+			items: [{ kind: 'folder', path: 'remote/', hasChildren: true }],
+			loadChildren
+		});
 
-		await fireEvent.input(input, { target: { value: 'notes.txt' } });
-		await fireEvent.keyDown(input, { key: 'Enter' });
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		expect(screen.getByText('Loading…')).toBeInTheDocument();
+		release();
 
-		expect(onRename).toHaveBeenCalledTimes(1);
-		expect(onRename).toHaveBeenCalledWith(
-			expect.objectContaining({ kind: 'file', path: 'readme.txt' }),
-			'notes.txt'
+		await vi.waitFor(() => expect(optionNames()).toEqual(['a.txt', 'b.txt']));
+		expect(loadChildren).toHaveBeenCalledWith({ cursor: null, path: 'remote/' });
+		expect(loadChildren).toHaveBeenCalledWith({ cursor: 'page-2', path: 'remote/' });
+	});
+
+	it('shows a retry when a later page of a lazy folder fails, and resumes from that page', async () => {
+		let failPage2 = true;
+		const loadChildren = vi.fn(async ({ cursor, path }: FileSystemLoadChildrenArgs) => {
+			if (!cursor) return { items: [{ kind: 'file' as const, path: `${path}a.txt` }], nextCursor: 'page-2' };
+			if (failPage2) throw new Error('network');
+			return { items: [{ kind: 'file' as const, path: `${path}b.txt` }] };
+		});
+		render(FileSystem, {
+			items: [{ kind: 'folder', path: 'remote/', hasChildren: true }],
+			loadChildren
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(/could not be loaded/i);
+		expect(optionNames()).toEqual(['a.txt']);
+
+		failPage2 = false;
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(optionNames()).toEqual(['a.txt', 'b.txt']));
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(loadChildren).toHaveBeenLastCalledWith({ cursor: 'page-2', path: 'remote/' });
+		expect(loadChildren).toHaveBeenCalledTimes(3);
+	});
+
+	it('retries an incomplete lazy folder when it is opened again', async () => {
+		let fail = true;
+		const loadChildren = vi.fn(async ({ cursor, path }: FileSystemLoadChildrenArgs) => {
+			if (!cursor) return { items: [{ kind: 'file' as const, path: `${path}a.txt` }], nextCursor: 'page-2' };
+			if (fail) throw new Error('network');
+			return { items: [{ kind: 'file' as const, path: `${path}b.txt` }] };
+		});
+		render(FileSystem, {
+			items: [{ kind: 'folder', path: 'remote/', hasChildren: true }],
+			loadChildren
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		await screen.findByRole('alert');
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+		fail = false;
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'remote' }));
+		await vi.waitFor(() => expect(optionNames()).toEqual(['a.txt', 'b.txt']));
+	});
+
+	it('ignores a file URL that resolves after a newer open or after navigation', async () => {
+		const pending = new Map<string, (url: string) => void>();
+		const getFileUrl = vi.fn(
+			(file: { path: string }) =>
+				new Promise<string>((resolve) => pending.set(file.path, resolve))
 		);
-		expect(treeitem('notes.txt')).toBeInTheDocument();
-		expect(screen.queryByRole('textbox', { name: /Rename/ })).not.toBeInTheDocument();
+		const onFileOpen = vi.fn();
+		render(FileSystem, {
+			items: [
+				{ kind: 'folder', path: 'docs/' },
+				{ kind: 'file', path: 'slow.pdf' },
+				{ kind: 'file', path: 'fast.pdf' },
+				{ kind: 'file', path: 'third.pdf' }
+			],
+			getFileUrl,
+			onFileOpen
+		});
+
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'slow.pdf' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'fast.pdf' }));
+		pending.get('fast.pdf')!('/signed/fast.pdf');
+		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(1));
+		pending.get('slow.pdf')!('/signed/slow.pdf');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(onFileOpen).toHaveBeenCalledTimes(1);
+		expect(onFileOpen.mock.calls[0][1]).toBe('/signed/fast.pdf');
+
+		// A third file opens, then the user navigates away before it resolves.
+		pending.clear();
+		getFileUrl.mockClear();
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'docs' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'third.pdf' }));
+		await fireEvent.dblClick(within(files()).getByRole('option', { name: 'docs' }));
+		pending.get('third.pdf')!('/signed/third.pdf');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(onFileOpen).toHaveBeenCalledTimes(1);
 	});
 
-	it('cancels a rename with Escape without emitting onRename', async () => {
-		const onRename = vi.fn();
-		render(FileSystem, { items: ITEMS, onRename });
+	it('collapses the toolbar below 560px: a View select and a Search button', async () => {
+		vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(500);
+		render(FileSystem, { items: ITEMS });
 
-		const row = treeitem('readme.txt');
-		row.focus();
-		await fireEvent.keyDown(row, { key: 'F2' });
+		expect(screen.queryByRole('tab', { name: 'Grid view' })).not.toBeInTheDocument();
+		const viewSelect = screen.getByRole('combobox', { name: 'View' });
+		await fireEvent.click(viewSelect);
+		await fireEvent.click(screen.getByRole('option', { name: 'List' }));
+		expect(screen.getByRole('tree')).toBeInTheDocument();
 
-		const input = screen.getByRole('textbox', { name: 'Rename readme.txt' });
-		await fireEvent.input(input, { target: { value: 'notes.txt' } });
-		await fireEvent.keyDown(input, { key: 'Escape' });
-
-		expect(onRename).not.toHaveBeenCalled();
-		expect(treeitem('readme.txt')).toBeInTheDocument();
+		expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await vi.waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('searchbox', { name: 'Search files' }))
+		);
 	});
 
-	it('does not offer rename when renamable is false', async () => {
-		render(FileSystem, { items: ITEMS, renamable: false });
-
-		const row = treeitem('readme.txt');
-		row.focus();
-		await fireEvent.keyDown(row, { key: 'F2' });
-
-		expect(screen.queryByRole('textbox', { name: /Rename/ })).not.toBeInTheDocument();
-	});
-
-	it('dark-mode contract: isDark sets the dark class', () => {
-		render(FileSystem, { items: ITEMS, isDark: true });
+	it('dark-mode contract: isDark sets the dark class and renders no theme toggle', () => {
+		const onIsDarkChange = vi.fn();
+		render(FileSystem, { items: ITEMS, isDark: true, onIsDarkChange });
 
 		expect(screen.getByTestId('file-system')).toHaveClass('dark');
-	});
-
-	it('renders no theme toggle of its own, like upstream', () => {
-		const onIsDarkChange = vi.fn();
-		render(FileSystem, { items: ITEMS, isDark: false, onIsDarkChange });
-
 		expect(screen.queryByRole('button', { name: /dark mode/i })).not.toBeInTheDocument();
 		expect(onIsDarkChange).not.toHaveBeenCalled();
 	});
@@ -198,193 +376,6 @@ describe('FileSystem', () => {
 
 	it('is exported under the upstream name FileSystem', () => {
 		expect(FileSystemExport).toBe(FileSystem);
-	});
-
-	it('double-clicking a file calls upstream onFileOpen with its url', async () => {
-		const onFileOpen = vi.fn();
-		const items: FileSystemItem[] = [
-			{ kind: 'file', path: 'contract.pdf', url: 'https://cdn.example.com/contract.pdf' }
-		];
-		render(FileSystem, { items, onFileOpen });
-
-		await fireEvent.dblClick(treeitem('contract.pdf'));
-
-		await vi.waitFor(() => expect(onFileOpen).toHaveBeenCalledTimes(1));
-		const [file, url] = onFileOpen.mock.calls[0] as [FileSystemFileItem, string | null];
-		expect(file.path).toBe('contract.pdf');
-		expect(url).toBe('https://cdn.example.com/contract.pdf');
-	});
-
-	it('Enter on a file opens it through onFileOpen, like upstream', async () => {
-		const onFileOpen = vi.fn();
-		const items: FileSystemItem[] = [
-			{ kind: 'file', path: 'contract.pdf', url: 'https://cdn.example.com/contract.pdf' }
-		];
-		render(FileSystem, { items, onFileOpen });
-
-		await fireEvent.keyDown(treeitem('contract.pdf'), { key: 'Enter' });
-
-		await vi.waitFor(() =>
-			expect(onFileOpen).toHaveBeenCalledWith(
-				expect.objectContaining({ path: 'contract.pdf' }),
-				'https://cdn.example.com/contract.pdf'
-			)
-		);
-	});
-
-	it('Enter on a folder opens it like a double-click instead of opening a file', async () => {
-		const onFileOpen = vi.fn();
-		render(FileSystem, { items: ITEMS, onFileOpen });
-
-		await fireEvent.keyDown(treeitem('invoices'), { key: 'Enter' });
-
-		expect(treeitem('invoices')).toHaveAttribute('aria-expanded', 'true');
-		expect(onFileOpen).not.toHaveBeenCalled();
-	});
-
-	it('reports a selection only when it changes, like upstream', async () => {
-		const onSelectionChange = vi.fn();
-		render(FileSystem, { items: ITEMS, onSelectionChange });
-
-		await fireEvent.click(treeitem('readme.txt'));
-		await fireEvent.click(treeitem('readme.txt'));
-		await fireEvent.keyDown(treeitem('readme.txt'), { key: 'Enter' });
-
-		expect(onSelectionChange).toHaveBeenCalledTimes(1);
-	});
-
-	it('keeps the selection quietly when the selected entry leaves the items, like upstream', async () => {
-		// Upstream reports null only when search or a filter hides the entry;
-		// the tree has neither, so a removed entry just shows nothing selected.
-		const onSelectionChange = vi.fn();
-		const { rerender } = render(FileSystem, { items: ITEMS, onSelectionChange });
-
-		await fireEvent.click(treeitem('readme.txt'));
-		await rerender({ items: ITEMS.filter((item) => item.path !== 'readme.txt') });
-
-		expect(onSelectionChange).toHaveBeenCalledTimes(1);
-		expect(screen.queryByRole('treeitem', { selected: true })).not.toBeInTheDocument();
-
-		// Restoring the entry shows it selected again.
-		await rerender({ items: ITEMS });
-		expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('readme.txt');
-	});
-
-	it('keeps a parent-set selection while items are still loading', async () => {
-		const onSelectionChange = vi.fn();
-		const { rerender } = render(FileSystem, {
-			items: [],
-			selectedPath: 'readme.txt',
-			onSelectionChange
-		});
-
-		await rerender({ items: ITEMS, selectedPath: 'readme.txt' });
-
-		expect(onSelectionChange).not.toHaveBeenCalled();
-		expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('readme.txt');
-	});
-
-	it('type-ahead focuses the next visible entry by name prefix, like upstream', async () => {
-		vi.useFakeTimers();
-		try {
-			const items: FileSystemItem[] = [
-				{ kind: 'folder', path: 'reports/' },
-				{ kind: 'file', path: 'readme.txt' },
-				{ kind: 'file', path: 'receipt.pdf' },
-				{ kind: 'file', path: 'zeta.csv' }
-			];
-			render(FileSystem, { items });
-			const start = treeitem('zeta.csv');
-			start.focus();
-
-			// Letters build a buffer that refines the match in place.
-			await fireEvent.keyDown(start, { key: 'r' });
-			expect(document.activeElement).toBe(treeitem('reports'));
-			await fireEvent.keyDown(document.activeElement!, { key: 'e' });
-			expect(document.activeElement).toBe(treeitem('reports'));
-			await fireEvent.keyDown(document.activeElement!, { key: 'a' });
-			expect(document.activeElement).toBe(treeitem('readme.txt'));
-
-			// After the 700ms idle reset, a single letter advances past the focused row.
-			vi.advanceTimersByTime(800);
-			await fireEvent.keyDown(document.activeElement!, { key: 'r' });
-			expect(document.activeElement).toBe(treeitem('receipt.pdf'));
-			vi.advanceTimersByTime(800);
-			await fireEvent.keyDown(document.activeElement!, { key: 'r' });
-			expect(document.activeElement).toBe(treeitem('reports'));
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it('moves the Tab stop to the collapsed ancestor of the focused row', async () => {
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/2026/' });
-
-		const folder = treeitem('2026');
-		folder.focus();
-		await fireEvent.focus(folder);
-		await fireEvent.click(chevron('invoices'));
-
-		const stops = screen.getAllByRole('treeitem').filter((row) => row.tabIndex === 0);
-		expect(stops).toEqual([treeitem('invoices')]);
-	});
-
-	it('keeps the disclosure chevrons out of the Tab order and the accessibility tree, like upstream', () => {
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/' });
-
-		expect(screen.queryAllByRole('button')).toHaveLength(0);
-		const chevrons = screen.getAllByTestId('file-system-toggle');
-		expect(chevrons.length).toBeGreaterThan(1);
-		for (const toggle of chevrons) {
-			expect(toggle).toHaveAttribute('aria-hidden', 'true');
-			expect(toggle.tabIndex).toBe(-1);
-		}
-	});
-
-	it('selection follows keyboard focus, like upstream', async () => {
-		const onSelectionChange = vi.fn();
-		render(FileSystem, { items: ITEMS, onSelectionChange });
-
-		await fireEvent.keyDown(treeitem('invoices'), { key: 'ArrowDown' });
-		expect(onSelectionChange).toHaveBeenLastCalledWith(
-			expect.objectContaining({ path: 'readme.txt' })
-		);
-		expect(treeitem('readme.txt')).toHaveAttribute('aria-selected', 'true');
-
-		await fireEvent.keyDown(treeitem('readme.txt'), { key: 'Home' });
-		expect(onSelectionChange).toHaveBeenLastCalledWith(
-			expect.objectContaining({ path: 'invoices/' })
-		);
-
-		await fireEvent.keyDown(treeitem('invoices'), { key: 'r' });
-		expect(onSelectionChange).toHaveBeenLastCalledWith(
-			expect.objectContaining({ path: 'readme.txt' })
-		);
-		expect(onSelectionChange).toHaveBeenCalledTimes(3);
-	});
-
-	it('names folder rows by their name only; aria-expanded carries the state, like upstream', () => {
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/' });
-
-		const invoices = screen.getByRole('treeitem', { name: 'invoices' });
-		expect(invoices).toHaveAttribute('aria-expanded', 'true');
-		expect(screen.getByRole('treeitem', { name: '2026' })).toHaveAttribute('aria-expanded', 'false');
-		expect(screen.getByRole('treeitem', { name: 'readme.txt' })).not.toHaveAttribute('aria-expanded');
-	});
-
-	it('resolves a missing file url through upstream getFileUrl before onFileOpen', async () => {
-		const onFileOpen = vi.fn();
-		const getFileUrl = vi.fn(async (file: FileSystemFileItem) => `https://signed/${file.path}`);
-		render(FileSystem, { items: ITEMS, defaultPath: 'invoices/2026/', onFileOpen, getFileUrl });
-
-		await fireEvent.dblClick(treeitem('jan.pdf'));
-
-		await vi.waitFor(() =>
-			expect(onFileOpen).toHaveBeenCalledWith(
-				expect.objectContaining({ path: 'invoices/2026/jan.pdf' }),
-				'https://signed/invoices/2026/jan.pdf'
-			)
-		);
 	});
 });
 

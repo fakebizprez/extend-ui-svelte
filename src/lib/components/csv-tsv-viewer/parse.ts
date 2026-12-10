@@ -86,3 +86,19 @@ export async function parseDelimitedText(text: string, delimiter = ''): Promise<
 				: null
 	};
 }
+
+/**
+ * Write headers and rows back to delimited text, as upstream's download does
+ * with Papa.unparse. papaparse is loaded on demand, as for parsing.
+ */
+export async function unparseDelimitedText(
+	headers: readonly string[],
+	rows: readonly (readonly string[])[],
+	delimiter = ','
+): Promise<string> {
+	const { default: Papa } = await import('papaparse');
+	return Papa.unparse(
+		{ fields: [...headers], data: rows.map((row) => [...row]) },
+		{ delimiter }
+	);
+}

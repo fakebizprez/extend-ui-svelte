@@ -3,7 +3,9 @@
 // SheetJS, plus a browser download trigger. SheetJS is loaded with a dynamic
 // import so it only loads on the client.
 import { XLSX_ERROR_CODES, XlsxCellError } from '../../engines/xlsx/xlsx.js';
+import type { XlsxMergeRange } from '../../engines/xlsx/formatting.js';
 import type { CellValue } from './formulas.js';
+import { pixelsToColumnWidth } from './workbook-patch.js';
 
 /** One editable sheet: cell values plus its formula cells. */
 export interface EditableSheet {
@@ -15,6 +17,10 @@ export interface EditableSheet {
 	grid: CellValue[][];
 	/** Formula text without the leading `=`, keyed by zero-based `row:col`. */
 	formulas?: Record<string, string>;
+	/** Merged ranges, zero-based and inclusive. */
+	merges?: XlsxMergeRange[];
+	/** Column widths in pixels at 100% zoom, by zero-based column. */
+	columnWidths?: Record<number, number>;
 }
 
 type SheetCell = { t: 'n' | 's' | 'b' | 'e'; v: number | string | boolean; w?: string; f?: string };
@@ -65,6 +71,18 @@ export async function sheetsToXlsxBytes(sheets: EditableSheet[]): Promise<Uint8A
 			}
 		}
 		worksheet['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: lastRow, c: lastCol } });
+		if (sheet.merges?.length) {
+			worksheet['!merges'] = sheet.merges.map((merge) => ({
+				s: { r: merge.startRow, c: merge.startCol },
+				e: { r: merge.endRow, c: merge.endCol }
+			}));
+		}
+		const widths = Object.entries(sheet.columnWidths ?? {});
+		if (widths.length) {
+			const cols: { width: number }[] = [];
+			for (const [col, pixels] of widths) cols[Number(col)] = { width: pixelsToColumnWidth(pixels) };
+			worksheet['!cols'] = cols;
+		}
 		XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name);
 	}
 	return new Uint8Array(XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
@@ -92,7 +110,8 @@ export function downloadXlsxBytes(bytes: Uint8Array, fileName: string): boolean 
 		document.body.appendChild(anchor);
 		anchor.click();
 		anchor.remove();
-		URL.revokeObjectURL(url);
+		// Revoked after the click is handled: some browsers start the download later.
+		setTimeout(() => URL.revokeObjectURL(url), 0);
 		return true;
 	} catch {
 		// Non-browser DOMs (jsdom under Node) expose createObjectURL but reject

@@ -10,8 +10,19 @@
 	  accepted and wins when given. No app-theme lookup, and no theme switch,
 	  so onIsDarkChange is never called.
 	- Form and serialized JSON render side by side instead of in tabs.
-	- Native HTML5 drag-and-drop reorders top-level fields only; nested moves,
-	  enum reordering, and collapsible nested editors are not ported.
+	- Drag-and-drop uses pointer events instead of dnd-kit, with the same rules
+	  (schema-tree.ts): a 6px activation distance, fields move between any
+	  nesting levels, a field never drops into its own descendants, and hovering
+	  right of 18% of an object's header row drops into it. A drop line marks
+	  every target, including same-level reorders (upstream slides the rows), and
+	  the floating preview shows the key and type only. Keyboard path as dnd-kit's
+	  KeyboardSensor: Space/Enter picks up, ArrowUp/ArrowDown step through every
+	  slot in document order, Space/Enter drops, Escape cancels; announcements
+	  follow dnd-kit's default wording with field keys and positions instead of
+	  ids. No auto-scroll while dragging. Enum values reorder the same way within
+	  their list (pointer or keyboard, closest row center), with a drop line
+	  instead of sliding rows. Nested editors collapse behind a "Configure
+	  schema / enums for <key>" toggle, open by default like upstream.
 	- "Add field" / "Add nested field" buttons instead of upstream's "Add property".
 	- The JSON pane is SchemaJsonView (also exported, like upstream), which
 	  renders plain preformatted JSON instead of a highlighted code file.
@@ -327,7 +338,22 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import SchemaJsonView from './SchemaJsonView.svelte';
+	import {
+		ROOT_SCHEMA_CONTAINER_ID,
+		describePropertyDropTarget,
+		findPropertyLocation,
+		getArrayObjectContainerId,
+		getObjectContainerId,
+		isNoopPropertyDrop,
+		listPropertyDropTargets,
+		movePropertyToTarget,
+		resolvePointerDropTarget,
+		type DropGeometry,
+		type Rect,
+		type PropertyDropTarget
+	} from './schema-tree.js';
 
 	interface Props {
 		/** Uncontrolled starting schema. Defaults to SAMPLE_SCHEMA, like upstream. */
@@ -487,29 +513,363 @@
 		updateProperties(removeFrom);
 	}
 
-	function moveProperty(activeId: string, overId: string): void {
-		if (activeId === overId) return;
-		updateProperties((properties) => {
-			const from = properties.findIndex((property) => property.id === activeId);
-			const to = properties.findIndex((property) => property.id === overId);
-			if (from === -1 || to === -1) return properties;
-			const next = [...properties];
-			const [moved] = next.splice(from, 1);
-			next.splice(to, 0, moved);
-			return next;
-		});
+	// ---- Drag and drop: pointer (6px activation, like upstream's PointerSensor)
+	// and keyboard (Space/Enter, arrows, Space/Enter, Escape, like its KeyboardSensor).
+	// The tree math lives in schema-tree.ts.
+	const DRAG_ACTIVATION_DISTANCE = 6;
+	const instructionsId = `schema-builder-dnd-${createSchemaBuilderId('instructions')}`;
+
+	interface DragState {
+		activeId: string;
+		mode: 'pointer' | 'keyboard';
+		target: PropertyDropTarget | null;
+		x: number;
+		y: number;
+		/** Keyboard only: every slot in document order and the current one. */
+		targets: PropertyDropTarget[];
+		cursor: number;
 	}
 
-	function handleDragStart(event: DragEvent, id: string): void {
-		event.dataTransfer?.setData('text/plain', id);
-		if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+	let rootElement = $state<HTMLElement>();
+	let drag = $state<DragState | null>(null);
+	let announcement = $state('');
+	let pendingPointer: { id: string; pointerId: number; x: number; y: number } | null = null;
+	let stopWindowListeners: (() => void) | null = null;
+
+	const dragProperty = $derived(
+		drag ? (findPropertyLocation(current.properties, drag.activeId)?.property ?? null) : null
+	);
+
+	$effect(() => () => stopWindowListeners?.());
+
+	function fieldLabel(id: string): string {
+		return findPropertyLocation(current.properties, id)?.property.key || 'property';
 	}
 
-	function handleDrop(event: DragEvent, overId: string): void {
+	function describeTarget(activeId: string, target: PropertyDropTarget): string {
+		const { position, count, parentKey } = describePropertyDropTarget(
+			current.properties,
+			activeId,
+			target
+		);
+		return `position ${position} of ${count} ${parentKey ? `in ${parentKey}` : 'at the top level'}`;
+	}
+
+	function sameTarget(a: PropertyDropTarget | null, b: PropertyDropTarget | null): boolean {
+		return a?.containerId === b?.containerId && a?.index === b?.index;
+	}
+
+	function isDropTarget(containerId: string, index: number): boolean {
+		return drag?.target?.containerId === containerId && drag.target.index === index;
+	}
+
+	function announceOver(activeId: string, target: PropertyDropTarget | null): void {
+		const label = fieldLabel(activeId);
+		announcement = target
+			? `Draggable item ${label} was moved over droppable area ${describeTarget(activeId, target)}.`
+			: `Draggable item ${label} is no longer over a droppable area.`;
+	}
+
+	function startDrag(
+		activeId: string,
+		mode: DragState['mode'],
+		x = 0,
+		y = 0
+	): void {
+		const targets = mode === 'keyboard' ? listPropertyDropTargets(current.properties, activeId) : [];
+		const location = findPropertyLocation(current.properties, activeId);
+		const cursor = targets.findIndex(
+			(target) => target.containerId === location?.containerId && target.index === location?.index
+		);
+		drag = { activeId, mode, target: null, x, y, targets, cursor };
+		announcement = `Picked up draggable item ${fieldLabel(activeId)}.`;
+	}
+
+	function endDrag(drop: boolean): void {
+		if (!drag) return;
+		const { activeId, target, mode } = drag;
+		const label = fieldLabel(activeId);
+		drag = null;
+		pendingPointer = null;
+		stopWindowListeners?.();
+		stopWindowListeners = null;
+		if (!drop) {
+			announcement = `Dragging was cancelled. Draggable item ${label} was dropped.`;
+			return;
+		}
+		if (target) {
+			announcement = `Draggable item ${label} was dropped over droppable area ${describeTarget(activeId, target)}.`;
+			const next = movePropertyToTarget(current.properties, activeId, target);
+			if (next !== current.properties) commit({ properties: next });
+		} else {
+			announcement = `Draggable item ${label} was dropped.`;
+		}
+		// A field moved to another list gets a new handle element: keep focus on it.
+		if (mode === 'keyboard') {
+			void tick().then(() =>
+				rootElement
+					?.querySelector<HTMLElement>(`[data-schema-builder-drag-handle="${CSS.escape(activeId)}"]`)
+					?.focus()
+			);
+		}
+	}
+
+	function measure(x: number, y: number): DropGeometry {
+		const geometry: DropGeometry = {
+			pointer: { x, y },
+			blocks: new Map(),
+			rows: new Map(),
+			containers: new Map()
+		};
+		if (!rootElement) return geometry;
+		const collect = (attribute: string, into: Map<string, Rect>) => {
+			for (const element of rootElement!.querySelectorAll<HTMLElement>(`[${attribute}]`)) {
+				into.set(element.getAttribute(attribute)!, element.getBoundingClientRect());
+			}
+		};
+		collect('data-schema-builder-property-id', geometry.blocks);
+		collect('data-schema-builder-property-row-id', geometry.rows);
+		collect('data-schema-builder-container-id', geometry.containers);
+		return geometry;
+	}
+
+	function listenToWindow(): void {
+		stopWindowListeners?.();
+		const controller = new AbortController();
+		const options = { signal: controller.signal };
+		window.addEventListener('pointermove', handleWindowPointerMove, options);
+		window.addEventListener('pointerup', handleWindowPointerUp, options);
+		window.addEventListener('pointercancel', () => endDrag(false), options);
+		window.addEventListener('keydown', handleWindowKeyDown, options);
+		stopWindowListeners = () => controller.abort();
+	}
+
+	function handleHandlePointerDown(event: PointerEvent, id: string): void {
+		if (event.button !== 0 || drag) return;
+		pendingPointer = { id, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+		listenToWindow();
+	}
+
+	function handleWindowPointerMove(event: PointerEvent): void {
+		if (pendingPointer && !drag) {
+			if (event.pointerId !== pendingPointer.pointerId) return;
+			const distance = Math.hypot(event.clientX - pendingPointer.x, event.clientY - pendingPointer.y);
+			if (distance < DRAG_ACTIVATION_DISTANCE) return;
+			startDrag(pendingPointer.id, 'pointer', event.clientX, event.clientY);
+		}
+		if (!drag || drag.mode !== 'pointer') return;
 		event.preventDefault();
-		const activeId = event.dataTransfer?.getData('text/plain');
-		if (activeId) moveProperty(activeId, overId);
+		const target = resolvePointerDropTarget(
+			current.properties,
+			drag.activeId,
+			measure(event.clientX, event.clientY)
+		);
+		if (!sameTarget(target, drag.target)) announceOver(drag.activeId, target);
+		drag = { ...drag, target, x: event.clientX, y: event.clientY };
 	}
+
+	function handleWindowPointerUp(event: PointerEvent): void {
+		if (pendingPointer && event.pointerId !== pendingPointer.pointerId) return;
+		if (drag?.mode === 'pointer') {
+			endDrag(true);
+			return;
+		}
+		pendingPointer = null;
+		stopWindowListeners?.();
+		stopWindowListeners = null;
+	}
+
+	function handleWindowKeyDown(event: KeyboardEvent): void {
+		if (event.key === 'Escape' && drag?.mode === 'pointer') {
+			event.preventDefault();
+			endDrag(false);
+		}
+	}
+
+	function handleHandleKeyDown(event: KeyboardEvent, id: string): void {
+		if (drag?.mode === 'pointer') return;
+		const { key } = event;
+		if (!drag) {
+			if (key === ' ' || key === 'Enter') {
+				event.preventDefault();
+				startDrag(id, 'keyboard');
+			}
+			return;
+		}
+		if (key === 'ArrowDown' || key === 'ArrowUp') {
+			event.preventDefault();
+			const step = key === 'ArrowDown' ? 1 : -1;
+			const cursor = Math.min(Math.max(drag.cursor + step, 0), drag.targets.length - 1);
+			const slot = drag.targets[cursor];
+			if (!slot) return;
+			const noop = isNoopPropertyDrop(current.properties, drag.activeId, slot);
+			drag = { ...drag, cursor, target: noop ? null : slot };
+			announcement = `Draggable item ${fieldLabel(drag.activeId)} was moved over droppable area ${describeTarget(drag.activeId, slot)}.`;
+			void tick().then(() => {
+				const indicator = rootElement?.querySelector<HTMLElement>('.schema-builder-drop-indicator');
+				if (typeof indicator?.scrollIntoView === 'function') {
+					indicator.scrollIntoView({ block: 'nearest' });
+				}
+			});
+		} else if (key === ' ' || key === 'Enter') {
+			event.preventDefault();
+			endDrag(true);
+		} else if (key === 'Escape') {
+			event.preventDefault();
+			endDrag(false);
+		}
+	}
+
+	function handleHandleBlur(): void {
+		if (drag?.mode === 'keyboard') endDrag(false);
+	}
+
+	// ---- Enum value reordering, like upstream's EnumEditor sortable: the same
+	// sensors (6px pointer activation, keyboard), closestCenter, and arrayMove.
+	interface EnumDragState {
+		activeId: string;
+		mode: 'pointer' | 'keyboard';
+		overIndex: number;
+		values: SchemaBuilderEnumValue[];
+		onChange: (values: SchemaBuilderEnumValue[]) => void;
+	}
+
+	let enumDrag = $state.raw<EnumDragState | null>(null);
+
+	const enumLabel = (value: SchemaBuilderEnumValue | undefined) => value?.value || 'empty value';
+
+	function startEnumDrag(
+		activeId: string,
+		mode: EnumDragState['mode'],
+		values: SchemaBuilderEnumValue[],
+		onChange: EnumDragState['onChange']
+	): void {
+		const overIndex = values.findIndex((value) => value.id === activeId);
+		enumDrag = { activeId, mode, overIndex, values, onChange };
+		announcement = `Picked up draggable item ${enumLabel(values[overIndex])}.`;
+	}
+
+	function moveEnumOver(overIndex: number): void {
+		if (!enumDrag || overIndex === enumDrag.overIndex) return;
+		const { values, activeId } = enumDrag;
+		enumDrag = { ...enumDrag, overIndex };
+		const active = values.find((value) => value.id === activeId);
+		announcement = `Draggable item ${enumLabel(active)} was moved over droppable area ${enumLabel(values[overIndex])}.`;
+	}
+
+	function endEnumDrag(drop: boolean): void {
+		stopWindowListeners?.();
+		stopWindowListeners = null;
+		if (!enumDrag) return;
+		const { activeId, mode, overIndex, values, onChange } = enumDrag;
+		enumDrag = null;
+		const from = values.findIndex((value) => value.id === activeId);
+		const label = enumLabel(values[from]);
+		if (!drop) {
+			announcement = `Dragging was cancelled. Draggable item ${label} was dropped.`;
+			return;
+		}
+		announcement = `Draggable item ${label} was dropped over droppable area ${enumLabel(values[overIndex])}.`;
+		if (from !== overIndex) {
+			const next = [...values];
+			next.splice(overIndex, 0, ...next.splice(from, 1));
+			onChange(next);
+		}
+		if (mode === 'keyboard') {
+			void tick().then(() =>
+				rootElement
+					?.querySelector<HTMLElement>(`[data-schema-builder-enum-handle="${CSS.escape(activeId)}"]`)
+					?.focus()
+			);
+		}
+	}
+
+	function handleEnumHandlePointerDown(
+		event: PointerEvent,
+		activeId: string,
+		values: SchemaBuilderEnumValue[],
+		onChange: EnumDragState['onChange']
+	): void {
+		if (event.button !== 0 || drag || enumDrag) return;
+		const list = (event.currentTarget as HTMLElement).closest('.schema-builder-enum');
+		const start = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+		stopWindowListeners?.();
+		const controller = new AbortController();
+		const options = { signal: controller.signal };
+		stopWindowListeners = () => controller.abort();
+		window.addEventListener(
+			'pointermove',
+			(move) => {
+				if (move.pointerId !== start.pointerId) return;
+				if (!enumDrag) {
+					const distance = Math.hypot(move.clientX - start.x, move.clientY - start.y);
+					if (distance < DRAG_ACTIVATION_DISTANCE) return;
+					startEnumDrag(activeId, 'pointer', values, onChange);
+				}
+				move.preventDefault();
+				// closestCenter: the row whose vertical center is nearest the pointer.
+				let closest = enumDrag!.overIndex;
+				let closestDistance = Number.POSITIVE_INFINITY;
+				list?.querySelectorAll<HTMLElement>('.schema-builder-enum-row').forEach((row, index) => {
+					const rect = row.getBoundingClientRect();
+					const distance = Math.abs(rect.top + rect.height / 2 - move.clientY);
+					if (distance < closestDistance) {
+						closest = index;
+						closestDistance = distance;
+					}
+				});
+				moveEnumOver(closest);
+			},
+			options
+		);
+		window.addEventListener(
+			'pointerup',
+			(up) => up.pointerId === start.pointerId && endEnumDrag(true),
+			options
+		);
+		window.addEventListener('pointercancel', () => endEnumDrag(false), options);
+		window.addEventListener(
+			'keydown',
+			(key) => {
+				if (key.key === 'Escape' && enumDrag) {
+					key.preventDefault();
+					endEnumDrag(false);
+				}
+			},
+			options
+		);
+	}
+
+	function handleEnumHandleKeyDown(
+		event: KeyboardEvent,
+		activeId: string,
+		values: SchemaBuilderEnumValue[],
+		onChange: EnumDragState['onChange']
+	): void {
+		if (enumDrag?.mode === 'pointer' || drag) return;
+		const { key } = event;
+		if (!enumDrag) {
+			if (key === ' ' || key === 'Enter') {
+				event.preventDefault();
+				startEnumDrag(activeId, 'keyboard', values, onChange);
+			}
+			return;
+		}
+		if (key === 'ArrowDown' || key === 'ArrowUp') {
+			event.preventDefault();
+			const step = key === 'ArrowDown' ? 1 : -1;
+			moveEnumOver(Math.min(Math.max(enumDrag.overIndex + step, 0), enumDrag.values.length - 1));
+		} else if (key === ' ' || key === 'Enter') {
+			event.preventDefault();
+			endEnumDrag(true);
+		} else if (key === 'Escape') {
+			event.preventDefault();
+			endEnumDrag(false);
+		}
+	}
+
+	// Nested editors (object fields, array items, enum values) start open, like upstream.
+	const collapsedEditors = new SvelteSet<string>();
 
 	function setEnumValues(propertyId: string, enumValues: SchemaBuilderEnumValue[]): void {
 		patchProperty(propertyId, { enumValues });
@@ -560,9 +920,31 @@
 	values: SchemaBuilderEnumValue[],
 	onChange: (values: SchemaBuilderEnumValue[]) => void
 )}
+	{@const sorting = enumDrag && values.some((value) => value.id === enumDrag?.activeId) ? enumDrag : null}
+	{@const from = sorting ? values.findIndex((value) => value.id === sorting.activeId) : -1}
 	<div class="schema-builder-enum" data-testid="schema-builder-enum-editor">
-		{#each values as enumValue (enumValue.id)}
-			<div class="schema-builder-enum-row" data-testid="schema-builder-enum-value">
+		{#each values as enumValue, index (enumValue.id)}
+			<div
+				class={['schema-builder-enum-row', sorting?.activeId === enumValue.id && 'is-dragging']}
+				data-testid="schema-builder-enum-value"
+			>
+				{#if sorting && index === sorting.overIndex && index !== from}
+					{@render dropIndicator(index < from ? 'before' : 'after')}
+				{/if}
+				<button
+					type="button"
+					class="schema-builder-drag-handle"
+					aria-label={`Drag enum value ${enumLabel(enumValue)}`}
+					aria-describedby={instructionsId}
+					aria-roledescription="draggable"
+					aria-pressed={sorting?.activeId === enumValue.id ? true : undefined}
+					data-schema-builder-enum-handle={enumValue.id}
+					onpointerdown={(event) => handleEnumHandlePointerDown(event, enumValue.id, values, onChange)}
+					onkeydown={(event) => handleEnumHandleKeyDown(event, enumValue.id, values, onChange)}
+					onblur={() => enumDrag?.mode === 'keyboard' && endEnumDrag(false)}
+				>
+					{@render grip()}
+				</button>
 				<input
 					type="text"
 					aria-label="Enum value"
@@ -605,23 +987,62 @@
 	</div>
 {/snippet}
 
-{#snippet fieldRows(properties: SchemaBuilderProperty[], nested: boolean, label: string)}
+{#snippet grip()}
+	<svg viewBox="0 0 24 24" aria-hidden="true" class="schema-builder-grip">
+		<circle cx="9" cy="5" r="1.5" /><circle cx="15" cy="5" r="1.5" />
+		<circle cx="9" cy="12" r="1.5" /><circle cx="15" cy="12" r="1.5" />
+		<circle cx="9" cy="19" r="1.5" /><circle cx="15" cy="19" r="1.5" />
+	</svg>
+{/snippet}
+
+{#snippet dropIndicator(placement: 'before' | 'after' | 'empty')}
+	<div
+		class="schema-builder-drop-indicator schema-builder-drop-indicator-{placement}"
+		data-testid="schema-builder-drop-indicator"
+		aria-hidden="true"
+	></div>
+{/snippet}
+
+{#snippet fieldRows(
+	properties: SchemaBuilderProperty[],
+	nested: boolean,
+	label: string,
+	containerId: string
+)}
 	<div class="schema-builder-list" role="list" aria-label={label}>
-	{#each properties as property (property.id)}
+	{#if properties.length === 0 && isDropTarget(containerId, 0)}
+		{@render dropIndicator('empty')}
+	{/if}
+	{#each properties as property, index (property.id)}
 		{@const rowTestId = nested ? 'schema-builder-nested-field' : 'schema-builder-field'}
 		<div
-			class="schema-builder-field"
+			class={['schema-builder-field', drag?.activeId === property.id && 'is-dragging']}
 			role="listitem"
 			data-testid={rowTestId}
 			data-field-id={property.id}
-			draggable={nested ? undefined : true}
-			ondragstart={nested ? undefined : (event) => handleDragStart(event, property.id)}
-			ondragover={nested ? undefined : (event) => event.preventDefault()}
-			ondrop={nested ? undefined : (event) => handleDrop(event, property.id)}
+			data-schema-builder-property-id={property.id}
 		>
-			{#if !nested}
-				<span class="schema-builder-drag-handle" aria-hidden="true">⠿</span>
+			{#if isDropTarget(containerId, index)}
+				{@render dropIndicator('before')}
 			{/if}
+			{#if index === properties.length - 1 && isDropTarget(containerId, properties.length)}
+				{@render dropIndicator('after')}
+			{/if}
+			<div class="schema-builder-field-row" data-schema-builder-property-row-id={property.id}>
+			<button
+				type="button"
+				class="schema-builder-drag-handle"
+				aria-label={`Drag ${property.key || 'property'}`}
+				aria-describedby={instructionsId}
+				aria-roledescription="draggable"
+				aria-pressed={drag?.activeId === property.id ? true : undefined}
+				data-schema-builder-drag-handle={property.id}
+				onpointerdown={(event) => handleHandlePointerDown(event, property.id)}
+				onkeydown={(event) => handleHandleKeyDown(event, property.id)}
+				onblur={handleHandleBlur}
+			>
+				{@render grip()}
+			</button>
 			<input
 				type="text"
 				aria-label="Field key"
@@ -660,39 +1081,78 @@
 				oninput={(event) => patchProperty(property.id, { description: event.currentTarget.value })}
 			/>
 			<button type="button" onclick={() => removeProperty(property.id)}>Remove field</button>
-			{#if property.type === 'enum'}
+			</div>
+			{#if property.type === 'enum' || property.type === 'object' || property.type === 'array'}
+				{@const open = !collapsedEditors.has(property.id)}
+				<div class="schema-builder-nested-toggle-row">
+					<button
+						type="button"
+						class="schema-builder-nested-toggle"
+						aria-expanded={open}
+						onclick={() =>
+							open ? collapsedEditors.add(property.id) : collapsedEditors.delete(property.id)}
+					>
+						<svg viewBox="0 0 24 24" aria-hidden="true" class={['schema-builder-chevron', !open && 'closed']}>
+							<path d="m6 9 6 6 6-6" />
+						</svg>
+						{property.type === 'enum' ? 'Configure enums' : 'Configure schema'} for {property.key ||
+							'property'}
+					</button>
+					{#if property.type === 'array'}
+						<label>
+							Array item type
+							<select
+								aria-label="Array item type"
+								value={property.items?.type ?? 'string'}
+								{@attach syncField(() => property.items?.type ?? 'string')}
+								onchange={(event) =>
+									setArrayItemType(
+										property.id,
+										event.currentTarget.value as SchemaBuilderArrayItemType
+									)}
+							>
+								{#each SCHEMA_BUILDER_ARRAY_ITEM_TYPES as itemType (itemType)}
+									<option value={itemType}>{itemType}</option>
+								{/each}
+							</select>
+						</label>
+					{/if}
+				</div>
+			{/if}
+			{#if collapsedEditors.has(property.id)}
+				<!-- Collapsed: the panel unmounts, like upstream's CollapsiblePanel. -->
+			{:else if property.type === 'enum'}
 				{@render enumEditor(property.enumValues ?? [], (values) => setEnumValues(property.id, values))}
 			{:else if property.type === 'object'}
-				<div class="schema-builder-nested" data-testid="schema-builder-nested">
-					{@render fieldRows(property.properties ?? [], true, `${property.key || 'Object'} fields`)}
+				<div
+					class="schema-builder-nested"
+					data-testid="schema-builder-nested"
+					data-schema-builder-container-id={getObjectContainerId(property.id)}
+				>
+					{@render fieldRows(
+						property.properties ?? [],
+						true,
+						`${property.key || 'Object'} fields`,
+						getObjectContainerId(property.id)
+					)}
 					<button type="button" onclick={() => addNestedField(property.id)}>
 						Add nested field
 					</button>
 				</div>
 			{:else if property.type === 'array'}
-				<div class="schema-builder-array" data-testid="schema-builder-array-editor">
-					<label>
-						Array item type
-						<select
-							aria-label="Array item type"
-							value={property.items?.type ?? 'string'}
-							{@attach syncField(() => property.items?.type ?? 'string')}
-							onchange={(event) =>
-								setArrayItemType(
-									property.id,
-									event.currentTarget.value as SchemaBuilderArrayItemType
-								)}
-						>
-							{#each SCHEMA_BUILDER_ARRAY_ITEM_TYPES as itemType (itemType)}
-								<option value={itemType}>{itemType}</option>
-							{/each}
-						</select>
-					</label>
+				<div
+					class="schema-builder-array"
+					data-testid="schema-builder-array-editor"
+					data-schema-builder-container-id={property.items?.type === 'object'
+						? getArrayObjectContainerId(property.id)
+						: undefined}
+				>
 					{#if property.items?.type === 'object'}
 						{@render fieldRows(
 							property.items.properties ?? [],
 							true,
-							`${property.key || 'Array'} item fields`
+							`${property.key || 'Array'} item fields`,
+							getArrayObjectContainerId(property.id)
 						)}
 						<button type="button" onclick={() => addArrayItemField(property.id)}>
 							Add nested field
@@ -710,8 +1170,10 @@
 {/snippet}
 
 <section
+	bind:this={rootElement}
 	data-testid="schema-builder"
 	data-theme={dark ? 'dark' : 'light'}
+	data-dragging={drag ? drag.mode : undefined}
 	class={['schema-builder', dark && 'dark', classProp, className].filter(Boolean).join(' ')}
 >
 	<header class="schema-builder-header">
@@ -719,16 +1181,52 @@
 	</header>
 
 	<div class="schema-builder-body">
-		<div class="schema-builder-fields" data-testid="schema-builder-fields">
+		<div
+			class="schema-builder-fields"
+			data-testid="schema-builder-fields"
+			data-schema-builder-container-id={ROOT_SCHEMA_CONTAINER_ID}
+		>
 			{#if current.properties.length === 0}
 				<p data-testid="schema-builder-empty">No fields yet. Add the first field to begin.</p>
 			{/if}
-			{@render fieldRows(current.properties, false, 'Fields')}
+			{@render fieldRows(current.properties, false, 'Fields', ROOT_SCHEMA_CONTAINER_ID)}
 			<button type="button" onclick={addField}>Add field</button>
 		</div>
 
 		<SchemaJsonView schema={current} theme={dark ? 'dark' : 'light'} />
 	</div>
+
+	<!-- dnd-kit's default screen-reader instructions and live region, as upstream gets them. -->
+	<div id={instructionsId} class="schema-builder-sr-only">
+		To pick up a draggable item, press the space bar. While dragging, use the arrow keys to move
+		the item. Press space again to drop the item in its new position, or press escape to cancel.
+	</div>
+	<div
+		class="schema-builder-sr-only"
+		role="status"
+		aria-live="assertive"
+		aria-atomic="true"
+		data-testid="schema-builder-announcer"
+	>
+		{announcement}
+	</div>
+
+	{#if drag?.mode === 'pointer' && dragProperty}
+		<div
+			class="schema-builder-drag-overlay"
+			data-testid="schema-builder-drag-overlay"
+			aria-hidden="true"
+			style:left="{drag.x}px"
+			style:top="{drag.y}px"
+		>
+			<span class="schema-builder-drag-overlay-key">{dragProperty.key || 'property_key'}</span>
+			<span class="schema-builder-drag-overlay-type">
+				{dragProperty.type === 'array'
+					? `array<${dragProperty.items?.type ?? 'string'}>`
+					: dragProperty.type}
+			</span>
+		</div>
+	{/if}
 </section>
 
 <style>
@@ -768,17 +1266,132 @@
 		gap: 0.5rem;
 	}
 	.schema-builder-field {
+		position: relative;
 		display: flex;
-		flex-wrap: wrap;
+		flex-direction: column;
 		gap: 0.5rem;
-		align-items: center;
 		border: 1px solid var(--color-border, #e5e7eb);
 		border-radius: 0.5rem;
 		padding: 0.5rem;
 	}
-	.schema-builder-drag-handle {
-		cursor: grab;
+	.schema-builder-field.is-dragging {
+		opacity: 0.7;
+	}
+	.schema-builder-field-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.schema-builder[data-dragging] {
 		user-select: none;
+	}
+	.schema-builder[data-dragging='pointer'] {
+		cursor: grabbing;
+	}
+	.schema-builder-drag-handle {
+		display: grid;
+		place-items: center;
+		width: 1.25rem;
+		height: 1.25rem;
+		padding: 0;
+		border: 1px solid var(--color-border, #e5e7eb);
+		border-radius: 0.375rem;
+		background: var(--color-surface, #fff);
+		color: var(--color-muted-foreground, #71717a);
+		cursor: grab;
+		touch-action: none;
+		user-select: none;
+	}
+	.schema-builder-drag-handle:hover,
+	.schema-builder-drag-handle[aria-pressed='true'] {
+		color: var(--color-foreground, #111);
+	}
+	.schema-builder-drag-handle:focus-visible {
+		outline: 2px solid var(--color-ring, #a1a1aa);
+		outline-offset: 1px;
+	}
+	.schema-builder-drag-handle:active {
+		cursor: grabbing;
+	}
+	.schema-builder-grip {
+		width: 0.875rem;
+		height: 0.875rem;
+		fill: currentColor;
+	}
+	/* Upstream's drop preview: a 1px primary line with a dot, taking no layout space. */
+	.schema-builder-drop-indicator {
+		position: absolute;
+		left: 0.5rem;
+		right: 0.5rem;
+		z-index: 20;
+		height: 1px;
+		background: var(--color-primary, #27272a);
+		pointer-events: none;
+	}
+	.schema-builder-drop-indicator::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 50%;
+		width: 0.375rem;
+		height: 0.375rem;
+		border-radius: 9999px;
+		background: inherit;
+		transform: translate(-50%, -50%);
+	}
+	.schema-builder-drop-indicator-before {
+		top: calc(-0.25rem - 1px);
+	}
+	.schema-builder-drop-indicator-after {
+		bottom: calc(-0.25rem - 1px);
+	}
+	.schema-builder-drop-indicator-empty {
+		position: relative;
+		left: auto;
+		right: auto;
+		margin: 0.25rem 0.5rem;
+	}
+	.schema-builder.dark .schema-builder-drop-indicator {
+		background: var(--color-primary, #f4f4f5);
+	}
+	.schema-builder-drag-overlay {
+		position: fixed;
+		z-index: 50;
+		display: flex;
+		gap: 0.5rem;
+		align-items: center;
+		max-width: min(680px, calc(100vw - 2rem));
+		padding: 0.375rem 0.75rem;
+		border: 1px solid var(--color-border, #e5e7eb);
+		border-radius: 0.5rem;
+		background: var(--color-surface, #fff);
+		color: var(--color-foreground, #111);
+		box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+		font-size: 0.875rem;
+		pointer-events: none;
+		transform: translate(0.75rem, -50%);
+	}
+	.schema-builder-drag-overlay-key {
+		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	}
+	.schema-builder-drag-overlay-type {
+		padding: 0.125rem 0.5rem;
+		border-radius: 9999px;
+		background: var(--color-muted, #f4f4f5);
+		color: var(--color-muted-foreground, #52525b);
+		font-size: 0.75rem;
+	}
+	.schema-builder-sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 	.schema-builder-nested,
 	.schema-builder-array,
@@ -791,8 +1404,52 @@
 		border-left: 2px solid var(--color-border, #e5e7eb);
 	}
 	.schema-builder-enum-row {
+		position: relative;
 		display: flex;
 		gap: 0.5rem;
 		align-items: center;
+	}
+	.schema-builder-enum-row.is-dragging {
+		opacity: 0.7;
+	}
+	.schema-builder-nested-toggle-row {
+		flex-basis: 100%;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+	}
+	.schema-builder-nested-toggle {
+		display: flex;
+		min-width: 0;
+		align-items: center;
+		gap: 0.5rem;
+		border: none;
+		background: none;
+		padding: 0.25rem 0;
+		color: inherit;
+		font: inherit;
+		font-size: 0.75rem;
+		font-weight: 500;
+		opacity: 0.75;
+		cursor: pointer;
+	}
+	.schema-builder-nested-toggle:hover,
+	.schema-builder-nested-toggle:focus-visible {
+		opacity: 1;
+	}
+	.schema-builder-chevron {
+		width: 0.875rem;
+		height: 0.875rem;
+		flex: none;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 2;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+		transition: transform 200ms;
+	}
+	.schema-builder-chevron.closed {
+		transform: rotate(-90deg);
 	}
 </style>

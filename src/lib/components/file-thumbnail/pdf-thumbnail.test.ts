@@ -20,6 +20,8 @@ function fakeEngine(pageSizes: PdfPageSize[], rendered: { scale: number; page: n
 		},
 		load: vi.fn(async (_source: PdfSource) => pageSizes.length),
 		getPageSizes: vi.fn(async () => pageSizes),
+		getTextItems: vi.fn(async () => []),
+		renderTextLayer: vi.fn(async () => {}),
 		renderPage: vi.fn(async (pageNumber: number, _canvas: HTMLCanvasElement, options) => {
 			const size = pageSizes[pageNumber - 1] ?? { width: 0, height: 0 };
 			const scale = options?.scale ?? 1;

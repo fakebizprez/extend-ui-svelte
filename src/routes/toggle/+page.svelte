@@ -111,6 +111,33 @@
 	<ToggleGroupItem value="grid" aria-label="Grid view" {isDark}>Grid</ToggleGroupItem>
 </ToggleGroup>
 
+<h2>With icons</h2>
+<p>Icons inside a toggle are sized, dimmed, and ignore the pointer, like upstream.</p>
+<ToggleGroup aria-label="Text decoration" multiple {isDark}>
+	<ToggleGroupItem value="strikethrough" aria-label="Strikethrough" variant="outline" {isDark}>
+		<!-- Lucide icons, the upstream IconPlaceholder default set. -->
+		<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+			<path d="M16 4H9a3 3 0 0 0-2.83 4" />
+			<path d="M14 12a4 4 0 0 1 0 8H6" />
+			<line x1="4" x2="20" y1="12" y2="12" />
+		</svg>
+	</ToggleGroupItem>
+	<ToggleGroupItem value="superscript" aria-label="Superscript" variant="outline" {isDark}>
+		<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+			<path d="m4 19 8-8" />
+			<path d="m12 19-8-8" />
+			<path d="M20 12h-4c0-1.5.442-2 1.5-2.5S20 8.334 20 7.002c0-.472-.17-.93-.484-1.29a2.105 2.105 0 0 0-2.617-.436c-.42.239-.738.614-.899 1.06" />
+		</svg>
+	</ToggleGroupItem>
+	<ToggleGroupItem value="subscript" aria-label="Subscript" variant="outline" {isDark}>
+		<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+			<path d="m4 5 8 8" />
+			<path d="m12 5-8 8" />
+			<path d="M20 19h-4c0-1.5.44-2 1.5-2.5S20 15.33 20 14c0-.47-.17-.93-.48-1.29a2.11 2.11 0 0 0-2.62-.44c-.42.24-.74.62-.9 1.07" />
+		</svg>
+	</ToggleGroupItem>
+</ToggleGroup>
+
 <h2>Consumer handlers</h2>
 <p>
 	Your own <code>onclick</code> or <code>onkeydown</code> runs first and the built-in behavior
@@ -219,10 +246,6 @@
 		<li>
 			<code>className</code> and <code>class</code> are both accepted; <code>children</code> is
 			a Svelte snippet.
-		</li>
-		<li>
-			The before-pseudo shadow, touch hit-area, and icon sizing utilities from upstream's class
-			list are not ported; variants and sizes are.
 		</li>
 		<li>
 			Accepts <code>isDark</code> and <code>onIsDarkChange</code>; it reflects <code>isDark</code>

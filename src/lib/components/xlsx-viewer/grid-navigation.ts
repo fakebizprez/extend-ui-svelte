@@ -20,6 +20,30 @@ export interface GridBounds {
 	pageCols: number;
 	/** Rows and columns holding data; the whole grid when omitted. */
 	used?: UsedRange;
+	/** Hidden rows and columns, which moves step over as in spreadsheet apps. */
+	isRowHidden?: (row: number) => boolean;
+	isColHidden?: (col: number) => boolean;
+}
+
+/**
+ * The nearest shown index to `target`, looking past it in the direction of
+ * travel first and turning back at the edge; `from` when all are hidden.
+ */
+function skipHidden(
+	target: number,
+	from: number,
+	last: number,
+	hidden: ((index: number) => boolean) | undefined
+): number {
+	if (!hidden?.(target)) return target;
+	const direction = target >= from ? 1 : -1;
+	for (let index = target + direction; index >= 0 && index <= last; index += direction) {
+		if (!hidden(index)) return index;
+	}
+	for (let index = target - direction; index >= 0 && index <= last; index -= direction) {
+		if (!hidden(index)) return index;
+	}
+	return from;
 }
 
 /** Zero-based inclusive bounds of the cells that hold data. */
@@ -118,8 +142,8 @@ export function navigateGrid(
 			return null;
 	}
 	return {
-		row: Math.max(0, Math.min(next.row, lastRow)),
-		col: Math.max(0, Math.min(next.col, lastCol))
+		row: skipHidden(Math.max(0, Math.min(next.row, lastRow)), row, lastRow, bounds.isRowHidden),
+		col: skipHidden(Math.max(0, Math.min(next.col, lastCol)), col, lastCol, bounds.isColHidden)
 	};
 }
 

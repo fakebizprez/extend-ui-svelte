@@ -1,0 +1,8 @@
+Project notes
+=============
+
+- Contracts: the signed PDF and the offer letter live in Contracts/.
+- Finance: budget.xlsx holds the plan; invoices.csv is the export from billing.
+- Kickoff deck: Presentations/kickoff.pptx.
+
+Sample fixture for the Extend UI Svelte file-system docs page (MIT).

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 type FakeLoadingTask = {
 	url: string;
+	params: unknown;
 	promise: Promise<unknown>;
 	destroy: ReturnType<typeof vi.fn>;
 	resolve: () => void;
@@ -14,10 +15,12 @@ const renderedPages: Array<{ url: string; page: number }> = [];
 
 vi.mock('pdfjs-dist', () => ({
 	GlobalWorkerOptions: { workerSrc: '' },
-	getDocument: ({ url }: { url: string }) => {
+	getDocument: (params: { url: string }) => {
+		const { url } = params;
 		const numPages = url === 'a.pdf' ? 3 : 5;
 		const doc = {
 			numPages,
+			getData: async () => new TextEncoder().encode(url),
 			getPage: async (page: number) => ({
 				rotate: 0,
 				getViewport: ({ scale }: { scale: number }) => ({ width: 612 * scale, height: 792 * scale }),
@@ -36,6 +39,7 @@ vi.mock('pdfjs-dist', () => ({
 		// Like PDF.js, destroying a pending task rejects its promise.
 		const task: FakeLoadingTask = {
 			url,
+			params,
 			promise,
 			resolve,
 			destroy: vi.fn(async () => reject(new Error('Worker was destroyed')))
@@ -117,5 +121,30 @@ describe('pdf engine overlapping loads', () => {
 		expect(isPdfLoadSuperseded(failure)).toBe(true);
 		expect(loadingTasks[0]!.destroy).toHaveBeenCalled();
 		expect(engine.pageCount).toBe(0);
+	});
+});
+
+describe('pdf engine password', () => {
+	it('passes the password to PDF.js', async () => {
+		loadingTasks.length = 0;
+		const engine = createPdfEngine();
+		const load = engine.load('a.pdf', { password: 'secret' });
+		await vi.waitFor(() => expect(loadingTasks).toHaveLength(1));
+		expect(loadingTasks[0]!.params).toEqual({ url: 'a.pdf', password: 'secret' });
+		loadingTasks[0]!.resolve();
+		await expect(load).resolves.toBe(3);
+	});
+});
+
+describe('pdf engine getData', () => {
+	it("returns the loaded document's bytes from PDF.js, and fails with nothing loaded", async () => {
+		loadingTasks.length = 0;
+		const engine = createPdfEngine();
+		expect(() => engine.getData!()).toThrow('no document loaded');
+		const load = engine.load('a.pdf');
+		await vi.waitFor(() => expect(loadingTasks).toHaveLength(1));
+		loadingTasks[0]!.resolve();
+		await load;
+		expect(new TextDecoder().decode(await engine.getData!())).toBe('a.pdf');
 	});
 });

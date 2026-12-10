@@ -6,5 +6,6 @@ export { default as CsvTsvViewer } from './CsvTsvViewer.svelte';
 /** Upstream React name. */
 export { default as CsvViewer } from './CsvTsvViewer.svelte';
 export { default } from './CsvTsvViewer.svelte';
-export { parseDelimitedText, type ParsedTable } from './parse.js';
+export { parseDelimitedText, unparseDelimitedText, type ParsedTable } from './parse.js';
+export { CSV_ZOOM_OPTIONS, type CsvZoom } from './table-layout.js';
 export type CsvTsvViewerProps = ComponentProps<typeof CsvTsvViewer>;

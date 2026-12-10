@@ -101,12 +101,15 @@ test('a disabled toggle group ignores clicks', async ({ page }) => {
 	for (const button of await group.getByRole('button').all()) await expect(button).toBeDisabled();
 });
 
+// The bare `dark` class, not the `dark:` utilities the class list also carries.
+const DARK_CLASS = /(^|\s)dark(\s|$)/;
+
 test('toggle dark mode follows the parent toggle outside the component', async ({ page }) => {
 	const toggles = page.locator('[data-slot="toggle"], [data-slot="toggle-group"]');
-	await expect(toggles.first()).not.toHaveClass(/\bdark\b/);
+	await expect(toggles.first()).not.toHaveClass(DARK_CLASS);
 
 	await page.getByLabel('Dark mode').check();
-	for (const toggle of await toggles.all()) await expect(toggle).toHaveClass(/\bdark\b/);
+	for (const toggle of await toggles.all()) await expect(toggle).toHaveClass(DARK_CLASS);
 });
 
 test('each toggle group is one Tab stop that starts on its first item and follows focus', async ({
@@ -233,4 +236,179 @@ test('a toggle given type="submit" and form never submits the form, like Base UI
 	await toggle.click();
 	await expect(toggle).toHaveAttribute('aria-pressed', 'true');
 	await expect(page.getByTestId('form-submits')).toHaveText('Form submits: 0');
+});
+
+// Computed styles of a pseudo-element, for upstream's before:/after: utilities.
+async function pseudo(locator: import('@playwright/test').Locator, which: '::before' | '::after') {
+	return locator.evaluate(
+		(node, name) => {
+			const style = getComputedStyle(node, name);
+			return {
+				boxShadow: style.boxShadow,
+				radius: style.borderTopLeftRadius,
+				minWidth: style.minWidth,
+				minHeight: style.minHeight
+			};
+		},
+		which
+	);
+}
+
+// Resolves a color expression where the toggle sees it, so light and dark tokens match.
+async function themeColor(scope: import('@playwright/test').Locator, value: string) {
+	return scope.evaluate((node, color) => {
+		const probe = document.createElement('span');
+		probe.style.backgroundColor = color;
+		// Inside the toggle: its own root carries the `dark` class.
+		node.append(probe);
+		const resolved = getComputedStyle(probe).backgroundColor;
+		probe.remove();
+		return resolved;
+	}, value);
+}
+
+// Tailwind v4's `shadow-none` leaves transparent layers rather than `none`:
+// count the layers that actually paint.
+async function visibleShadows(locator: import('@playwright/test').Locator) {
+	const value = await locator.evaluate((node) => getComputedStyle(node).boxShadow);
+	if (value === 'none') return 0;
+	return value
+		.split(/,(?![^(]*\))/)
+		.filter((layer) => !/rgba\(0, 0, 0, 0\)|\/ 0\)/.test(layer)).length;
+}
+
+test('toggle sizes match upstream heights, minimum widths and padding', async ({ page }) => {
+	const matrix = page.getByTestId('toggle-variants');
+	// The default 1280px viewport is past the sm breakpoint.
+	for (const [size, px, padding] of [
+		['sm', '28px', '5px'],
+		['default', '32px', '7px'],
+		['lg', '36px', '9px']
+	] as const) {
+		const toggle = matrix.getByRole('button', { name: `outline ${size}` });
+		await expect(toggle).toHaveCSS('height', px);
+		await expect(toggle).toHaveCSS('min-width', px);
+		await expect(toggle).toHaveCSS('padding-left', padding);
+		await expect(toggle).toHaveCSS('border-top-left-radius', '10px');
+	}
+});
+
+test('outline toggles get the input border, background and before-pseudo highlight', async ({
+	page
+}) => {
+	const matrix = page.getByTestId('toggle-variants');
+	const plain = matrix.getByRole('button', { name: 'default default' });
+	const outline = matrix.getByRole('button', { name: 'outline default' });
+
+	await expect(plain).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+	expect((await pseudo(plain, '::before')).boxShadow).toBe('none');
+
+	await expect(outline).toHaveCSS('border-top-color', await themeColor(outline, 'var(--input)'));
+	await expect(outline).toHaveCSS('background-color', await themeColor(outline, 'var(--background)'));
+	expect(await outline.evaluate((node) => getComputedStyle(node).boxShadow)).not.toBe('none');
+	const before = await pseudo(outline, '::before');
+	expect(before.boxShadow).not.toBe('none');
+	expect(before.radius).toBe('9px');
+
+	await plain.hover();
+	await expect(plain).toHaveCSS('background-color', await themeColor(plain, 'var(--accent)'));
+});
+
+test('a pressed outline toggle takes the pressed surface and drops its shadows', async ({ page }) => {
+	const bold = page.getByRole('button', { name: 'Toggle bold' });
+	await bold.click();
+	await page.mouse.move(0, 0);
+	await expect(bold).toHaveAttribute('data-pressed', '');
+	await expect(bold).toHaveCSS(
+		'background-color',
+		await themeColor(bold, 'color-mix(in oklab, var(--input) 64%, transparent)')
+	);
+	await expect(bold).toHaveCSS('color', await themeColor(bold, 'var(--accent-foreground)'));
+	await expect.poll(() => visibleShadows(bold)).toBe(0);
+	expect((await pseudo(bold, '::before')).boxShadow).toBe('none');
+});
+
+test('a disabled toggle fades to 64% and drops its shadows', async ({ page }) => {
+	const disabled = page.getByRole('button', { name: 'Disabled toggle' });
+	await expect(disabled).toHaveCSS('opacity', '0.64');
+	await expect(disabled).toHaveCSS('pointer-events', 'none');
+	await expect.poll(() => visibleShadows(disabled)).toBe(0);
+	// The enabled outline toggle does paint its shadow-xs/5.
+	expect(await visibleShadows(page.getByRole('button', { name: 'Toggle bold' }))).toBeGreaterThan(0);
+	expect((await pseudo(disabled, '::before')).boxShadow).toBe('none');
+});
+
+test('dark outline toggles use the translucent input surfaces like upstream', async ({ page }) => {
+	const matrix = page.getByTestId('toggle-variants');
+	const outline = matrix.getByRole('button', { name: 'outline default' });
+	const lightBefore = (await pseudo(outline, '::before')).boxShadow;
+
+	await page.getByLabel('Dark mode').check();
+	await expect(outline).toHaveCSS(
+		'background-color',
+		await themeColor(outline, 'color-mix(in oklab, var(--input) 32%, transparent)')
+	);
+	expect((await pseudo(outline, '::before')).boxShadow).not.toBe(lightBefore);
+
+	await outline.hover();
+	await expect(outline).toHaveCSS(
+		'background-color',
+		await themeColor(outline, 'color-mix(in oklab, var(--input) 64%, transparent)')
+	);
+
+	const bold = page.getByRole('button', { name: 'Toggle bold' });
+	await bold.click();
+	await page.mouse.move(0, 0);
+	await expect(bold).toHaveCSS('background-color', await themeColor(bold, 'var(--input)'));
+});
+
+test('keyboard focus draws the upstream focus ring', async ({ page }) => {
+	const bold = page.getByRole('button', { name: 'Toggle bold' });
+	const resting = await bold.evaluate((node) => getComputedStyle(node).boxShadow);
+	await page.getByRole('button', { name: 'outline lg' }).focus();
+	await page.keyboard.press('Tab');
+	await expect(bold).toBeFocused();
+	// ring-2 plus ring-offset-1: a 1px offset shadow under a 3px ring (polled: transition-shadow).
+	const boxShadow = () => bold.evaluate((node) => getComputedStyle(node).boxShadow);
+	await expect.poll(boxShadow).toMatch(/0px 0px 0px 1px/);
+	// An opaque ring color (the transparent resting ring has "/ 0)").
+	await expect.poll(boxShadow).toMatch(/(oklch|oklab|rgb)\((?![^)]*\/ 0\))[^)]*\) 0px 0px 0px 3px/);
+	expect(await boxShadow()).not.toBe(resting);
+});
+
+test('toggle icons are sized, dimmed and inert like upstream', async ({ page }) => {
+	const group = page.getByRole('group', { name: 'Text decoration' });
+	const icon = group.getByRole('button', { name: 'Strikethrough' }).locator('svg');
+	await expect(icon).toHaveCSS('width', '16px');
+	await expect(icon).toHaveCSS('height', '16px');
+	await expect(icon).toHaveCSS('opacity', '0.8');
+	await expect(icon).toHaveCSS('pointer-events', 'none');
+	await expect(icon).toHaveCSS('margin-left', '-2px');
+	await expect(icon).toHaveCSS('flex-shrink', '0');
+});
+
+test('a joined toggle group squares the inner corners like a Group', async ({ page }) => {
+	const group = page.getByRole('group', { name: 'Text formatting' });
+	await expect(group).toHaveCSS('column-gap', 'normal');
+	const [first, middle, last] = await group.getByRole('button').all();
+	await expect(first!).toHaveCSS('border-top-right-radius', '0px');
+	await expect(first!).toHaveCSS('border-right-width', '0px');
+	await expect(middle!).toHaveCSS('border-top-left-radius', '0px');
+	await expect(last!).toHaveCSS('border-top-left-radius', '0px');
+	await expect(last!).toHaveCSS('border-top-right-radius', '10px');
+	await expect(page.getByRole('group', { name: 'Text alignment' })).toHaveCSS('column-gap', '4px');
+});
+
+test.describe('with a coarse pointer', () => {
+	test.use({ hasTouch: true });
+
+	test('toggles get a 44px touch target, relaxed along a joined group axis', async ({ page }) => {
+		const standalone = await pseudo(page.getByRole('button', { name: 'Toggle bold' }), '::after');
+		expect([standalone.minWidth, standalone.minHeight]).toEqual(['44px', '44px']);
+
+		const joined = page.getByRole('group', { name: 'Text formatting' }).getByRole('button');
+		// `min-width: auto` on an absolutely positioned pseudo computes to 0px.
+		const first = await pseudo(joined.first(), '::after');
+		expect([first.minWidth, first.minHeight]).toEqual(['0px', '44px']);
+	});
 });

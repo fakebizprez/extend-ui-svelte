@@ -7,8 +7,9 @@
 	Deliberate API changes vs React:
 	- `class` is accepted alongside `className`; both are merged onto the root.
 	- `children` is a Svelte snippet instead of ReactNode.
-	- No `widthClassName` / `closedInlineClassName` (Tailwind class props; every
-	  upstream caller passes the defaults `w-40` / `-ml-40`).
+	- `widthClassName` / `closedInlineClassName` (Tailwind class props) become a
+	  single `width` prop taking any CSS length (default `10rem`, upstream
+	  `w-40`); the closed inline offset is derived from it (upstream `-ml-40`).
 	- Accepts the shared dark-mode contract (`isDark`, `onIsDarkChange`); the
 	  parent controls the theme, so `onIsDarkChange` is never invoked here.
 -->
@@ -22,6 +23,8 @@
 		class?: string;
 		inline: boolean;
 		open: boolean;
+		/** Any CSS length. Replaces upstream `widthClassName` / `closedInlineClassName`. */
+		width?: string;
 	}
 
 	let {
@@ -30,6 +33,7 @@
 		class: classProp,
 		inline,
 		open,
+		width = '10rem',
 		isDark = false,
 		// Shared-contract parity; intentionally unused, the parent owns the theme.
 		onIsDarkChange: _onIsDarkChange
@@ -58,6 +62,7 @@
 	data-sidebar-mode={inline ? 'inline' : 'overlay'}
 	data-sidebar-open={open ? 'true' : 'false'}
 	class={['sidebar', className, classProp]}
+	style:--sidebar-width={width}
 	class:animate={transitionsReady && open}
 	class:inline
 	class:open
@@ -75,7 +80,7 @@
 		left: 0;
 		z-index: 30;
 		box-sizing: border-box;
-		width: 10rem;
+		width: var(--sidebar-width, 10rem);
 		flex-shrink: 0;
 		overflow: hidden;
 		border-right: 1px solid var(--border);
@@ -115,7 +120,7 @@
 
 	.inline:not(.open) {
 		pointer-events: auto;
-		margin-left: -10rem;
+		margin-left: calc(-1 * var(--sidebar-width, 10rem));
 	}
 
 	.sidebar:not(.inline):not(.open) {
