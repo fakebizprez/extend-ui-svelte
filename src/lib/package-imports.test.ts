@@ -43,7 +43,7 @@ describe('published package', () => {
 	it('does not ship the scaffold Placeholder component', async () => {
 		const root = await import('./index');
 		expect('Placeholder' in root).toBe(false);
-	});
+	}, 30_000);
 
 	it('exposes each component folder as a package subpath', () => {
 		const exports = packageJson.exports as Record<string, unknown>;

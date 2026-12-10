@@ -14,7 +14,10 @@ export default defineConfig({
 			},
 
 			// adapter-cloudflare builds the docs site as a Worker with static assets.
-			adapter: adapter()
+			// Skip it under Vitest: each test project's Vite server would start its
+			// own workerd platform proxy on the shared .wrangler state, and the two
+			// race on its SQLite lock (SQLITE_BUSY) in CI.
+			adapter: process.env.VITEST ? undefined : adapter()
 		})
 	],
 	test: {
